@@ -576,7 +576,7 @@ class FullMean(torch.nn.Module):
         return a.mean()
 
 
-def test_mean_count_past_2_24_rounds_like_eager(stage_one_only):
+def test_mean_count_past_2_24_rounds_like_eager():
     """A mean's count converts to F32 with one rounding, as eager's
     `sum / static_cast<float>(n)` does: 2^24 + 1 rounds to 2^24. (var and
     the pools share the divisor; their structure is pinned in the

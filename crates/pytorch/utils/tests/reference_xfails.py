@@ -104,7 +104,6 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_gather_scatter_dynamic.py::test_scatter_elements_dynamic_index_shape",
             "test_gather_scatter_dynamic.py::test_scatter_nd_dynamic_data_shape",
             "test_hlir_ops.py::test_int_index_put_scalar_src",
-            "test_ops_batch4.py::test_masked_scatter",
             "test_ops_batch4.py::test_scatter",
         ),
     ),

@@ -63,7 +63,7 @@ BINARY = (
 
 @pytest.mark.parametrize("dtype", WIDE)
 @pytest.mark.parametrize("fn", BINARY)
-def test_wide_integer_binary_ops_wrap_like_eager(stage_one_only, fn, dtype):
+def test_wide_integer_binary_ops_wrap_like_eager(fn, dtype):
     a = _edges(dtype)
     _run(Binary(fn), a, a.flip(0))
 
@@ -78,12 +78,12 @@ UNARY = (
 
 @pytest.mark.parametrize("dtype", WIDE)
 @pytest.mark.parametrize("fn", UNARY)
-def test_wide_integer_unary_ops_wrap_like_eager(stage_one_only, fn, dtype):
+def test_wide_integer_unary_ops_wrap_like_eager(fn, dtype):
     _run(Unary(fn), _edges(dtype))
 
 
 @pytest.mark.parametrize("dtype", WIDE)
-def test_integer_sums_wrap_like_eager(stage_one_only, dtype):
+def test_integer_sums_wrap_like_eager(dtype):
     """int32 sums promote to int64; int64 sums wrap modulo 2^64."""
     info = torch.iinfo(dtype)
     x = torch.tensor([[info.max, info.max, 5], [info.min, -1, info.min]], dtype=dtype)
@@ -101,13 +101,13 @@ SCANS = (
 
 @pytest.mark.parametrize("dtype", WIDE)
 @pytest.mark.parametrize("fn", SCANS)
-def test_integer_scans_products_and_dots_wrap_like_eager(stage_one_only, fn, dtype):
+def test_integer_scans_products_and_dots_wrap_like_eager(fn, dtype):
     """Scans, products and dots accumulate modulo 2^w (int32 cumsum,
     cumprod and prod promote to int64, as eager does)."""
     _run(Unary(fn), _edges(dtype))
 
 
-def test_narrow_integers_keep_wrapping(stage_one_only):
+def test_narrow_integers_keep_wrapping():
     """8-bit integer arithmetic already wrapped through the plain ops."""
     a = torch.tensor([127, -128, 100, -3], dtype=torch.int8)
     _run(Binary(lambda x, y: x + y), a, a)
@@ -129,7 +129,7 @@ MATMULS = (
 
 @pytest.mark.parametrize("dtype", WIDE)
 @pytest.mark.parametrize("fn", MATMULS)
-def test_integer_matmuls_wrap_like_eager(stage_one_only, fn, dtype):
+def test_integer_matmuls_wrap_like_eager(fn, dtype):
     """Integer matmuls accumulate in the operand dtype and wrap."""
     a = _edges(dtype).reshape(3, 3)
     _run(Binary(fn), a, a.flip(0))
@@ -170,14 +170,14 @@ SCATTERS = (
 
 @pytest.mark.parametrize("dtype", WIDE)
 @pytest.mark.parametrize("fn", SCATTERS)
-def test_integer_scatter_accumulation_wraps_like_eager(stage_one_only, fn, dtype):
+def test_integer_scatter_accumulation_wraps_like_eager(fn, dtype):
     """Scatter accumulation runs in the data dtype: exact past 2^24 and
     wrapping on overflow; an integer mean floor-divides."""
     _run(Binary(fn), *_scatter_inputs(dtype))
 
 
 @pytest.mark.parametrize("dtype", WIDE)
-def test_integer_gcd_at_the_minimum_wraps_like_eager(stage_one_only, dtype):
+def test_integer_gcd_at_the_minimum_wraps_like_eager(dtype):
     """gcd takes abs(MIN) == MIN, as eager does, so gcd(MIN, 0) == MIN
     rather than a refusal (LUM-1134)."""
     a = _edges(dtype)
