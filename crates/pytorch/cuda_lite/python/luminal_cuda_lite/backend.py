@@ -1,21 +1,24 @@
 """The luminal_cuda_lite torch.compile backend.
 
-The backend self-exports the incoming GraphModule with ``torch.export``,
-saves the program to a temporary ``.pt2``, hands it to the Rust extension
+The public entry point uses AOTAutograd for inference and training. Its
+local compiler wraps each AOTAutograd graph as a PT2 ExportedProgram without
+a second trace (``luminal_reference.aot_graph``, shared with the reference
+backend), saves it to a temporary ``.pt2``, hands it to the Rust extension
 for translation, declares the boundary, and returns a callable that binds
-caller tensors per invocation.
+caller tensors per invocation. Parameters and buffers are AOTAutograd inputs,
+bound per call like any other; an input the program mutates is written in
+place through a mutation output bound on the input's own storage.
+An activation the forward saves for the backward graph is nobody's but
+this backend's to read again, so it is allocated row-major, which every
+plan can write, and the strides are reported to AOTAutograd, which hands
+the backward example inputs at those strides. ``compile_exported`` also
+serves programs captured by ``torch.export``, whose parameters and buffers
+it holds and addresses itself.
 
-This is the GPU twin of the ``luminal_reference`` backend. The export
-preparation (dynamic-shape handling, scalar-output boxing, decomposition
-fallback, dead-op/guard cleanup) is backend-neutral, so it is imported
-from the reference package rather than duplicated.
-
-DEVICE MODEL: every CUDA boundary tensor is the caller's own device memory.
+DEVICE MODEL: every boundary tensor is the caller's own device memory.
 Its element strides are read once at compile time (``boundary.py``) and
 declared to the runtime, which binds it on one buffer id; each call hands
-that buffer the tensor's address. PyTorch's rank-zero CPU-scalar operand
-exception is preserved by copying that exact scalar into a persistent CUDA
-scalar on every call; larger CPU tensors are refused. Which map a chain is — contiguous,
+that buffer the tensor's address. Which map a chain is — contiguous,
 column-major, neither — is discovered in the e-graph, never decided here.
 A user-visible output is bound at eager's exact strides — read from the
 same fake value the input layouts are read from — and allocated per call
@@ -26,46 +29,42 @@ tensor the caller receives is the one the runtime wrote rather than a copy
 of it. Its layout must be the one eager gives it: an output whose elected
 strides are not the declared ones is refused by name, because this backend
 returns outputs in eager's layout. Nothing is copied to the host and no
-layout is reinterpreted. A standalone input whose storage offset is
-non-zero is refused by name; a returned alias instead carries its owner
-and relative byte offset and is reconstructed as the authored view.
-Runtime write aliasing has one spelling: two bindings naming one buffer
-id, which is how a writeback and the input it mutates share a pointer.
+layout is reinterpreted — a tensor the runtime cannot bind, one whose
+storage offset is non-zero among them, is refused by name. Aliasing has
+one spelling: two bindings naming one buffer id, which is how a writeback
+and the input it mutates share a pointer.
 
 STREAM AND ARENA: the runtime always launches captured CUDA graphs, which
 the legacy default stream cannot host, so it runs on a dedicated
 ``torch.cuda.Stream`` borrowed through ``use_borrowed_stream`` and ordered
 against the caller's stream with ``side.wait_stream(caller)`` before the
 launch and ``caller.wait_stream(side)`` after. The intermediate-scratch
-arena is PyTorch's, not the runtime's: the wrapper retains one grow-only
-``uint8`` tensor per compiled model, records its side-stream use, and passes
-its pointer to ``execute``. Repeated calls therefore reuse the searched
-program's scratch storage instead of asking the caching allocator to make a
-second plan-sized segment available.
+arena is PyTorch's, not the runtime's: ``arena_bytes()`` is the searched
+program's requirement, the wrapper ``caching_allocator_alloc``s exactly
+that against the side stream, passes it to ``execute``, and
+``caching_allocator_delete``s it right after ``execute`` — so PyTorch
+accounts for the bytes and can reuse the block on the next call.
 """
 
-import concurrent.futures
 import os
 import tempfile
 from collections.abc import Sequence
 from typing import Any
 
 import torch
-from luminal_reference.dimensions import prepare_dynamic_inputs, profile_value
+from luminal_reference.aot_graph import (
+    LoweredGraph,
+    integer_argument,
+    tensor_argument,
+)
+from luminal_reference.dimensions import profile_value
 from luminal_reference.export_utils import (
-    _box_scalar_graph_outputs,
-    _canonicalize_tensor_scale_sdpa,
     _decomp_table,
     _drop_dead_data_dependent_ops,
-    _drop_input_guards,
     _lower_sym_sum,
-    _register_cache_serialization,
-    _run_decompositions_without_guards,
-    private_graph_copy,
 )
 from torch._subclasses.fake_tensor import FakeTensor
-from torch.export import export
-from torch.export.graph_signature import ConstantArgument
+from torch.export.graph_signature import TensorArgument
 
 from . import _luminal
 from .boundary import (
@@ -76,13 +75,9 @@ from .boundary import (
     buffer_nbytes,
     call_dim_values,
     check_binding,
-    complex_component_dtype,
     declared_strides,
     layout_from_spec,
     layout_spec,
-    requires_device_staging,
-    storage_dtype,
-    storage_shape,
     storage_span,
 )
 
@@ -98,10 +93,6 @@ _PT2_TO_TORCH = {
     8: torch.float64,
     12: torch.bool,
     13: torch.bfloat16,
-    29: torch.float8_e4m3fn,
-    30: torch.float8_e5m2,
-    31: torch.float8_e4m3fnuz,
-    32: torch.float8_e5m2fnuz,
 }
 
 # The output specs this backend declares to the runtime. Anything else
@@ -140,10 +131,12 @@ def _node_fakes(ep: Any) -> dict[str, Any]:
 
 
 def _boundary_tensors(
-    ep: Any, export_inputs: Sequence[Any]
+    ep: Any, export_inputs: Sequence[Any], unread: frozenset = frozenset()
 ) -> list[tuple[str, str, torch.Tensor, Any]]:
     """(graph input name, kind, tensor, fake example value) for every graph
-    input, in export order. The names are the exported program's
+    input that is storage the program binds, in export order. An argument
+    named in ``unread`` is a tensor no node reads: nothing states it, so
+    nothing looks at it. The names are the exported program's
     placeholder names, which are what the translator reads back out of the
     saved ``.pt2``. The fake carries the program's symbolic sizes and
     strides for a user input; a parameter, buffer or constant is the
@@ -165,6 +158,11 @@ def _boundary_tensors(
                 )
             value = export_inputs[user_index]
             user_index += 1
+            # Only a tensor is storage to bind. A symbolic scalar is the
+            # expression torch recorded for it, and an integer that is a
+            # symbol is bound by value.
+            if not isinstance(spec.arg, TensorArgument) or name in unread:
+                continue
         elif kind in ("PARAMETER", "BUFFER"):
             if spec.target not in ep.state_dict:
                 raise RuntimeError(
@@ -219,10 +217,15 @@ def _output_fake(name: str, fakes: dict[str, Any]) -> Any:
     return fake
 
 
-def _output_layout_rows(ep: Any) -> list[tuple[str, str, list[str]]]:
+def _output_layout_rows(
+    ep: Any, dense_names: frozenset = frozenset()
+) -> list[tuple[str, str, list[str]]]:
     """One ``(graph name, layout tag, element strides)`` row per graph
     output the caller allocates: the element strides EAGER gives it, read
-    from the traced fake value exactly like an input's.
+    from the traced fake value exactly like an input's. An output named in
+    ``dense_names`` is declared row-major instead: a value only this
+    backend reads again (an activation saved for the backward graph), whose
+    layout the forward compiler chooses and reports to AOTAutograd.
 
     This is a LAYOUT STATEMENT PER NAME, not the output list — which
     outputs a program has, and in which order, is the translation's to say
@@ -235,34 +238,40 @@ def _output_layout_rows(ep: Any) -> list[tuple[str, str, list[str]]]:
         for spec in ep.graph_signature.output_specs
         if spec.kind.name in ("USER_INPUT_MUTATION", "BUFFER_MUTATION")
     }
+    # An output that is a view of a boundary tensor is bound on that
+    # tensor's storage, as it lies; every other output is allocated fresh,
+    # so the offset eager's view had inside an intermediate is not a fact
+    # about the storage the caller provides.
+    aliased = {name for name, _, _ in _output_alias_rows(ep)}
+    arguments = {
+        spec.arg.name
+        for spec in ep.graph_signature.input_specs
+        if spec.kind.name == "USER_INPUT" and isinstance(spec.arg, TensorArgument)
+    }
     rows: list[tuple[str, str, list[str]]] = []
     stated: set[str] = set()
-    for position, spec in enumerate(ep.graph_signature.output_specs):
+    for spec in ep.graph_signature.output_specs:
         if spec.kind.name != "USER_OUTPUT":
             continue
-        # Constant leaves (notably `None`) are part of the Python output tree,
-        # but they are not tensor boundary values and have no layout to bind.
-        if isinstance(spec.arg, ConstantArgument):
+        # Only a tensor the program computes is storage the caller
+        # allocates. A leaf that is an argument is the caller's own object,
+        # and a symbolic scalar or a literal has no storage.
+        if not isinstance(spec.arg, TensorArgument) or spec.arg.name in arguments:
             continue
-        name = getattr(spec.arg, "name", None)
-        if name is None:
-            raise UnsupportedBoundary(
-                f"graph output {position} ({spec.arg!r}) is not a tensor, so no boundary "
-                "layout states it"
-            )
+        name = spec.arg.name
         # One value returned twice is one statement: the same name, at the
         # same layout, stated once.
         if name in writebacks or name in stated:
             continue
         fake = _output_fake(name, fakes)
         stated.add(name)
-        # A returned view may start inside an earlier boundary tensor. Its
-        # alias row states that byte offset; its own layout still states the
-        # strides from that starting address. Inputs cannot do this because a
-        # standalone input binding has no owner/offset row.
-        tag, strides = layout_spec(
-            boundary_layout(name, fake, allow_storage_offset=True)
+        layout = boundary_layout(
+            name,
+            fake,
+            allocated=name not in aliased,
+            dense=name in dense_names and name not in aliased,
         )
+        tag, strides = layout_spec(layout)
         rows.append((name, tag, list(strides)))
     return rows
 
@@ -280,8 +289,6 @@ def _output_alias_rows(ep: Any) -> list[tuple[str, str, int]]:
     for spec in list(ep.graph_signature.input_specs) + list(
         ep.graph_signature.output_specs
     ):
-        if isinstance(spec.arg, ConstantArgument):
-            continue
         name = getattr(spec.arg, "name", None)
         if name is not None and name not in names:
             names.append(name)
@@ -291,9 +298,12 @@ def _output_alias_rows(ep: Any) -> list[tuple[str, str, int]]:
         for spec in ep.graph_signature.output_specs
         if spec.kind.name == "USER_OUTPUT"
     }
-    # Rows carry the view's BYTE offset relative to its owner. Byte units are
-    # required when a complex owner and one of its real component views have
-    # different element sizes.
+    # Rows carry the view's element offset RELATIVE to its owner, so the
+    # returned view addresses the owner's storage where eager's does. Two
+    # outputs that are views of one INTERMEDIATE share a storage too, but
+    # neither is the other's base: a view is only bound on an earlier
+    # output when it lies inside that output's own element span, and
+    # otherwise gets a buffer of its own.
     rows: list[tuple[str, str, int]] = []
     for name in names:
         fake = fakes.get(name)
@@ -301,21 +311,30 @@ def _output_alias_rows(ep: Any) -> list[tuple[str, str, int]]:
             continue
         storage = fake.untyped_storage()._cdata
         owner = owner_by_storage.setdefault(storage, name)
-        if owner != name and name in outputs:
-            # Conjugate/negative are tensor metadata, not storage layout. A
-            # plain set_ view cannot recreate a different metadata bit from
-            # its owner, so those outputs must be materialized normally.
-            if (
-                fake.is_conj() != fakes[owner].is_conj()
-                or fake.is_neg() != fakes[owner].is_neg()
-            ):
+        if owner == name or name not in outputs:
+            continue
+        offset = int(fake.storage_offset()) - int(fakes[owner].storage_offset())
+        if owner in outputs:
+            inside = _element_span(fake)
+            holds = _element_span(fakes[owner])
+            if inside is None or holds is None or offset < 0 or offset + inside > holds:
                 continue
-            offset = (
-                int(fake.storage_offset()) * fake.element_size()
-                - int(fakes[owner].storage_offset()) * fakes[owner].element_size()
-            )
-            rows.append((name, owner, offset))
+        rows.append((name, owner, offset))
     return rows
+
+
+def _element_span(fake: torch.Tensor) -> int | None:
+    """Elements a tensor reaches from its own first element: the last
+    element its strides address, plus one. ``None`` when an extent or
+    stride is symbolic, so a caller stays conservative."""
+    span = 1
+    for size, stride in zip(fake.shape, fake.stride()):
+        if isinstance(size, torch.SymInt) or isinstance(stride, torch.SymInt):
+            return None
+        if size == 0:
+            return 0
+        span += (int(size) - 1) * int(stride)
+    return span
 
 
 def _refuse_overlapping_writebacks(
@@ -367,29 +386,15 @@ def _allocate_output(
     declared strides, and reaches no further than the span the runtime
     computed from the same layout.
     """
-    component_dtype = storage_dtype(binding.dtype)
-    dense_storage = torch.empty_strided(
-        shape, strides, dtype=component_dtype, device=device
-    )
-    dense = (
-        torch.view_as_complex(dense_storage)
-        if complex_component_dtype(binding.dtype) is not None
-        else dense_storage
-    )
+    dense = torch.empty_strided(shape, strides, dtype=binding.dtype, device=device)
     if span <= dense.untyped_storage().nbytes():
         return dense, dense.data_ptr(), buffer_nbytes(dense)
     base = torch.empty(span, dtype=torch.uint8, device=device)
     # A span that is not a whole number of elements is viewed as the whole
     # elements it holds; the trailing bytes stay the runtime's to write.
-    element = torch.empty((), dtype=component_dtype).element_size()
-    whole = base[: span - span % element].view(component_dtype)
-    storage_view = whole.as_strided(shape, strides)
-    tensor = (
-        torch.view_as_complex(storage_view)
-        if complex_component_dtype(binding.dtype) is not None
-        else storage_view
-    )
-    return tensor, base.data_ptr(), span
+    element = dense.element_size()
+    whole = base[: span - span % element].view(binding.dtype)
+    return whole.as_strided(shape, strides), base.data_ptr(), span
 
 
 class CompiledModel:
@@ -402,9 +407,16 @@ class CompiledModel:
       pointer;
     * parameters and buffers are addressed once at compile time, user inputs
       and freshly allocated outputs once per call;
-    * one PyTorch-owned intermediate arena grows to the largest requirement
-      observed by this compiled model and is reused across calls.
+    * the intermediate-scratch arena is ``caching_allocator_alloc``'d for the
+      duration of the call and ``caching_allocator_delete``'d right after, so
+      PyTorch accounts for it and can reuse the block next call.
     """
+
+    # Whether each call evaluates the runtime checks torch asserted in the
+    # graph (a user's ``torch._check`` on a size). Binding does not depend
+    # on them: set this to ``False``, on the class or on one model, and
+    # calls run unchecked.
+    runtime_assertions = True
 
     def __init__(
         self,
@@ -416,8 +428,6 @@ class CompiledModel:
         held_tensors: dict[str, torch.Tensor] | None = None,
         held_bindings: Sequence[Binding] = (),
         output_aliases: dict[str, tuple[str, int]] | None = None,
-        device_staging: dict[str, torch.Tensor] | None = None,
-        shape_carrier_indices: Sequence[int] = (),
     ):
         self._graph = graph
         # Output name -> (the boundary tensor whose storage it is a view of,
@@ -427,6 +437,13 @@ class CompiledModel:
         self._ep = ep
         self._input_bindings = list(input_bindings)
         self._input_names = [binding.name for binding in self._input_bindings]
+        # The program's boundary, as the translation states it. A call
+        # passes one value per argument slot: `(kind, name, read, symbol)`.
+        # A tensor the program reads is bound by address, and an integer
+        # that is a symbol binds it. The output leaves are `(kind, source,
+        # index)`.
+        self._slots = list(graph.input_slots)
+        self._output_slots = list(graph.output_slots)
         self._output_bindings = list(output_bindings)
         self._scalar_output_positions = frozenset(scalar_output_positions)
         # Parameters and buffers, by graph input name; a buffer writeback
@@ -437,19 +454,8 @@ class CompiledModel:
         # program that still passes every guard.
         self._held: dict[str, torch.Tensor] = dict(held_tensors or {})
         self._held_bindings = list(held_bindings)
-        # Rank-zero CPU tensors are legal scalar operands of CUDA operations
-        # in eager PyTorch. They keep their authored host identity at the
-        # Python boundary while this persistent mirror supplies device bytes
-        # to the runtime. Its contents are refreshed on every invocation.
-        self._device_staging: dict[str, torch.Tensor] = dict(device_staging or {})
-        # Dynamo can prune a tensor whose data is unused while retaining its
-        # symbolic extent as a scalar graph argument. Export cannot represent
-        # a raw SymInt input, so those positions are compiled as one-byte,
-        # stride-zero tensor views whose shape carries the authored value.
-        self._shape_carrier_indices = frozenset(shape_carrier_indices)
         # Fixed once a program is searched; the per-execution arena sizes to it.
         self._arena_bytes = graph.arena_bytes()
-        self._execution_arena: torch.Tensor | None = None
         self._host_staging = graph.allocate_staging()
         # The runtime always launches captured CUDA graphs, which the legacy
         # default stream cannot host, so it runs on a dedicated side stream
@@ -475,19 +481,7 @@ class CompiledModel:
             self._held,
             self._held_bindings,
             self._output_aliases,
-            {name: value.clone() for name, value in self._device_staging.items()},
-            self._shape_carrier_indices,
         )
-
-    @property
-    def dim_params(self) -> tuple[str, ...]:
-        """The PT2 names of dimensions that remain symbolic at runtime."""
-        return tuple(self._graph.dim_symbols)
-
-    @property
-    def has_dynamic_dims(self) -> bool:
-        """Whether this compiled graph has any runtime dimension parameters."""
-        return bool(self.dim_params)
 
     def _boundary_tensor(
         self,
@@ -530,9 +524,7 @@ class CompiledModel:
         )
 
     def configure_region(self, *, static_outputs=False, external_cuda_graph=False):
-        """Give a region persistent boundary storage. Retain this binding while
-        captured graphs use it; bind separate instances for different shapes.
-        """
+        """Give a region its own persistent PyTorch-owned boundary storage."""
         if external_cuda_graph and not static_outputs:
             raise ValueError("external CUDA graph capture requires static_outputs=True")
         self._region_current = True
@@ -541,7 +533,6 @@ class CompiledModel:
         self._region_allocations = {}
         self._region_mutations = {}
         self._region_arena = None
-        self._captured_signature = None
 
     @property
     def writeback_inputs(self):
@@ -553,56 +544,61 @@ class CompiledModel:
             if mutation is not None
         }
 
-    def __call__(self, *args: torch.Tensor) -> Any:
-        # Under dynamic shapes Dynamo's wrapper passes the graph's symbolic
-        # shape values alongside the tensor inputs (as SymInt or int). The
-        # compiled program folds those symbols into `sym_size`, so it has no
-        # scalar inputs: keep tensors, drop the scalars.
-        ordinary = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        device = next(
-            (value.device for value in ordinary if value.is_cuda),
-            torch.device("cuda", torch.cuda.current_device()),
-        )
-        inputs = [
-            torch.empty(1, dtype=torch.uint8, device=device).expand(int(arg))
-            if index in self._shape_carrier_indices
-            else arg
-            for index, arg in enumerate(args)
-            if index in self._shape_carrier_indices or isinstance(arg, torch.Tensor)
-        ]
-        if len(inputs) != len(self._input_bindings):
+    def __call__(self, *args: Any) -> Any:
+        """The program's output leaves that are tensors or forwarded
+        arguments, in order."""
+        written = self.rows(*args)
+        results = []
+        for _, source, index in self._output_slots:
+            if source == "program":
+                value = written[index]
+                # Scalar graph outputs were boxed into rank-zero tensors
+                # before export; restore the Python scalar backend contract.
+                if len(results) in self._scalar_output_positions:
+                    value = value.item()
+                results.append(value)
+            elif source == "input":
+                # The leaf is an argument: the caller's own object.
+                results.append(args[index])
+        # Dynamo's backend contract: return the graph's output tree (a
+        # sequence), even for one result. It unwraps single-tensor returns
+        # for the user.
+        return tuple(results)
+
+    def rows(self, *args: Any) -> list:
+        """Run one call and return the tensor the program wrote in each
+        row: the caller's own tensor for a writeback, a view of its owner
+        for an alias, a freshly allocated tensor otherwise."""
+        # One value per argument slot, in order. Nothing is filtered: an
+        # argument the program does not read is not looked at, and a value
+        # of the wrong type for a slot it reads is refused by the slot's
+        # name.
+        if len(args) != len(self._slots):
             raise RuntimeError(
-                f"luminal_cuda_lite expected {len(self._input_bindings)} inputs, "
-                f"got {len(inputs)}"
+                f"luminal_cuda_lite expected {len(self._slots)} inputs, got {len(args)}"
             )
-        named_bound = list(zip(self._input_bindings, inputs)) + [
-            (binding, self._held[binding.name]) for binding in self._held_bindings
-        ]
-        cuda_values = [value for _, value in named_bound if value.is_cuda]
+        inputs: list[torch.Tensor] = []
+        integers: list[tuple[str, str | None, int]] = []
+        for (kind, name, read, symbol), value in zip(self._slots, args):
+            if kind == "tensor" and read:
+                inputs.append(tensor_argument(name, value))
+            elif kind == "int" and symbol is not None:
+                integers.append((name, symbol, integer_argument(name, value)))
+            # Any other argument is not looked at. A tensor no node reads
+            # is never touched, and any other symbolic scalar is the
+            # expression torch recorded for it: the program reads that,
+            # never the call's value.
+        # A program whose arguments are all integers still runs on a device:
+        # the one its held tensors are on, else the current CUDA device.
         device = (
-            cuda_values[0].device
-            if cuda_values
-            else next(iter(self._device_staging.values())).device
-            if self._device_staging
-            else torch.device("cuda", torch.cuda.current_device())
+            inputs[0].device
+            if inputs
+            else next(
+                (tensor.device for tensor in self._held.values()),
+                torch.device("cuda", torch.cuda.current_device()),
+            )
         )
-        for binding, value in named_bound:
-            host_staged = requires_device_staging(value)
-            if binding.host_staged != host_staged:
-                expected = (
-                    "a rank-zero CPU scalar" if binding.host_staged else "a CUDA tensor"
-                )
-                raise UnsupportedBoundary(
-                    f"{binding.name}: bound as {expected}, called with shape "
-                    f"{tuple(value.shape)} on device {value.device}"
-                )
-            if host_staged:
-                continue
-            if not value.is_cuda:
-                raise UnsupportedBoundary(
-                    f"{binding.name}: expected a CUDA tensor or rank-zero CPU scalar, "
-                    f"got shape {tuple(value.shape)} on device {value.device}"
-                )
+        for value in inputs:
             if value.device != device:
                 raise RuntimeError(
                     "luminal_cuda_lite requires all inputs on one device, got "
@@ -616,14 +612,10 @@ class CompiledModel:
                 self._side_stream = torch.cuda.Stream(device=device)
             side = self._side_stream
         static = getattr(self, "_region_static", False)
-        signature = tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in inputs)
-        if (
-            getattr(self, "_captured_signature", None) is not None
-            and self._captured_signature != signature
-        ):
-            raise ValueError(
-                "capture shape changed; bind a separate region instance per capture shape"
-            )
+        signature = (
+            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in inputs),
+            tuple(value for _, _, value in integers),
+        )
         execution_key = (id(self), signature, side.cuda_stream)
         warmed = self._region_execution_state.get("last") == execution_key
         capturing = torch.cuda.is_current_stream_capturing()
@@ -650,8 +642,10 @@ class CompiledModel:
         # declared ones is refused by name. The dimension map is the whole
         # call's, so a stride declared over a dimension ANOTHER input
         # carries is still checked here.
-        bound = named_bound
-        dims = call_dim_values(bound)
+        bound = list(zip(self._input_bindings, inputs)) + [
+            (binding, self._held[binding.name]) for binding in self._held_bindings
+        ]
+        dims = call_dim_values(bound, integers)
         for binding, value in bound:
             check_binding(binding, value, dims)
         if self._writebacks:
@@ -663,41 +657,16 @@ class CompiledModel:
                 self._writebacks,
             )
 
-        host_scalars = [
-            (binding.name, value) for binding, value in bound if binding.host_staged
-        ]
-        if capturing and host_scalars:
-            raise RuntimeError(
-                "external CUDA graph capture cannot preserve a rank-zero CPU scalar "
-                "boundary; CUDA-lite refuses instead of changing its authored device"
-            )
-        # Refresh after all boundary checks, on the caller's stream. The side
-        # stream waits for this stream below before any kernel can read the
-        # persistent mirrors.
-        for name, value in host_scalars:
-            staged = self._device_staging.get(name)
-            if staged is None or staged.device != device or staged.dtype != value.dtype:
-                staged = torch.empty((), dtype=value.dtype, device=device)
-                self._device_staging[name] = staged
-            staged.copy_(value)
-
         # The dimensions THIS call states, read off its every input at once:
         # a compound extent is checked against them, so reading input by
         # input would check it against what the call before left behind.
         # Refused here, before any pointer is set.
         self._graph.bind_input_shapes(
-            [(binding.name, list(storage_shape(value))) for binding, value in bound]
+            [(binding.name, list(value.shape)) for binding, value in bound],
+            [(name, value) for name, _, value in integers],
         )
-        arena_bytes = self._graph.arena_bytes()
-        if arena_bytes != self._arena_bytes:
-            if capturing:
-                raise RuntimeError(
-                    "a dynamic shape grew the Luminal arena during CUDA capture; "
-                    "warm up this shape before capture"
-                )
-            self._arena_bytes = arena_bytes
-            self._region_arena = None
-            self._region_execution_state.clear()
+        if self.runtime_assertions:
+            self._graph.check_assertions()
 
         # Output shapes depend on this call's dims, so they are read after
         # the input shapes are bound rather than cached at compile time.
@@ -720,13 +689,6 @@ class CompiledModel:
                     out_spans.append(None)
                     continue
                 name = binding.name
-                if name in self._output_aliases:
-                    out_tensors.append(None)
-                    out_spans.append(None)
-                    continue
-                # The translated graph exposes physical boundary shapes. A
-                # complex value therefore already has its trailing extent-2
-                # real/imaginary storage axis here.
                 shape = tuple(output_shapes[index])
                 # The plan was retargeted onto the caller's buffer at search;
                 # a plan that writes this output somewhere else is a runtime
@@ -740,16 +702,7 @@ class CompiledModel:
                     )
                 declared = tuple(declared_strides(binding, shape, dims))
                 elected = tuple(self._graph.output_elected_strides(name))
-                # Match check_binding's significant-stride contract: an
-                # empty tensor addresses nothing, and singleton axes never
-                # advance an address. Allocate at eager's declared strides.
-                if len(elected) != len(declared) or (
-                    0 not in shape
-                    and any(
-                        size > 1 and got != want
-                        for size, got, want in zip(shape, elected, declared)
-                    )
-                ):
+                if elected != declared:
                     raise RuntimeError(
                         f"luminal_cuda_lite: output {name!r} is elected at element "
                         f"strides {elected}, and eager's are {declared}. This backend "
@@ -800,34 +753,14 @@ class CompiledModel:
             self._region_arena.record_stream(side)
             arena = self._region_arena.data_ptr()
         else:
-            if (
-                self._execution_arena is None
-                or self._execution_arena.numel() < arena_bytes
-            ):
-                # A larger shape cannot coexist with an enormous prior arena
-                # merely so the allocator can replace it. Finish its raw
-                # pointer use, release it, and return the free segment first.
-                side.synchronize()
-                self._execution_arena = None
-                free_bytes, _ = torch.cuda.mem_get_info(device)
-                if arena_bytes > free_bytes:
-                    torch.cuda.empty_cache()
-                with torch.cuda.stream(side):
-                    self._execution_arena = torch.empty(
-                        arena_bytes, dtype=torch.uint8, device=device
-                    )
-            self._execution_arena.record_stream(side)
-            arena = self._execution_arena.data_ptr()
+            arena = torch.cuda.caching_allocator_alloc(arena_bytes, device, side)
         self._graph.use_borrowed_stream(side.cuda_stream)
         # EVERY CHECK IS BEHIND US: the addresses go in here and come out in
         # `finally`, so no refusal of this call can leave one standing.
         per_call: list[int] = []
         try:
-            # CUDA inputs bind directly. Rank-zero CPU scalar operands bind
-            # their exact-value device mirrors refreshed above.
+            # Every input is bound as it is, on the buffer it was declared on.
             for binding, value in zip(self._input_bindings, inputs):
-                if binding.host_staged:
-                    value = self._device_staging[binding.name]
                 self._graph.set_device_ptr(
                     binding.buffer, value.data_ptr(), buffer_nbytes(value)
                 )
@@ -839,8 +772,6 @@ class CompiledModel:
             # — the thing an execute refuses by name.
             for binding in self._held_bindings:
                 tensor = self._held[binding.name]
-                if binding.host_staged:
-                    tensor = self._device_staging[binding.name]
                 self._graph.set_device_ptr(
                     binding.buffer, tensor.data_ptr(), buffer_nbytes(tensor)
                 )
@@ -855,23 +786,16 @@ class CompiledModel:
                 per_call.append(binding.buffer)
 
             if static and warmed:
-                for value in [
-                    *inputs,
-                    *self._held.values(),
-                    *self._device_staging.values(),
-                    *out_tensors,
-                ]:
-                    if value is not None and value.is_cuda:
+                for value in [*inputs, *self._held.values(), *out_tensors]:
+                    if value is not None:
                         value.record_stream(side)
                 self._graph.execute_async(arena, arena_bytes, self._host_staging)
             else:
                 self._graph.execute(arena, arena_bytes, self._host_staging)
             self._region_execution_state["last"] = execution_key
-            if capturing:
-                # Graph memcpy nodes retain the pinned dimension staging. A
-                # different shape needs another binding with independent staging.
-                self._captured_signature = signature
         finally:
+            if not static:
+                torch.cuda.caching_allocator_delete(arena)
             # These addresses belong to this call only: forget them, so an
             # execute that skipped a binding refuses by name instead of
             # reading storage the caller has released.
@@ -882,144 +806,46 @@ class CompiledModel:
         if stream != side:
             stream.wait_stream(side)
 
-        results = []
+        written: list = []
         for index, mutation in enumerate(self._output_mutations):
-            returned = self._output_returns[index]
             if mutation is not None:
                 # The write already landed in the caller's tensor.
-                if returned:
-                    results.append(self._mutation_destination(mutation, inputs))
+                written.append(self._mutation_destination(mutation, inputs))
                 continue
-            if returned:
-                # Scalar positions index the RETURNED tree, which is what
-                # Dynamo hands back; rows that are not returned (writebacks)
-                # sit before it and do not count.
-                position = len(results)
-                tensor = out_tensors[index]
-                binding = self._output_bindings[index]
-                if binding.name in self._output_aliases:
-                    # Eager returns a view of a tensor the caller already
-                    # holds; so does this call, at the strides eager gives it.
-                    owner_name, offset_bytes = self._output_aliases[binding.name]
-                    owner = self._boundary_tensor(owner_name, inputs, out_tensors)
-                    component = complex_component_dtype(binding.dtype)
-                    storage_output_shape = tuple(output_shapes[index])
-                    storage_output_strides = tuple(
-                        declared_strides(binding, storage_output_shape, dims)
-                    )
-                    shape = (
-                        storage_output_shape[:-1]
-                        if component is not None
-                        else storage_output_shape
-                    )
-                    strides = (
-                        tuple(stride // 2 for stride in storage_output_strides[:-1])
-                        if component is not None
-                        else storage_output_strides
-                    )
-                    item_size = torch.empty((), dtype=binding.dtype).element_size()
-                    byte_offset = (
-                        owner.storage_offset() * owner.element_size() + offset_bytes
-                    )
-                    if byte_offset % item_size:
-                        raise RuntimeError(
-                            f"luminal_cuda_lite: output {binding.name!r} starts at byte "
-                            f"offset {byte_offset}, not aligned for {binding.dtype}"
-                        )
-                    tensor = torch.empty(
-                        0, dtype=binding.dtype, device=owner.device
-                    ).set_(
-                        owner.untyped_storage(),
-                        byte_offset // item_size,
-                        shape,
-                        strides,
-                    )
-                # Scalar graph outputs were boxed into rank-zero tensors before
-                # export; restore the Python scalar backend contract here.
-                if position in self._scalar_output_positions:
-                    results.append(tensor.item())
-                else:
-                    results.append(tensor)
-        # Dynamo's backend contract: return the graph's output tree (a
-        # sequence), even for one result. It unwraps single-tensor returns
-        # for the user.
-        return tuple(results)
+            tensor = out_tensors[index]
+            binding = self._output_bindings[index]
+            if binding.name in self._output_aliases:
+                # Eager returns a view of a tensor the caller already
+                # holds; so does this call, at the strides eager gives it.
+                owner_name, offset = self._output_aliases[binding.name]
+                owner = self._boundary_tensor(owner_name, inputs, out_tensors)
+                shape = tuple(output_shapes[index])
+                strides = tuple(declared_strides(binding, shape, dims))
+                tensor = owner.as_strided(
+                    shape, strides, owner.storage_offset() + offset
+                )
+            written.append(tensor)
+        return written
 
 
-def _dynamic_export(gm: torch.fx.GraphModule, example_inputs: Sequence[Any]) -> Any:
-    """Export a Dynamo GraphModule, preserving its symbolic dimensions.
-
-    Dynamo hands each free symbolic dimension to the backend as an explicit
-    ``SymInt`` graph input (``view``/``reshape`` take integer shape arguments,
-    so the symbol has to be a scalar input), and ``torch.export`` rejects a raw
-    ``SymInt``. We therefore:
-
-    1. read the dynamic dims from the *fake* tensor metadata **before**
-       materialising any hint (materialising a hint specializes the ShapeEnv,
-       and every later shape comes back concrete);
-    2. erase unused ``SymInt`` placeholders and rewrite used ones to
-       ``aten.sym_size.int(tensor, dim)``, which carries the same symbol on
-       the tensor's own dimension — no scalar input survives;
-    3. re-export with a ``dynamic_shapes`` tree rebuilt from the fake metadata.
-    """
-    # Work on a copy: Dynamo keeps the original GraphModule and checks its own
-    # guards against it after the backend returns, so mutating it in place
-    # trips "Guard failed on the same frame it was created". Only the GRAPH is
-    # private; the module's weights are shared (see private_graph_copy).
-    gm = private_graph_copy(gm)
-    capture_device = next(
-        (
-            value.device
-            for value in example_inputs
-            if isinstance(value, torch.Tensor) and value.is_cuda
-        ),
-        torch.device("cuda", torch.cuda.current_device()),
-    )
-    inputs, dynamic_shapes, carrier_indices = prepare_dynamic_inputs(
-        gm,
-        example_inputs,
-        lambda value: torch.empty(1, dtype=torch.uint8, device=capture_device).expand(
-            profile_value(value)
-        ),
-    )
-
-    # Eager permits a rank-zero CPU tensor as a scalar operand of CUDA ops.
-    # PT2 correctly records placeholder devices, and the translator correctly
-    # refuses a mixed-device program, so model the backend's boundary transfer
-    # explicitly: capture the internal program with a device scalar while
-    # retaining `inputs` as the authored host values that CompiledModel checks
-    # and refreshes at every call.
-    capture_inputs = [
-        value.to(device=capture_device)
-        if isinstance(value, torch.Tensor) and requires_device_staging(value)
-        else value
-        for value in inputs
-    ]
-
-    # `torch.export` runs its own Dynamo pass. Running that inside the caller's
-    # compile pollutes the caller's guard manager (the inner frame's `args`
-    # guards leak into the outer sanity check), so isolate the nested compile
-    # on its own thread with a fresh Dynamo compile context.
-    def _export():
-        return export(
-            gm, tuple(capture_inputs), dynamic_shapes=dynamic_shapes, strict=False
-        )
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        ep = pool.submit(_export).result()
-    return ep, inputs, carrier_indices
-
-
-def _compile_graph(
-    gm: torch.fx.GraphModule,
+def _compile_local_graph(
+    program: LoweredGraph,
     example_inputs: Sequence[Any],
     options: dict | None = None,
     search_iterations: int | None = None,
     search_log: bool = False,
     device_budget_bytes: int | None = None,
     max_intermediate_bytes: int | None = None,
+    dense_outputs: frozenset = frozenset(),
 ) -> CompiledModel:
-    """The torch.compile backend entry point."""
+    """Compile one lowered AOTAutograd graph with the CUDA-lite runtime.
+
+    ``example_inputs`` holds one example value per argument slot. They are
+    AOTAutograd's fake tensors: the boundary reads dtypes, extents and
+    strides from them and addresses nothing until a call.
+    ``dense_outputs`` are the output leaves whose layout this backend
+    chooses (row-major) rather than eager's.
+    """
     if options:
         search_iterations = options.get("search_iterations", search_iterations)
         search_log = options.get("search_log", search_log)
@@ -1027,83 +853,24 @@ def _compile_graph(
         max_intermediate_bytes = options.get(
             "max_intermediate_bytes", max_intermediate_bytes
         )
-
-    # HF DynamicCache must be pytree-registered before torch.export capture so
-    # use_cache=True models can export. Idempotent.
-    _register_cache_serialization()
-
-    # Canonicalize scalar (SymInt/SymFloat/SymBool) graph outputs into rank-zero
-    # tensors before the export capture. Work on a private copy: Dynamo holds
-    # onto the original graph module for guard installation and retracing, and
-    # mutating it here would corrupt that bookkeeping. The copy shares the
-    # module's weights (see private_graph_copy).
-    gm = private_graph_copy(gm)
-    _canonicalize_tensor_scale_sdpa(gm)
-    scalar_output_positions = _box_scalar_graph_outputs(gm)
-    # Dynamo may already have boxed an authored Python scalar with
-    # torch.scalar_tensor, whose default device is CPU. The box is an internal
-    # backend boundary value (CompiledModel restores `.item()`); place it on
-    # the same CUDA device as the graph so export does not invent a CPU tensor
-    # in an otherwise CUDA program.
-    tensor_device = next(
-        (
-            value.device
-            for value in example_inputs
-            if isinstance(value, torch.Tensor) and value.is_cuda
-        ),
-        None,
+    leaves = [
+        getattr(spec.arg, "name", None)
+        for spec in program.graph_signature.output_specs
+        if spec.kind.name == "USER_OUTPUT"
+    ]
+    dense_names = frozenset(
+        leaves[i] for i in dense_outputs if i < len(leaves) and leaves[i]
     )
-    if tensor_device is not None:
-        for node in gm.graph.nodes:
-            if node.op == "call_function" and node.target in (
-                torch.scalar_tensor,
-                torch.ops.aten.scalar_tensor.default,
-            ):
-                node.kwargs = {**node.kwargs, "device": tensor_device}
-        gm.graph.lint()
-        gm.recompile()
-
-    # The graph-module preprocessing above runs first; `_dynamic_export` then
-    # rewrites the SymInt placeholders onto `sym_size` and runs the nested
-    # `torch.export`, so the exported program keeps its symbolic dims.
-    ep, export_inputs, shape_carrier_indices = _dynamic_export(gm, example_inputs)
-    # LUM-499: drop dynamo-emitted input guards before run_decompositions calls
-    # ep.module(), which would otherwise emit a `_guards_fn` containing
-    # data-dependent .item() calls and unresolved `L[...]` references.
-    _drop_input_guards(ep)
-    _drop_dead_data_dependent_ops(ep.graph_module)
-    # Functionalise WITHOUT decomposing: every in-place op becomes its
-    # functional form plus a USER_INPUT_MUTATION spec naming the input storage
-    # it writes, and a mutation through a view becomes an explicit scatter
-    # (select_scatter / slice_scatter). The empty table decomposes nothing, so
-    # composites the translator lowers directly (aten.linear) survive. The
-    # translator reads mutations from the specs and refuses in-place ops.
-    try:
-        ep = _run_decompositions_without_guards(ep, {})
-    except AssertionError as exc:
-        # torch's export functionalisation cannot express a write to an
-        # input that shares storage with another input (its alias wrapper
-        # returns a callable where export needs a graph); the program is
-        # refused by name, not translated.
-        if "expected compiled_fn to be GraphModule" not in str(exc):
-            raise
-        raise UnsupportedBoundary(
-            "graph inputs share device storage and the program writes one of them: "
-            "the export cannot functionalise a write through aliased inputs"
-        ) from exc
-    _drop_dead_data_dependent_ops(ep.graph_module)
-    # Serde gap workaround; must run before save. See _lower_sym_sum.
-    _lower_sym_sum(ep)
-
     return compile_exported(
-        ep,
-        export_inputs,
+        program,
+        example_inputs,
         search_iterations,
-        scalar_output_positions,
         search_log=search_log,
         device_budget_bytes=device_budget_bytes,
         max_intermediate_bytes=max_intermediate_bytes,
-        shape_carrier_indices=shape_carrier_indices,
+        decompose_on_rejection=False,
+        dense_output_names=dense_names,
+        symbolic_outputs=True,
     )
 
 
@@ -1116,15 +883,39 @@ def compile_exported(
     search_log=False,
     device_budget_bytes=None,
     max_intermediate_bytes=None,
-    shape_carrier_indices=(),
+    decompose_on_rejection=True,
+    dense_output_names=frozenset(),
+    symbolic_outputs=False,
 ):
-    """Compile a functional ExportedProgram with the native runtime."""
+    """Compile a functional program with the native runtime: an
+    ``ExportedProgram``, or an AOTAutograd graph lowered in process.
+
+    ``decompose_on_rejection`` retries a translator rejection after running
+    the core decompositions on the program. It serves programs captured by
+    ``torch.export``; the AOTAutograd path decomposes once up front and
+    passes ``False`` so an unsupported op fails by name.
+
+    ``symbolic_outputs`` says the caller evaluates output leaves that are
+    symbolic scalars itself, as the AOTAutograd adapter does. Without it a
+    program with such a leaf is refused: the compiled model returns tensors.
+    """
 
     def _save_and_compile(program: Any) -> Any:
         # Read every boundary tensor's element strides and declare them with
         # the program: the runtime binds what the caller has, or refuses it.
         _refuse_unbound_outputs(program)
-        rows = _boundary_tensors(program, export_inputs)
+        # A lowered graph states its boundary before anything else is read:
+        # a tensor argument no node reads is not looked at, so it may live
+        # anywhere and lie any way.
+        unread: frozenset = frozenset()
+        if isinstance(program, LoweredGraph):
+            arguments, _, _ = _luminal.boundary_plan(program.program_json())
+            unread = frozenset(
+                name
+                for kind, name, read, _ in arguments
+                if kind == "tensor" and not read
+            )
+        rows = _boundary_tensors(program, export_inputs, unread)
         layouts = {
             name: boundary_layout(name, value, fake) for name, _, value, fake in rows
         }
@@ -1137,19 +928,23 @@ def compile_exported(
         # read from the traced fake value exactly like an input: what the
         # caller receives has the strides the uncompiled program hands back,
         # never a contiguous substitute.
-        declared_outputs = _output_layout_rows(program)
+        declared_outputs = _output_layout_rows(program, dense_output_names)
         # An output that is a view of another boundary tensor is bound on
         # that tensor's buffer; the caller receives a view of what it holds.
         aliases = _output_alias_rows(program)
-        with tempfile.TemporaryDirectory() as tmp:
-            pt2_path = os.path.join(tmp, "model.pt2")
-            torch.export.save(program, pt2_path)
-            graph = _luminal.compile(
-                pt2_path,
-                declared,
-                declared_outputs,
-                aliases,
+        alias_rows = [(name, owner) for name, owner, _ in aliases]
+        if isinstance(program, LoweredGraph):
+            # An AOTAutograd graph is handed to the translator in process.
+            graph = _luminal.compile_graph(
+                program.program_json(), declared, declared_outputs, alias_rows
             )
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                pt2_path = os.path.join(tmp, "model.pt2")
+                torch.export.save(program, pt2_path)
+                graph = _luminal.compile(
+                    pt2_path, declared, declared_outputs, alias_rows
+                )
         tensors = {name: value for name, _, value, _ in rows}
         return (
             graph,
@@ -1168,9 +963,9 @@ def compile_exported(
         # ``aten.linear`` -> ``aten.addmm``). Gate the aggressive pass on an
         # actual translator rejection so the common case keeps its original,
         # un-decomposed graph.
-        if "unsupported ATen op" not in str(exc):
+        if not decompose_on_rejection or "unsupported ATen op" not in str(exc):
             raise
-        ep = _run_decompositions_without_guards(ep, _decomp_table())
+        ep = ep.run_decompositions(_decomp_table())
         _drop_dead_data_dependent_ops(ep.graph_module)
         _lower_sym_sum(ep)
         graph, tensors, layouts, shapes, aliases = _save_and_compile(ep)
@@ -1182,12 +977,6 @@ def compile_exported(
     writebacks = frozenset(
         mutation for mutation in graph.output_mutations if mutation is not None
     )
-    for mutation in writebacks:
-        if mutation in tensors and requires_device_staging(tensors[mutation]):
-            raise UnsupportedBoundary(
-                f"{mutation}: a rank-zero CPU scalar is device-staged read-only; "
-                "writing it would require a synchronous host writeback"
-            )
     # Region inputs can be metadata-only FakeTensors. Check the real storage
     # available now; __call__ checks every actual input and held tensor before
     # installing addresses, including pairs involving these placeholders.
@@ -1207,103 +996,57 @@ def compile_exported(
     held: dict[str, torch.Tensor] = {}
     held_bindings: list[Binding] = []
     input_bindings: list[Binding] = []
-    cuda_device = next(
-        (value.device for value in tensors.values() if value.is_cuda),
-        torch.device("cuda", torch.cuda.current_device()),
-    )
-    device_staging: dict[str, torch.Tensor] = {}
-
-    def addressed_value(name: str, value: torch.Tensor) -> torch.Tensor | None:
-        """The device storage search/execution reads for this boundary."""
-        if not requires_device_staging(value):
-            return value
-        if isinstance(value, FakeTensor):
-            return None
-        staged = device_staging.get(name)
-        if staged is None:
-            staged = value.to(device=cuda_device)
-            device_staging[name] = staged
-        return staged
-
     for name in graph.input_names:
         if name not in tensors:
             raise RuntimeError(
                 f"the translated program names an input {name!r} the export signature "
                 f"does not declare (declared: {sorted(tensors)})"
             )
+    # An integer argument that defines a symbol is profiled at the value
+    # torch traced it with.
+    slots = graph.input_slots
+    if len(slots) != len(export_inputs):
+        raise RuntimeError(
+            f"export declared {len(slots)} user inputs "
+            f"({', '.join(name for _, name, _, _ in slots)}) and was given "
+            f"{len(export_inputs)} example_inputs"
+        )
+    if not symbolic_outputs:
+        for position, (kind, source, _) in enumerate(graph.output_slots):
+            if source == "expression":
+                raise RuntimeError(
+                    f"output leaf {position} is a symbolic {kind} computed from "
+                    "sizes; this entry point returns tensors only"
+                )
     graph.bind_input_shapes(
         [
-            (
-                name,
-                [
-                    profile_value(size)
-                    for size in (
-                        (*tensors[name].shape, 2)
-                        if complex_component_dtype(tensors[name].dtype) is not None
-                        else tensors[name].shape
-                    )
-                ],
-            )
+            (name, [profile_value(size) for size in tensors[name].shape])
             for name in graph.input_names
-        ]
+        ],
+        [
+            (name, integer_argument(name, profile_value(value)))
+            for (kind, name, _, symbol), value in zip(slots, export_inputs)
+            if kind == "int" and symbol is not None
+        ],
     )
     for name, kind, buffer in zip(
         graph.input_names, graph.input_kinds, graph.input_buffers
     ):
         value = tensors[name]
-        binding = Binding(
-            name,
-            buffer,
-            value.dtype,
-            shapes[name],
-            layouts[name],
-            host_staged=requires_device_staging(value),
-        )
+        binding = Binding(name, buffer, value.dtype, shapes[name], layouts[name])
         if kind == "user_input":
             input_bindings.append(binding)
             continue
-        addressed = addressed_value(name, value)
-        if addressed is None:
-            raise UnsupportedBoundary(
-                f"{name}: held rank-zero CPU scalar has no concrete value to stage"
-            )
-        graph.set_device_ptr(buffer, addressed.data_ptr(), buffer_nbytes(addressed))
+        graph.set_device_ptr(buffer, value.data_ptr(), buffer_nbytes(value))
         held_bindings.append(binding)
         held[name] = value
 
-    # Search runs during this first real call, so its example user tensors are
-    # live too. Bind read-only inputs while profiling just like parameters:
-    # otherwise the arena planner allocates a second copy even though actual
-    # execution reads the caller's storage directly. The Rust runtime keeps
-    # declared read/write inputs private, so trying candidates cannot mutate
-    # an authored input. Per-call addresses must not survive compilation;
-    # CompiledModel installs the current call's pointers later.
-    profiled_input_bindings: list[Binding] = []
-    for binding in input_bindings:
-        value = tensors[binding.name]
-        # Region compilation can provide metadata-only FakeTensors. They have
-        # no storage to expose, so keep their buffers private during search.
-        # This is conservative for memory accounting and the compiled model
-        # will still bind the real per-call tensor before execution.
-        if isinstance(value, FakeTensor):
-            continue
-        addressed = addressed_value(binding.name, value)
-        if addressed is None:
-            continue
-        graph.set_device_ptr(
-            binding.buffer, addressed.data_ptr(), buffer_nbytes(addressed)
-        )
-        profiled_input_bindings.append(binding)
-    try:
-        graph.search(
-            search_iterations,
-            search_log=search_log,
-            device_budget_bytes=device_budget_bytes,
-            max_intermediate_bytes=max_intermediate_bytes,
-        )
-    finally:
-        for binding in profiled_input_bindings:
-            graph.clear_device_ptr(binding.buffer)
+    graph.search(
+        search_iterations,
+        search_log=search_log,
+        device_budget_bytes=device_budget_bytes,
+        max_intermediate_bytes=max_intermediate_bytes,
+    )
 
     # WHICH OUTPUTS THE PROGRAM HAS IS THE TRANSLATION'S TO SAY, not the
     # export signature's: the translator resolves a returned alias of a
@@ -1322,15 +1065,13 @@ def compile_exported(
         Binding(
             name,
             buffer,
-            tensors[mutation].dtype
-            if mutation is not None
-            else _output_fake(name, fakes).dtype,
+            _torch_dtype(dtype_code),
             shapes[mutation]
             if mutation is not None
             else boundary_shape(_output_fake(name, fakes)),
             layout_from_spec(name, tag, strides),
         )
-        for name, buffer, _dtype_code, mutation, (tag, strides) in zip(
+        for name, buffer, dtype_code, mutation, (tag, strides) in zip(
             graph.output_names,
             graph.output_buffers,
             graph.output_dtypes,
@@ -1347,6 +1088,4 @@ def compile_exported(
         held,
         held_bindings,
         aliases,
-        device_staging,
-        shape_carrier_indices,
     )
