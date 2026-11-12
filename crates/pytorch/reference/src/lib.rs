@@ -33,7 +33,6 @@ fn to_py(err: anyhow::Error) -> PyErr {
 
 fn kind_name(kind: &InputKind) -> &'static str {
     match kind {
-        InputKind::Parameter { .. } => "parameter",
         InputKind::Buffer { .. } => "buffer",
         InputKind::UserInput { .. } => "user_input",
     }
@@ -134,7 +133,7 @@ fn typed_buffer(dtype: DType, bytes: &[u8]) -> Result<TypedBuffer> {
 /// A compiled reference-backend graph with its boundary tables.
 #[pyclass(unsendable)]
 pub struct CompiledGraph {
-    translation: std::rc::Rc<Translation>,
+    translation: Translation,
     runtime: ReferenceRuntime,
     /// The buffer each output was bound on, parallel to
     /// `translation.outputs`.
@@ -220,24 +219,6 @@ fn resolve_shape(shape: &[IntExpr], dims: &DynMap) -> Vec<usize> {
 
 #[pymethods]
 impl CompiledGraph {
-    /// A new binding of the selected program, with no native compilation.
-    fn fork(&self) -> PyResult<Self> {
-        if !self.searched {
-            return Err(PyRuntimeError::new_err("search before fork"));
-        }
-        Ok(Self {
-            translation: self.translation.clone(),
-            runtime: self.runtime.fork().map_err(to_py)?,
-            output_buffers: self.output_buffers.clone(),
-            shared_outputs: self.shared_outputs.clone(),
-            staged: HashMap::new(),
-            dirty: HashSet::new(),
-            dims: self.dims.clone(),
-            bounds: self.bounds.clone(),
-            searched: true,
-        })
-    }
-
     #[getter]
     fn input_names(&self) -> Vec<String> {
         self.translation
@@ -715,66 +696,6 @@ fn bind(translation: &Translation) -> Result<(ReferenceBindings, Vec<i64>)> {
     Ok((bindings, output_buffers))
 }
 
-fn probe_cpu_gelu_behavior(
-    py: Python<'_>,
-    torch: &Bound<'_, PyModule>,
-    dtype_name: &str,
-) -> PyResult<CpuGeluBehavior> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", torch.getattr(dtype_name)?)?;
-    let zero = torch.call_method("tensor", (0.0,), Some(&kwargs))?;
-    let positive_infinity = torch.call_method("tensor", (f64::INFINITY,), Some(&kwargs))?;
-    let negative_infinity = torch.call_method("tensor", (f64::NEG_INFINITY,), Some(&kwargs))?;
-    let smallest_negative = torch.call_method1("nextafter", (&zero, &negative_infinity))?;
-    let values = PyList::new(py, [&positive_infinity, &smallest_negative])?;
-    let values = torch.call_method1("stack", (values,))?;
-    let result = torch
-        .getattr("nn")?
-        .getattr("functional")?
-        .call_method1("gelu", (&values,))?;
-    let positive_infinity_is_nan = torch
-        .call_method1("isnan", (result.get_item(0)?,))?
-        .call_method0("item")?
-        .extract()?;
-    let negative_underflow = result.get_item(1)?;
-    let negative_underflow_is_zero =
-        negative_underflow.call_method0("item")?.extract::<f64>()? == 0.0;
-    let negative_underflow_has_sign = torch
-        .call_method1("signbit", (&negative_underflow,))?
-        .call_method0("item")?
-        .extract()?;
-    Ok(CpuGeluBehavior {
-        positive_infinity_is_nan,
-        preserves_negative_underflow_zero: negative_underflow_is_zero
-            && negative_underflow_has_sign,
-    })
-}
-
-fn cpu_gelu_semantics(py: Python<'_>) -> PyResult<CpuGeluSemantics> {
-    static SEMANTICS: OnceLock<CpuGeluSemantics> = OnceLock::new();
-    if let Some(semantics) = SEMANTICS.get() {
-        return Ok(*semantics);
-    }
-    let torch = py.import("torch")?;
-    let semantics = CpuGeluSemantics {
-        f16: probe_cpu_gelu_behavior(py, &torch, "float16")?,
-        bf16: probe_cpu_gelu_behavior(py, &torch, "bfloat16")?,
-        f32: probe_cpu_gelu_behavior(py, &torch, "float32")?,
-        f64: probe_cpu_gelu_behavior(py, &torch, "float64")?,
-    };
-    let _ = SEMANTICS.set(semantics);
-    Ok(*SEMANTICS.get().unwrap_or(&semantics))
-}
-
-/// Parse, translate, and load a `.pt2` on the reference runtime.
-#[pyfunction]
-fn compile(py: Python<'_>, pt2_path: &str) -> PyResult<CompiledGraph> {
-    let parsed = luminal_pytorch_utils::parse_pt2(pt2_path)
-        .with_context(|| format!("parsing {pt2_path}"))
-        .map_err(to_py)?;
-    load(&parsed)
-}
-
 /// Translate and load a program handed over in process: the JSON document
 /// of a PT2 archive, without the archive.
 #[pyfunction]
@@ -822,7 +743,7 @@ fn load(parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<CompiledGraph> {
         .context("loading the translated graph on the reference runtime")
         .map_err(to_py)?;
     Ok(CompiledGraph {
-        translation: std::rc::Rc::new(translation),
+        translation,
         runtime,
         output_buffers,
         shared_outputs,
@@ -846,7 +767,6 @@ fn _torch_dtype_codes() -> HashMap<&'static str, u32> {
 fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledGraph>()?;
     m.add_function(wrap_pyfunction!(_torch_dtype_codes, m)?)?;
-    m.add_function(wrap_pyfunction!(compile, m)?)?;
     m.add_function(wrap_pyfunction!(compile_graph, m)?)?;
     m.add_function(wrap_pyfunction!(boundary_plan, m)?)?;
     Ok(())
