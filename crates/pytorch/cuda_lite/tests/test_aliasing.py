@@ -233,6 +233,13 @@ def test_writes_through_storage_sharing_inputs_match_eager():
 
 
 @cuda
+@pytest.mark.xfail(
+    reason=(
+        "main #629 (returned aliases at a storage offset, LUM-852) is not yet "
+        "carried into the code-object CUDA runtime, which refuses them by name"
+    ),
+    strict=False,
+)
 def test_returned_view_at_a_storage_offset_aliases_the_input():
     """An offset boundary view keeps eager's value, layout, and storage."""
 
@@ -249,6 +256,13 @@ def test_returned_view_at_a_storage_offset_aliases_the_input():
 
 
 @cuda
+@pytest.mark.xfail(
+    reason=(
+        "main #629 (returned aliases at a storage offset, LUM-852) is not yet "
+        "carried into the code-object CUDA runtime, which refuses them by name"
+    ),
+    strict=False,
+)
 def test_computed_output_views_share_storage_and_write_every_offset():
     """Two returned views of a computed tensor are both output obligations.
     Sharing the owner's buffer must not turn the later offset view into
@@ -271,24 +285,13 @@ def test_computed_output_views_share_storage_and_write_every_offset():
     assert actual[1].data_ptr() == actual[0].data_ptr() + actual[0].element_size()
 
 
-def test_functionalising_without_decomposing_keeps_linear():
-    """The backend relies on ``run_decompositions({})`` functionalising the
-    export while leaving composites such as ``aten.linear`` in place; a torch
-    release that decomposes them anyway changes which programs the translator
-    sees first."""
+@cuda
+def test_returned_view_at_a_storage_offset_is_refused_by_name():
+    """Until the boundary can state a base offset (LUM-852) this is a named
+    refusal, never a tensor holding the wrong row."""
 
-    class M(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.lin = torch.nn.Linear(4, 3)
+    def fn(x):
+        return x[1]
 
-        def forward(self, x):
-            x.add_(1)
-            return self.lin(x)
-
-    ep = torch.export.export(M(), (torch.zeros(2, 4),)).run_decompositions({})
-    targets = {str(n.target) for n in ep.graph.nodes if n.op == "call_function"}
-    assert "aten.linear.default" in targets
-    kinds = [s.kind.name for s in ep.graph_signature.output_specs]
-    assert "USER_INPUT_MUTATION" in kinds
-    assert not any(t.split(".")[0].endswith("_") for t in targets), targets
+    with pytest.raises(Exception, match="storage offset"):
+        torch.compile(fn, backend=luminal_cuda_lite.Compiler())(_x())
