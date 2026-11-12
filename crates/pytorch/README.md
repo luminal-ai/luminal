@@ -20,21 +20,7 @@ memory options on the compiler, for example `Compiler(search_log=True)`.
 PyTorch 2.14.0 or newer is required; package imports enforce the minimum before
 loading native extensions.
 
-## Semantic authority
-
-The PyTorch model is the single source of functional truth. Export,
-decomposition, translation, egglog rewriting, extraction, and runtime execution
-must preserve PyTorch operations, dtypes, casts, accumulator/output dtypes and
-explicit rounding boundaries, shapes, aliasing/mutation, DTensor placements, shards, collectives, and
-collective order. Backend libraries and search may change only the physical
-implementation. They may not silently insert mixed precision, quantization,
-resharding, replication, or an alternative collective plan. Unsupported exact
-semantics are a compilation error, not permission to return a close result.
-Reduction order may change where PyTorch leaves it unspecified; an explicitly
-ordered scan or reduction remains ordered.
-
-For AOTAutograd and DTensor SPMD, see [reference/README.md](reference/README.md)
-and the inference-only [SPMD example](reference/examples/spmd.py).
+For AOTAutograd details, see [reference/README.md](reference/README.md).
 
 ## Development
 
@@ -45,13 +31,12 @@ project or test suite at the `crates/pytorch` root. From this directory:
 uv sync --project reference --group dev
 uv run --project reference --group dev maturin develop --manifest-path reference/Cargo.toml
 uv run --project reference --group dev pytest -c reference/pyproject.toml reference/tests/test_aot.py
-uv run --project reference torchrun --standalone --nproc-per-node=2 reference/examples/spmd.py
 ```
 
 Test ownership:
 
 - `reference/tests`: CPU runtime, host-buffer boundaries, export/region APIs,
-  AOTAutograd, and SPMD.
+  and AOTAutograd.
 - `cuda_lite/tests`: CUDA runtime, layouts, streams, capture, and CUDA-specific
   model regressions.
 - `utils/tests`: PT2 translator operation, dtype, shape, and composite-lowering

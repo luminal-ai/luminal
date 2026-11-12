@@ -29,28 +29,33 @@ def luminal_backend(gm, example_inputs, options=None):
     return _backend(example_inputs).Compiler(**(options or {}))(gm, example_inputs)
 
 
-def eager_or_skip_unsupported(model, *inputs):
-    """Establish the authored eager reference before compiling parity tests.
+def record_translated_targets(monkeypatch) -> list:
+    """Record the ATen targets of every graph the backend hands to the
+    translator from here on, one set per compiled graph.
 
-    A selected device may not implement every dtype/op combination. Such a
-    program has no eager result for the backend to compare against; only
-    PyTorch's explicit capability errors are skips, while every other runtime
-    error remains a test failure.
+    The backend lowers each AOTAutograd graph once, in process, and hands
+    the result to the translator. This observes that hand-off, so a test
+    can require that an op reached the translator itself rather than a
+    decomposition of it, and that a call compiled exactly once.
     """
-    try:
-        return model(*inputs)
-    except (NotImplementedError, RuntimeError) as error:
-        message = str(error).lower()
-        capability_errors = (
-            "not implemented",
-            "not supported",
-            "does not have a deterministic implementation",
+    from luminal_reference import aot_graph
+
+    translated: list[set[str]] = []
+    lower = aot_graph.export_local_graph
+
+    def recording_lower(gm, example_inputs):
+        lowered = lower(gm, example_inputs)
+        translated.append(
+            {
+                str(node.target)
+                for node in lowered[0].graph_module.graph.nodes
+                if node.op == "call_function"
+            }
         )
-        if not any(marker in message for marker in capability_errors):
-            raise
-        pytest.skip(
-            f"eager PyTorch does not implement this operation on the selected device: {error}"
-        )
+        return lowered
+
+    monkeypatch.setattr(aot_graph, "export_local_graph", recording_lower)
+    return translated
 
 
 def compile_for_test(model, examples, *, dynamic_shapes=None, **options):
