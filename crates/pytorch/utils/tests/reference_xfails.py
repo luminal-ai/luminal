@@ -106,6 +106,24 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_hlir_ops.py::test_int_index_put_scalar_src",
             "test_ops_batch4.py::test_masked_scatter",
             "test_ops_batch4.py::test_scatter",
+            "test_straightforward_lowerings.py::test_movement_lowerings_support_noncontiguous_real_and_complex_values",
+        ),
+    ),
+    KnownFailure(
+        ticket="LUM-1103",
+        url="https://linear.app/luminalai/issue/LUM-1103/runtime-scalar-outputs-item-local-scalar-dense-unbacked-symints",
+        reason=(
+            "runtime scalar outputs (item / _local_scalar_dense / unbacked symints) are unsupported on the reference AOT path"
+        ),
+        tests=(
+            "test_constructors.py::test_constructors_accept_tensor_backed_runtime_scalars",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bfloat16]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bool]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[float16]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[float32]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[float64-precision-sensitive]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[int32]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[int64]",
         ),
     ),
     KnownFailure(

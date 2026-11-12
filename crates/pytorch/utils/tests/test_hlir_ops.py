@@ -3497,7 +3497,7 @@ def test_dtype_float32(device: torch.device):
 # ========== Convolution Tests ==========
 
 
-def test_conv1d_no_pad(device: torch.device):
+def _run_conv1d_no_pad(device: torch.device):
     """Conv1d without padding: output length = input - (kernel-1)."""
     model: torch.nn.Module = Conv1dNoPadModel().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3505,6 +3505,10 @@ def test_conv1d_no_pad(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-4)
+
+
+def test_conv1d_no_pad(device: torch.device):
+    _run_conv1d_no_pad(device)
 
 
 def test_conv1d_same_pad(device: torch.device):
@@ -3538,7 +3542,7 @@ def test_conv1d_floor_div_positional(device: torch.device):
     assert torch.allclose(output, original, atol=1e-3, rtol=1e-3)
 
 
-def test_conv2d_no_pad(device: torch.device):
+def _run_conv2d_no_pad(device: torch.device):
     """Conv2d without padding: output spatial = input - (kernel-1)."""
     model: torch.nn.Module = Conv2dNoPadModel().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3546,6 +3550,10 @@ def test_conv2d_no_pad(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-4)
+
+
+def test_conv2d_no_pad(device: torch.device):
+    _run_conv2d_no_pad(device)
 
 
 def test_conv2d_same_pad(device: torch.device):
@@ -3578,7 +3586,7 @@ def test_conv2d_stride(device: torch.device):
     assert torch.allclose(output, original, atol=1e-4)
 
 
-def test_conv2d_dilation(device: torch.device):
+def _run_conv2d_dilation(device: torch.device):
     """Conv2d with dilation=2 preserves the expected spatial shape and values."""
     model: torch.nn.Module = Conv2dDilationModel().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3588,7 +3596,11 @@ def test_conv2d_dilation(device: torch.device):
     assert torch.allclose(output, original, atol=1e-4)
 
 
-def test_conv3d_same_pad(device: torch.device):
+def test_conv2d_dilation(device: torch.device):
+    _run_conv2d_dilation(device)
+
+
+def _run_conv3d_same_pad(device: torch.device):
     """Conv3d exercises the spatial=3 unfold/permute/split path."""
     model: torch.nn.Module = Conv3dSamePadModel().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3596,6 +3608,10 @@ def test_conv3d_same_pad(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-3)
+
+
+def test_conv3d_same_pad(device: torch.device):
+    _run_conv3d_same_pad(device)
 
 
 def test_depthwise_conv1d(device: torch.device):
@@ -3618,7 +3634,7 @@ def test_depthwise_conv2d(device: torch.device):
     assert torch.allclose(output, original, atol=1e-4)
 
 
-def test_depthwise_multiplier_conv2d(device: torch.device):
+def _run_depthwise_multiplier_conv2d(device: torch.device):
     """Depthwise Conv2d with multiplier > 1 should preserve both output channels per input channel."""
     model: torch.nn.Module = DepthwiseMultiplierConv2dModel().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3626,6 +3642,10 @@ def test_depthwise_multiplier_conv2d(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-4)
+
+
+def test_depthwise_multiplier_conv2d(device: torch.device):
+    _run_depthwise_multiplier_conv2d(device)
 
 
 def test_grouped_conv2d(device: torch.device):
@@ -3638,7 +3658,7 @@ def test_grouped_conv2d(device: torch.device):
     assert torch.allclose(output, original, atol=1e-4)
 
 
-def test_grouped_conv2d_groups3_batch4(device: torch.device):
+def _run_grouped_conv2d_groups3_batch4(device: torch.device):
     """Grouped Conv2d with groups=3 and batch>1 exercises the pre-pad + slice path."""
     model: torch.nn.Module = GroupedConv2dGroups3Model().to(device)
     model_compiled: Callable = torch.compile(model, backend=luminal_backend)
@@ -3646,6 +3666,10 @@ def test_grouped_conv2d_groups3_batch4(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-3)
+
+
+def test_grouped_conv2d_groups3_batch4(device: torch.device):
+    _run_grouped_conv2d_groups3_batch4(device)
 
 
 def test_mamba_conv_block(device: torch.device):
