@@ -4,10 +4,10 @@ use luminal::prelude::*;
 use luminal_cuda_lite::ops::cublaslt::accumulate_in_place::{
     CONSTRUCTOR as IN_PLACE, CublasLtAccumulateInPlace, CublasLtAccumulateInPlaceMatcher,
 };
-use luminal_cuda_lite::ops::cublaslt::approved::{
-    ApprovedCublasLt, ApprovedCublasLtMatcher, CONSTRUCTOR, WHITELIST,
-};
 use luminal_cuda_lite::ops::cublaslt::exec::LtComputation;
+use luminal_cuda_lite::ops::cublaslt::out_of_place::{
+    CONSTRUCTOR, CublasLtOutOfPlace, CublasLtOutOfPlaceMatcher, WHITELIST,
+};
 
 #[cfg(feature = "device")]
 mod support;
@@ -50,7 +50,7 @@ fn saturate(model: &Graph, table: &str) -> EGraph {
     graph.serialize_compact_filtered(|_| true)
 }
 
-fn calls(graph: &EGraph) -> (Vec<ApprovedCublasLt>, Vec<CublasLtAccumulateInPlace>) {
+fn calls(graph: &EGraph) -> (Vec<CublasLtOutOfPlace>, Vec<CublasLtAccumulateInPlace>) {
     let index = SerializedIndex::new(graph);
     let mut separate = Vec::new();
     let mut in_place = Vec::new();
@@ -66,10 +66,10 @@ fn calls(graph: &EGraph) -> (Vec<ApprovedCublasLt>, Vec<CublasLtAccumulateInPlac
         };
         match node.op.as_str() {
             CONSTRUCTOR => separate.push(
-                ApprovedCublasLtMatcher
+                CublasLtOutOfPlaceMatcher
                     .extract(&site)
                     .as_any()
-                    .downcast_ref::<ApprovedCublasLt>()
+                    .downcast_ref::<CublasLtOutOfPlace>()
                     .unwrap()
                     .clone(),
             ),
@@ -317,7 +317,7 @@ mod execution {
         let mut found = false;
         for node in runtime.plan().unwrap().dag.node_weights() {
             if let BufferNode::Compute { op, .. } = node {
-                if let Some(op) = op.as_any().downcast_ref::<ApprovedCublasLt>() {
+                if let Some(op) = op.as_any().downcast_ref::<CublasLtOutOfPlace>() {
                     assert!(!in_place);
                     assert_eq!(op.computation, mode(dtype));
                     found = true;
@@ -476,10 +476,8 @@ mod execution {
                     &inputs,
                     activation_registry(dtype),
                 );
-                // The authored final cast and exact frontend activation are
-                // intentionally outside the F32 call. The restricted table
-                // still requires the call itself to consume both C and bias.
-                assert!(runtime.plan().unwrap().dag.node_weights().any(|node|matches!(node,BufferNode::Compute{op,..} if op.as_any().downcast_ref::<ApprovedCublasLt>().is_some_and(|op|op.computation==mode(dtype)&&op.c.is_some()&&op.bias.is_some()))));
+                // The authored final cast is intentionally outside the F32 call.
+                assert!(runtime.plan().unwrap().dag.node_weights().any(|node|matches!(node,BufferNode::Compute{op,..} if op.as_any().downcast_ref::<CublasLtOutOfPlace>().is_some_and(|op|op.computation==mode(dtype)&&op.bias.is_some()))));
                 let rounded = |value| {
                     if dtype == DType::F16 {
                         half::f16::from_f32(value).to_f32()

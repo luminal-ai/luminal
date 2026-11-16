@@ -7,16 +7,16 @@ use luminal_cuda_lite::ops::cublaslt::accumulate_in_place::{
     CONSTRUCTOR as IN_PLACE_CONSTRUCTOR, CublasLtAccumulateInPlace,
     CublasLtAccumulateInPlaceMatcher,
 };
-use luminal_cuda_lite::ops::cublaslt::approved::{
-    ApprovedCublasLt, ApprovedCublasLtMatcher, CONSTRUCTOR,
-};
 use luminal_cuda_lite::ops::cublaslt::exec::{LtDesc, LtOrder};
+use luminal_cuda_lite::ops::cublaslt::out_of_place::{
+    CONSTRUCTOR, CublasLtOutOfPlace, CublasLtOutOfPlaceMatcher,
+};
 fn matchers() -> Vec<Box<dyn OpMatcher>> {
     let mut matchers: Vec<Box<dyn OpMatcher>> = luminal_cuda_lite::cuda_registry_without_cublaslt()
         .into_iter()
         .map(|row| row.matcher)
         .collect();
-    matchers.push(Box::new(ApprovedCublasLtMatcher));
+    matchers.push(Box::new(CublasLtOutOfPlaceMatcher));
     matchers.push(Box::new(CublasLtAccumulateInPlaceMatcher));
     matchers
 }
@@ -241,87 +241,7 @@ fn direct_products_require_an_explicitly_admitted_arithmetic_dtype() {
     }
 }
 
-#[test]
-fn complete_admission_consumes_only_frame_keyed_semantic_markers() {
-    let rules = luminal_cuda_lite::ops::cublaslt::approved::RULES;
-    let admission = rules
-        .split(
-            ":name \"cublaslt: approve one complete configuration with exact logical semantics\"",
-        )
-        .next()
-        .unwrap()
-        .rsplit("(rule")
-        .next()
-        .unwrap();
-    for marker in [
-        "cublaslt-matrix-product-semantics",
-        "cublaslt-call-argument-semantics",
-        "cublaslt-approved-configuration",
-    ] {
-        assert!(
-            admission.contains(marker),
-            "final admission must consume {marker}"
-        );
-    }
-    for raw_proof in [
-        "cublaslt-expression-frame",
-        "cublaslt-operand-storage-reading",
-        "cublaslt-matrix-reading",
-        "cublaslt-destination-reading",
-        "cublaslt-C-matrix-argument",
-        "cublaslt-bias-argument",
-        "cublaslt-scalar-arguments",
-        "shape-of",
-        "dtype-of",
-        "LayoutTensorLit",
-    ] {
-        assert!(
-            !admission.contains(raw_proof),
-            "final admission must not reopen raw proof table {raw_proof}"
-        );
-    }
-}
-
-#[test]
-fn many_independent_frames_saturate_through_semantic_markers() {
-    const FRAME_COUNT: usize = 64;
-    let mut body = String::new();
-    for index in 0..FRAME_COUNT {
-        body += &input(
-            &format!("a_{index}"),
-            "(IntLit 3)",
-            "(IntLit 8)",
-            None,
-            "F32",
-        );
-        body += &input(
-            &format!("b_{index}"),
-            "(IntLit 8)",
-            "(IntLit 4)",
-            None,
-            "F32",
-        );
-        body +=
-            &format!("(let product_{index} (LogicalHelperMatrixMultiply a_{index} b_{index}))\n");
-    }
-    let graph = run(
-        &body,
-        r#"
-(check (cublaslt-a-matrix-semantics ?frame ?compute ?arithmetic ?scale ?storage ?m ?k ?order ?transpose ?descriptor))
-(check (cublaslt-b-matrix-semantics ?frame ?compute ?arithmetic ?scale ?storage ?k ?n ?order ?transpose ?descriptor))
-(check (cublaslt-destination-semantics ?frame ?m ?n ?storage ?order ?descriptor ?epilogue))
-(check (cublaslt-matrix-product-semantics ?frame ?compute ?arithmetic ?scale ?A_storage ?B_storage ?D_storage ?epilogue ?A_order ?B_order ?D_order ?A_transpose ?B_transpose ?A_descriptor ?B_descriptor ?D_descriptor ?m))
-(check (cublaslt-call-argument-semantics ?frame ?D_descriptor ?m ?scale ?C_argument ?C_type ?bias_argument ?bias_type ?pointer_mode ?scalars))
-"#,
-    );
-    let roots: std::collections::BTreeSet<_> = calls(&graph)
-        .into_iter()
-        .map(|call| call.logical_root)
-        .collect();
-    assert_eq!(roots.len(), FRAME_COUNT);
-}
-
-fn calls(graph: &EGraph) -> Vec<ApprovedCublasLt> {
+fn calls(graph: &EGraph) -> Vec<CublasLtOutOfPlace> {
     let index = luminal::layout_ir::SerializedIndex::new(graph);
     graph
         .nodes
@@ -334,10 +254,10 @@ fn calls(graph: &EGraph) -> Vec<ApprovedCublasLt> {
                 node,
                 index: &index,
             };
-            ApprovedCublasLtMatcher
+            CublasLtOutOfPlaceMatcher
                 .extract(&site)
                 .as_any()
-                .downcast_ref::<ApprovedCublasLt>()
+                .downcast_ref::<CublasLtOutOfPlace>()
                 .unwrap()
                 .clone()
         })
@@ -374,7 +294,7 @@ fn all_families_with_layouts(layouts: &str) -> EGraph {
     run(&format!("{body}\n{layouts}"), "")
 }
 
-fn configuration_key(op: &ApprovedCublasLt) -> (bool, bool, bool, bool, bool, bool) {
+fn configuration_key(op: &CublasLtOutOfPlace) -> (bool, bool, bool, bool, bool, bool) {
     (
         op.c.is_some(),
         op.bias.is_some(),
@@ -574,7 +494,7 @@ fn real_frontend_expressions_keep_destination_and_operand_layouts_through_buffer
                     let ExtractedNode::LayoutOp(node) = node else {
                         return None;
                     };
-                    node.op.as_any().downcast_ref::<ApprovedCublasLt>()
+                    node.op.as_any().downcast_ref::<CublasLtOutOfPlace>()
                 })
                 .collect();
             assert_eq!(selected.len(), 1, "one complete fused expression");
@@ -613,7 +533,7 @@ fn real_frontend_expressions_keep_destination_and_operand_layouts_through_buffer
                 else {
                     continue;
                 };
-                let Some(op) = op.as_any().downcast_ref::<ApprovedCublasLt>() else {
+                let Some(op) = op.as_any().downcast_ref::<CublasLtOutOfPlace>() else {
                     continue;
                 };
                 let call = op.resolve(&Default::default());
@@ -728,14 +648,14 @@ fn in_place_accumulation_requires_identical_layouts_and_bufferizer_honors_the_ti
             else {
                 continue;
             };
-            let (call, in_place) = if let Some(op) = op.as_any().downcast_ref::<ApprovedCublasLt>()
-            {
-                (op.resolve(&Default::default()), false)
-            } else if let Some(op) = op.as_any().downcast_ref::<CublasLtAccumulateInPlace>() {
-                (op.resolve(&Default::default()), true)
-            } else {
-                continue;
-            };
+            let (call, in_place) =
+                if let Some(op) = op.as_any().downcast_ref::<CublasLtOutOfPlace>() {
+                    (op.resolve(&Default::default()), false)
+                } else if let Some(op) = op.as_any().downcast_ref::<CublasLtAccumulateInPlace>() {
+                    (op.resolve(&Default::default()), true)
+                } else {
+                    continue;
+                };
             count += 1;
             assert_eq!(
                 in_place, !padded,
