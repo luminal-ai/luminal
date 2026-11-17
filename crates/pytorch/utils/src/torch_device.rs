@@ -1,6 +1,14 @@
-//! Torch's per-tensor `device`. A translated program lives on one device:
-//! its inputs must agree, and no value may sit anywhere else, which is how a
-//! device move inside the graph is refused.
+//! Torch's per-tensor `device`.
+//!
+//! [`program_device`] states the device a program runs on, which the
+//! translator reads for device-specific semantics. It is a fact and never
+//! refuses.
+//!
+//! [`validate_single_device`] is an OPT-IN validation: it refuses a program
+//! whose tensors live on more than one device. Translation and boundary
+//! planning do not call it. A backend that wants the rule calls it itself
+//! before translating, so removing the rule later is deleting that one call
+//! in each backend.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -35,21 +43,27 @@ impl fmt::Display for TorchDevice {
     }
 }
 
-/// The one device the program's tensors live on, or `None` when the export
-/// states no device. Inputs that disagree, or any value on another device,
-/// are refused by name.
-pub fn program_device(
-    parsed: &ParsedPT2,
-    unread: &std::collections::HashSet<&str>,
-) -> Result<Option<TorchDevice>> {
+/// What the program states about devices: the tensors that are host
+/// scalar operands (a rank-zero CPU input, and value-only copies of it), and
+/// the device the program runs on with the input it was read from.
+struct Devices<'a> {
+    host_scalar_carriers: HashSet<&'a str>,
+    program: Option<(String, TorchDevice)>,
+}
+
+fn device_of(parsed: &ParsedPT2, name: &str) -> Option<TorchDevice> {
+    parsed
+        .program
+        .graph_module
+        .graph
+        .tensor_values
+        .get(name)
+        .and_then(|meta| meta.device.as_ref())
+        .map(TorchDevice::from)
+}
+
+fn devices<'a>(parsed: &'a ParsedPT2, unread: &HashSet<&str>) -> Devices<'a> {
     let graph = &parsed.program.graph_module.graph;
-    let device_of = |name: &str| -> Option<TorchDevice> {
-        graph
-            .tensor_values
-            .get(name)
-            .and_then(|meta| meta.device.as_ref())
-            .map(TorchDevice::from)
-    };
     let is_cpu_scalar = |name: &str| {
         graph.tensor_values.get(name).is_some_and(|meta| {
             meta.sizes.is_empty()
@@ -94,41 +108,80 @@ pub fn program_device(
 
     // PyTorch permits a rank-zero CPU tensor as a scalar operand of a CUDA
     // operation. It is a boundary staging exception, not the program's
-    // execution device, so choose the device from ordinary inputs first.
-    let mut program: Option<(String, TorchDevice)> = None;
-    for input in graph.inputs.iter().filter(|input| {
-        input
-            .value_name()
-            .is_none_or(|name| !host_scalar_carriers.contains(name))
-    }) {
-        let Some(name) = input.value_name() else {
-            continue;
-        };
-        // An argument no node reads is never touched, wherever it lives.
-        if unread.contains(name) {
-            continue;
-        }
-        let Some(device) = device_of(name) else {
-            continue;
-        };
-        match &program {
-            None => program = Some((name.to_string(), device)),
-            Some((first, expected)) if *expected != device => bail!(
+    // execution device, so the device is read from ordinary inputs first:
+    // the first one a node reads that states a device. An argument no node
+    // reads is never touched, wherever it lives.
+    let program = graph
+        .inputs
+        .iter()
+        .filter_map(|input| input.value_name())
+        .filter(|name| !host_scalar_carriers.contains(name) && !unread.contains(name))
+        .find_map(|name| Some((name.to_string(), device_of(parsed, name)?)))
+        .or_else(|| {
+            graph.inputs.iter().find_map(|input| {
+                let name = input.value_name()?;
+                Some((name.to_string(), device_of(parsed, name)?))
+            })
+        });
+    Devices {
+        host_scalar_carriers,
+        program,
+    }
+}
+
+/// The device the program runs on, or `None` when the export states no
+/// device: the device of the first input a node reads that states one (a
+/// rank-zero CPU scalar operand does not count). This is a fact the
+/// translator reads; it never refuses. Whether a program may span more than
+/// one device is [`validate_single_device`]'s question, asked by a backend.
+pub fn program_device(parsed: &ParsedPT2, unread: &HashSet<&str>) -> Option<TorchDevice> {
+    devices(parsed, unread).program.map(|(_, device)| device)
+}
+
+/// OPT-IN VALIDATION, TEMPORARY: refuse a program whose tensors live on
+/// more than one device. Inputs that disagree, or any value on another
+/// device (a CPU constant moved with `.to(device)` beside a device
+/// constant, say), are refused by name. A rank-zero CPU scalar operand of a
+/// CUDA program is allowed, as PyTorch allows it.
+///
+/// Translation and boundary planning do not call this. A backend that wants
+/// the rule calls it before translating (the reference and CUDA-lite
+/// compilers do, in their `load`); removing the rule is deleting that call.
+/// Each backend's extension also exposes it to Python as
+/// `validate_single_device(program: bytes)`.
+pub fn validate_single_device(parsed: &ParsedPT2) -> Result<()> {
+    // An argument no node reads is never touched: nothing states or checks
+    // its device.
+    let boundary = crate::boundary::plan(parsed)?;
+    let unread = boundary.unread_tensors();
+    check_single_device(parsed, &unread)
+}
+
+fn check_single_device(parsed: &ParsedPT2, unread: &HashSet<&str>) -> Result<()> {
+    let graph = &parsed.program.graph_module.graph;
+    let Devices {
+        host_scalar_carriers,
+        program,
+    } = devices(parsed, unread);
+    let Some((first, expected)) = program else {
+        return Ok(());
+    };
+
+    for name in graph
+        .inputs
+        .iter()
+        .filter_map(|input| input.value_name())
+        .filter(|name| !host_scalar_carriers.contains(name) && !unread.contains(name))
+    {
+        if let Some(device) = device_of(parsed, name)
+            && device != expected
+        {
+            bail!(
                 "input {first:?} is on {expected} but input {name:?} is on {device}; a program's \
                  inputs must share one device"
-            ),
-            Some(_) => {}
+            );
         }
     }
-    if program.is_none() {
-        program = graph.inputs.iter().find_map(|input| {
-            let name = input.value_name()?;
-            Some((name.to_string(), device_of(name)?))
-        });
-    }
-    let Some((_, expected)) = program else {
-        return Ok(None);
-    };
 
     let mut producers: HashMap<&str, &str> = HashMap::new();
     for node in &graph.nodes {
@@ -144,7 +197,7 @@ pub fn program_device(
         if unread.contains(name.as_str()) {
             continue;
         }
-        if let Some(device) = device_of(name)
+        if let Some(device) = device_of(parsed, name)
             && device != expected
         {
             if expected.kind == "cuda" && host_scalar_carriers.contains(name.as_str()) {
@@ -159,7 +212,7 @@ pub fn program_device(
             );
         }
     }
-    Ok(Some(expected))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -169,8 +222,13 @@ mod tests {
     use crate::translate::test_support::*;
 
     /// The program's device with every argument read.
-    fn program_device_of(parsed: &ParsedPT2) -> Result<Option<TorchDevice>> {
+    fn program_device_of(parsed: &ParsedPT2) -> Option<TorchDevice> {
         program_device(parsed, &Default::default())
+    }
+
+    /// The opt-in single-device rule with every argument read.
+    fn single_device(parsed: &ParsedPT2) -> Result<()> {
+        check_single_device(parsed, &Default::default())
     }
 
     fn device(kind: &str, index: Option<i64>) -> Device {
@@ -225,21 +283,20 @@ mod tests {
     #[test]
     fn a_program_on_one_device_reports_it() {
         let cuda = || Some(device("cuda", Some(0)));
-        let found = program_device_of(&program([cuda(), cuda(), cuda()])).unwrap();
+        let parsed = program([cuda(), cuda(), cuda()]);
+        let found = program_device_of(&parsed);
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
+        single_device(&parsed).unwrap();
     }
 
     #[test]
     fn an_export_that_states_no_device_reports_none() {
-        assert_eq!(
-            program_device_of(&program([None, None, None])).unwrap(),
-            None
-        );
+        assert_eq!(program_device_of(&program([None, None, None])), None);
     }
 
     #[test]
     fn inputs_on_different_devices_are_refused_by_name() {
-        let err = program_device_of(&program([
+        let err = single_device(&program([
             Some(device("cpu", None)),
             Some(device("cuda", Some(0))),
             None,
@@ -269,8 +326,9 @@ mod tests {
             .sizes
             .clear();
 
-        let found = program_device(&parsed, &Default::default()).unwrap();
+        let found = program_device(&parsed, &Default::default());
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
+        single_device(&parsed).unwrap();
     }
 
     #[test]
@@ -306,13 +364,14 @@ mod tests {
             ),
         ];
 
-        let found = program_device(&parsed, &Default::default()).unwrap();
+        let found = program_device(&parsed, &Default::default());
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
+        single_device(&parsed).unwrap();
     }
 
     #[test]
     fn two_cuda_indices_are_different_devices() {
-        let err = program_device_of(&program([
+        let err = single_device(&program([
             Some(device("cuda", Some(0))),
             Some(device("cuda", Some(1))),
             None,
@@ -325,7 +384,7 @@ mod tests {
     #[test]
     fn a_value_moved_to_another_device_is_refused_with_its_producer() {
         let cpu = || Some(device("cpu", None));
-        let err = program_device_of(&program([cpu(), cpu(), Some(device("cuda", Some(0)))]))
+        let err = single_device(&program([cpu(), cpu(), Some(device("cuda", Some(0)))]))
             .unwrap_err()
             .to_string();
         assert!(
@@ -336,20 +395,24 @@ mod tests {
         );
     }
 
+    /// The single-device rule is opt-in: translation reads the program's
+    /// device and does not refuse a device move by itself; a backend that
+    /// wants the rule asks `validate_single_device`.
     #[test]
-    fn translation_refuses_a_device_move() {
+    fn translation_leaves_the_device_rule_to_the_backend() {
         let cpu = || Some(device("cpu", None));
-        let err = match crate::translate::translate(&program([
-            cpu(),
-            cpu(),
-            Some(device("cuda", Some(0))),
-        ])) {
-            Ok(_) => panic!("a device move must refuse"),
-            Err(err) => err.to_string(),
-        };
+        let moved = program([cpu(), cpu(), Some(device("cuda", Some(0)))]);
+        let translation = crate::translate::translate(&moved).unwrap();
+        assert_eq!(
+            translation.device.map(|d| d.to_string()),
+            Some("cpu".to_string())
+        );
+        crate::boundary::plan(&moved).unwrap();
+        let err = validate_single_device(&moved).unwrap_err().to_string();
         assert!(
             err.contains("moving tensors between devices is not translated"),
             "{err}"
         );
+        validate_single_device(&program([cpu(), cpu(), cpu()])).unwrap();
     }
 }

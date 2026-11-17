@@ -150,8 +150,8 @@ pub struct Translation {
     /// The range torch exported for each dynamic dimension the program
     /// names. See the dim_range module.
     pub dim_ranges: std::collections::BTreeMap<Symbol, DimRange>,
-    /// The one device every tensor lives on; `None` when the export states
-    /// no device. See the torch_device module.
+    /// The device the program runs on; `None` when the export states no
+    /// device. See the torch_device module.
     pub device: Option<crate::torch_device::TorchDevice>,
 }
 
@@ -233,7 +233,7 @@ pub(crate) fn opmath_compute(common: DType) -> DType {
 
 struct Translator<'a> {
     cx: Graph,
-    /// The single device stated by the exported program. Some ATen
+    /// The device the exported program runs on. Some ATen
     /// operations have observable device-specific IEEE edge behavior.
     device: Option<crate::torch_device::TorchDevice>,
     /// Exact GELU edge semantics observed from the originating PyTorch CPU
@@ -324,7 +324,10 @@ pub fn translate_with_cpu_gelu_semantics(
         }
         crate::torch_layout::check_strided(name, meta.layout)?;
     }
-    let device = crate::torch_device::program_device(parsed, &unread)?;
+    // The program's device, a fact the lowerings read. Whether a program
+    // may span devices is not decided here: a backend that wants that rule
+    // calls `torch_device::validate_single_device` itself.
+    let device = crate::torch_device::program_device(parsed, &unread);
     let sym_dim_map = parsed.build_sym_dim_map();
     let symbol_ranges = sympy::sym_char_ranges(&sym_dim_map);
     let mut t = Translator {

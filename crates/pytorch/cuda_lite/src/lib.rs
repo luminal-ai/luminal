@@ -1002,6 +1002,16 @@ fn compile_graph(
     load(&parsed, input_layouts, output_layouts, output_aliases)
 }
 
+/// Opt-in validation: refuse a program handed over in process whose tensors
+/// live on more than one device. Translation and `boundary_plan` do not
+/// refuse that by themselves; see
+/// `luminal_pytorch_utils::validate_single_device`.
+#[pyfunction]
+fn validate_single_device(program: &[u8]) -> PyResult<()> {
+    let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
+    luminal_pytorch_utils::validate_single_device(&parsed).map_err(to_py)
+}
+
 /// The boundary of a program handed over in process, read off the program
 /// alone: `(arguments, output leaves, written tensors)`. See
 /// `CompiledGraph.input_slots` and `output_slots` for the first two rows;
@@ -1028,6 +1038,9 @@ fn load(
     output_layouts: Vec<(String, String, Vec<String>)>,
     output_aliases: Vec<(String, String)>,
 ) -> PyResult<CompiledGraph> {
+    // Opt-in rule: this backend refuses a program that spans devices. Delete
+    // this line to drop it.
+    luminal_pytorch_utils::validate_single_device(parsed).map_err(to_py)?;
     let translation = translate(parsed).map_err(to_py)?;
     let bounds = luminal_pytorch_utils::symbol_bounds(&translation, parsed).map_err(to_py)?;
     let dims: DynMap = translation.dims.iter().map(|(k, v)| (*k, *v)).collect();
@@ -1080,6 +1093,7 @@ fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledGraph>()?;
     m.add_function(wrap_pyfunction!(compile_graph, m)?)?;
     m.add_function(wrap_pyfunction!(boundary_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_single_device, m)?)?;
     m.add_function(wrap_pyfunction!(forwarding_code, m)?)?;
     // Test hooks for the shared slot readers and writers; no call path
     // goes through them.
