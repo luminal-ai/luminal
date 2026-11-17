@@ -27,7 +27,7 @@
 
 use anyhow::Result;
 use luminal::prelude::DynMap;
-use luminal_torch_slots::TensorInfo;
+use luminal_torch_slots::{DeviceType, TensorInfo};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -41,6 +41,11 @@ pyo3::create_exception!(
     PyRuntimeError,
     "A tensor the CUDA backend cannot bind in place."
 );
+
+/// torch's spelling of the one device type this runtime reads and writes.
+/// A tensor argument on any other device is refused before its data pointer
+/// is bound as device memory.
+const DEVICE: &str = "cuda";
 
 fn refuse(error: anyhow::Error) -> PyErr {
     BoundaryRefusal::new_err(format!("{error:#}"))
@@ -90,6 +95,10 @@ impl Executable {
             .code
             .boundary
             .read_arguments(args, "luminal_torch_cuda_lite_runtime")?;
+        let device = DeviceType::named(py, DEVICE)?;
+        if let Some(refusal) = arguments.off_device(&self.code.boundary, args, device, DEVICE)? {
+            return Err(BoundaryRefusal::new_err(refusal));
+        }
         let integers = arguments.integers;
         let tensors: Vec<(usize, TensorInfo)> = arguments
             .tensors
@@ -159,9 +168,7 @@ mod device {
     use luminal_cuda_lite::stream::StreamExecutable;
     use luminal_torch_code::to_py;
     use luminal_torch_slots::read_tensor;
-    use luminal_torch_slots::{
-        Device, DeviceType, TorchDtype, current_cuda_stream, empty_strided, view_of,
-    };
+    use luminal_torch_slots::{Device, TorchDtype, current_cuda_stream, empty_strided, view_of};
     use rustc_hash::FxHashMap;
 
     use super::*;
@@ -231,7 +238,7 @@ mod device {
                     &constant.strides,
                     constant.dtype,
                     Device {
-                        kind: DeviceType::Cuda,
+                        kind: DeviceType::named(py, DEVICE)?,
                         index,
                     },
                 )?;
@@ -333,7 +340,7 @@ mod device {
                 return Ok(Vec::new());
             };
             let on = Device {
-                kind: DeviceType::Cuda,
+                kind: DeviceType::named(py, DEVICE)?,
                 index: session.index,
             };
             // The stream the caller's work is queued on, which is the one

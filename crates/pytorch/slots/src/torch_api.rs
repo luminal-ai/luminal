@@ -11,11 +11,13 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 
 use libloading::Library;
-use pyo3::exceptions::{PyImportError, PyRuntimeError};
+use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 
-use crate::tensor::{DeviceType, TorchDtype};
+use std::sync::Mutex;
+
+use crate::tensor::TorchDtype;
 
 /// `AtenTensorHandle`: an owning reference to one torch tensor.
 pub(crate) type Handle = *mut c_void;
@@ -59,9 +61,14 @@ pub(crate) struct TorchApi {
     last_error: unsafe extern "C" fn() -> *const c_char,
     pub layout_strided: i32,
     dtypes: Vec<(TorchDtype, i32)>,
-    devices: Vec<(DeviceType, i32)>,
-    /// Keeps the libraries mapped for as long as the pointers above exist.
-    _libraries: Vec<Library>,
+    /// The device type codes resolved so far, by torch's name for them.
+    device_types: Mutex<Vec<(String, i32)>>,
+    version: String,
+    /// libtorch_cpu, where every device type's code is exported.
+    cpu: Library,
+    /// Keeps libtorch_cuda mapped, when torch has it, for as long as the
+    /// pointer above into it exists.
+    _cuda: Option<Library>,
 }
 
 static API: PyOnceLock<TorchApi> = PyOnceLock::new();
@@ -92,15 +99,6 @@ impl TorchApi {
                 let code: Code = symbols.get(&format!("aoti_torch_dtype_{}", dtype.name()))?;
                 // SAFETY: a getter with no arguments that returns a constant.
                 Ok((*dtype, unsafe { code() }))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let devices = DeviceType::ALL
-            .iter()
-            .map(|device| {
-                let code: Code =
-                    symbols.get(&format!("aoti_torch_device_type_{}", device.name()))?;
-                // SAFETY: as above.
-                Ok((*device, unsafe { code() }))
             })
             .collect::<PyResult<Vec<_>>>()?;
         let layout_strided: Code = symbols.get("aoti_torch_layout_strided")?;
@@ -142,8 +140,10 @@ impl TorchApi {
             // SAFETY: a getter with no arguments that returns a constant.
             layout_strided: unsafe { layout_strided() },
             dtypes,
-            devices,
-            _libraries: cpu_and(cuda, cpu),
+            device_types: Mutex::new(Vec::new()),
+            version,
+            cpu,
+            _cuda: cuda,
         })
     }
 
@@ -189,26 +189,45 @@ impl TorchApi {
             .map(|(dtype, _)| *dtype)
     }
 
-    pub fn device_code(&self, device: DeviceType) -> i32 {
-        self.devices
-            .iter()
-            .find(|(known, _)| *known == device)
-            .map(|(_, code)| *code)
-            .expect("every DeviceType was resolved at load")
+    /// torch's code for the device type it spells `name`: what
+    /// `aoti_torch_device_type_<name>()` returns. torch's C header declares
+    /// one such getter per device type it knows, so the names a running
+    /// torch accepts are exactly the getters it exports.
+    pub fn device_type(&self, name: &str) -> PyResult<i32> {
+        let mut known = self
+            .device_types
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, code)) = known.iter().find(|(known, _)| known == name) {
+            return Ok(*code);
+        }
+        // A device type's name is a lowercase identifier; anything else
+        // cannot complete a symbol name.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(PyValueError::new_err(format!(
+                "{name:?} is not a torch device type name"
+            )));
+        }
+        let symbol = format!("aoti_torch_device_type_{name}");
+        // SAFETY: the header declares every `aoti_torch_device_type_*` as a
+        // function with no arguments that returns the type's code.
+        let getter = unsafe { self.cpu.get::<Code>(symbol.as_bytes()) }
+            .map(|symbol| *symbol)
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "torch {} has no device type named {name:?}: it exports no `{symbol}`",
+                    self.version
+                ))
+            })?;
+        // SAFETY: a getter with no arguments that returns a constant.
+        let code = unsafe { getter() };
+        known.push((name.to_string(), code));
+        Ok(code)
     }
-
-    pub fn device_of(&self, code: i32) -> Option<DeviceType> {
-        self.devices
-            .iter()
-            .find(|(_, known)| *known == code)
-            .map(|(device, _)| *device)
-    }
-}
-
-fn cpu_and(cuda: Option<Library>, cpu: Library) -> Vec<Library> {
-    let mut libraries = vec![cpu];
-    libraries.extend(cuda);
-    libraries
 }
 
 /// Open a library torch has already loaded. Opening it again returns the

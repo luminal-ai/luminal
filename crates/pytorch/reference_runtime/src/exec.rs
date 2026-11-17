@@ -13,6 +13,11 @@ use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
 use luminal_reference::{ReferenceRuntime, TypedBuffer};
 use luminal_torch_code::to_py;
 use luminal_torch_slots::{Device, DeviceType, TensorInfo, TorchDtype, empty_strided, read_tensor};
+
+/// torch's spelling of the one device this runtime reads and writes: the
+/// host. A tensor's elements are read through its data pointer as host
+/// memory, so a tensor on any other device is refused before that.
+const DEVICE: &str = "cpu";
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -127,6 +132,10 @@ impl Executable {
         let arguments = code
             .boundary
             .read_arguments(args, "luminal_torch_reference_runtime")?;
+        let host = DeviceType::named(py, DEVICE)?;
+        if let Some(refusal) = arguments.off_device(&code.boundary, args, host, DEVICE)? {
+            return Err(PyRuntimeError::new_err(refusal));
+        }
         let mut staged: Vec<(usize, TypedBuffer)> = Vec::new();
         let mut from_tensors: Vec<(Symbol, usize)> = Vec::new();
         for argument in &arguments.tensors {
@@ -379,7 +388,7 @@ fn new_tensor<'py>(
         &contiguous_strides(shape),
         dtype,
         Device {
-            kind: DeviceType::Cpu,
+            kind: DeviceType::named(py, DEVICE)?,
             index: -1,
         },
     )?;
@@ -404,8 +413,9 @@ mod tests {
             shape: shape.to_vec(),
             strides: strides.to_vec(),
             dtype: TorchDtype::Float32,
+            // Any code: these tests read only the shape and strides.
             device: Device {
-                kind: DeviceType::Cpu,
+                kind: DeviceType::from_code(0),
                 index: -1,
             },
             storage_offset: 0,

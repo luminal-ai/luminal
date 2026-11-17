@@ -40,6 +40,6 @@ mod torch_api;
 pub use scalar::{read_bool, read_float, read_int};
 #[cfg(feature = "python")]
 pub use tensor::{
-    Device, DeviceType, TensorInfo, TorchDtype, current_cuda_stream, empty_strided, read_tensor,
-    view_of,
+    Device, DeviceType, TensorInfo, TorchDtype, current_cuda_stream, empty_strided, is_tensor,
+    read_tensor, view_of,
 };

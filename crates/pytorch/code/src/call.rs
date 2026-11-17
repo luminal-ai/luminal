@@ -5,7 +5,7 @@
 //! way, states the dimensions, runs its program and produces its rows.
 
 use luminal::prelude::{DynMap, IntExpr, Symbol};
-use luminal_torch_slots::{TensorInfo, read_int, read_tensor};
+use luminal_torch_slots::{DeviceType, TensorInfo, is_tensor, read_int, read_tensor};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyList, PyString};
@@ -50,6 +50,35 @@ pub struct Arguments {
     pub integers: Vec<(Symbol, usize)>,
 }
 
+impl Arguments {
+    /// The refusal of the first tensor argument that is not on the device
+    /// type `device`, the one the backend reads; `None` when every tensor
+    /// is on it. `name` is torch's spelling of that device type. The
+    /// refusal names the argument, the device it is on, as torch spells it,
+    /// and the device the backend reads.
+    pub fn off_device(
+        &self,
+        boundary: &Boundary,
+        args: &Bound<'_, PyList>,
+        device: DeviceType,
+        name: &str,
+    ) -> PyResult<Option<String>> {
+        let Some(argument) = self
+            .tensors
+            .iter()
+            .find(|argument| argument.info.device.kind != device)
+        else {
+            return Ok(None);
+        };
+        let on = args.get_item(argument.slot)?.getattr("device")?.str()?;
+        Ok(Some(format!(
+            "argument '{}' is a tensor on device {on}, and this backend reads {name} tensors \
+             only",
+            boundary.slot_names[argument.slot]
+        )))
+    }
+}
+
 impl Boundary {
     /// Read every slot of a call. Nothing is filtered: an argument the
     /// program does not read is not looked at. `runtime` names the package
@@ -69,11 +98,20 @@ impl Boundary {
             match action {
                 SlotAction::Read { input } => {
                     let value = args.get_item(slot)?;
-                    let info = read_tensor(&value).map_err(|_| {
-                        PyTypeError::new_err(format!(
-                            "argument '{name}' is a tensor slot and was called with a {}",
-                            type_name(&value)
-                        ))
+                    let info = read_tensor(&value).map_err(|error| {
+                        if is_tensor(&value).unwrap_or(false) {
+                            // A tensor that cannot be read as strided
+                            // elements: torch's reason, by the slot's name.
+                            PyTypeError::new_err(format!(
+                                "argument '{name}': {}",
+                                error.value(value.py())
+                            ))
+                        } else {
+                            PyTypeError::new_err(format!(
+                                "argument '{name}' is a tensor slot and was called with a {}",
+                                type_name(&value)
+                            ))
+                        }
                     })?;
                     tensors.push(TensorArgument {
                         slot,

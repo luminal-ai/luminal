@@ -115,38 +115,41 @@ impl TorchDtype {
     }
 }
 
-/// The kind of device a tensor lives on. `name` is torch's own spelling
-/// (`torch.device("cuda")`).
+/// The kind of device a tensor lives on, as torch numbers it: the value of
+/// torch's own `c10::DeviceType`, which its C entry points read and take.
+///
+/// This crate keeps no list of devices and names none. A tensor is read on
+/// whatever device it lives on, and its code is reported as torch states it.
+/// A backend that needs the code of the device it runs on asks torch for it
+/// by torch's own spelling with [`DeviceType::named`] (`"cpu"`, `"cuda"`, or
+/// for a device torch registers at run time, its generic name, for example
+/// `"privateuse1"`), and decides for itself which devices it accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DeviceType {
-    Cpu,
-    Cuda,
-    Mps,
-    Xpu,
-    Meta,
-}
+pub struct DeviceType(i32);
 
 impl DeviceType {
-    pub const ALL: [DeviceType; 5] = [
-        DeviceType::Cpu,
-        DeviceType::Cuda,
-        DeviceType::Mps,
-        DeviceType::Xpu,
-        DeviceType::Meta,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            DeviceType::Cpu => "cpu",
-            DeviceType::Cuda => "cuda",
-            DeviceType::Mps => "mps",
-            DeviceType::Xpu => "xpu",
-            DeviceType::Meta => "meta",
-        }
+    /// The device type torch numbers `code`.
+    pub const fn from_code(code: i32) -> Self {
+        Self(code)
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|device| device.name() == name)
+    /// torch's number for this device type.
+    pub const fn code(self) -> i32 {
+        self.0
+    }
+
+    /// The device type torch spells `name`: the value of
+    /// `aoti_torch_device_type_<name>()` in the running torch. A name the
+    /// running torch exports no such entry point for is refused, naming it.
+    /// Each name is resolved once per process.
+    pub fn named(py: Python<'_>, name: &str) -> PyResult<Self> {
+        api(py)?.device_type(name).map(Self)
+    }
+}
+
+impl std::fmt::Display for DeviceType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "torch device type {}", self.0)
     }
 }
 
@@ -260,11 +263,20 @@ impl Drop for Owned<'_> {
     }
 }
 
+/// Whether a value is a `torch.Tensor` (a subclass is one too): what
+/// [`read_tensor`] accepts before it reads anything.
+pub fn is_tensor(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let api = api(value.py())?;
+    Ok(Owned::of(api, value).is_ok())
+}
+
 /// Read the tensor in a slot.
 ///
 /// The value must be a `torch.Tensor` (a subclass is one too; whether a
 /// backend accepts subclasses is its own decision) with a strided layout.
-/// Nothing is copied and nothing is synchronized.
+/// It is read on whatever device it lives on: whether a backend accepts
+/// that device is the backend's decision too. Nothing is copied and nothing
+/// is synchronized.
 pub fn read_tensor(value: &Bound<'_, PyAny>) -> PyResult<TensorInfo> {
     let py = value.py();
     let api = api(py)?;
@@ -286,12 +298,9 @@ pub fn read_tensor(value: &Bound<'_, PyAny>) -> PyResult<TensorInfo> {
             "the tensor's dtype (torch code {dtype_code}) is not one this build reads"
         ))
     })?;
-    let device_code = tensor.read(py, api.device_type, "read a tensor's device")?;
-    let kind = api.device_of(device_code).ok_or_else(|| {
-        PyTypeError::new_err(format!(
-            "the tensor's device type (torch code {device_code}) is not one this build reads"
-        ))
-    })?;
+    // Whatever device the tensor is on is reported as torch numbers it;
+    // whether a backend accepts it is that backend's decision.
+    let kind = DeviceType::from_code(tensor.read(py, api.device_type, "read a tensor's device")?);
     let data: *mut c_void = {
         let mut pointer: *mut c_void = ptr::null_mut();
         // SAFETY: `handle` is live and `pointer` is a valid place to write.
@@ -316,8 +325,10 @@ pub fn read_tensor(value: &Bound<'_, PyAny>) -> PyResult<TensorInfo> {
 /// allocated by torch on `device`.
 ///
 /// torch owns the memory: it comes from torch's allocator for that device
-/// (the caching allocator on CUDA) and is released when the last Python
-/// reference goes away. Strides are in elements and need not be contiguous.
+/// (the caching allocator on CUDA, a registered backend's own allocator for
+/// a device torch registers at run time) and is released when the last
+/// Python reference goes away. Strides are in elements and need not be
+/// contiguous.
 pub fn empty_strided<'py>(
     py: Python<'py>,
     shape: &[i64],
@@ -342,7 +353,7 @@ pub fn empty_strided<'py>(
             shape.as_ptr(),
             strides.as_ptr(),
             api.dtype_code(dtype),
-            api.device_code(device.kind),
+            device.kind.code(),
             device.index,
             &mut handle,
         )

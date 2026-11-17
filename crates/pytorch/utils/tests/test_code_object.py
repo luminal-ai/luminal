@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 import torch
 from backend_test_utils import selected_backend
 from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
@@ -63,6 +64,27 @@ def test_a_compiled_graph_is_its_bytes(device):
     assert type(loaded) is _runtime().Code
     assert loaded.code == code.code
     (out,) = loaded(list(args))
+    torch.testing.assert_close(out, affine(*args), **_TOLERANCE)
+
+
+def test_a_tensor_on_another_device_is_refused_by_name(device):
+    """Each runtime reads the one device it runs on, and a tensor argument on
+    any other device is refused before its data pointer is bound, naming the
+    argument, the device it is on and the device the runtime reads."""
+
+    def affine(x, w, b):
+        return torch.relu(x @ w + b)
+
+    args = _affine_inputs(device)
+    _, compiler = _compiled(affine, *args)
+    code = compiler.graphs[0].program
+    elsewhere = torch.empty_like(args[0], device="meta")
+    with pytest.raises(
+        RuntimeError, match=rf"on device meta.*reads {device.type} tensors"
+    ):
+        code([elsewhere, *args[1:]])
+    # The refusal leaves the program as it was: a call on its device runs.
+    (out,) = code(list(args))
     torch.testing.assert_close(out, affine(*args), **_TOLERANCE)
 
 

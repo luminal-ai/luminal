@@ -226,8 +226,9 @@ mod tests {
             shape: shape.to_vec(),
             strides: strides.to_vec(),
             dtype: TorchDtype::Float32,
+            // Any code: the call tables never read the device type.
             device: Device {
-                kind: DeviceType::Cuda,
+                kind: DeviceType::from_code(0),
                 index: 0,
             },
             storage_offset: 0,

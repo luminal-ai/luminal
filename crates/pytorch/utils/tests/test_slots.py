@@ -28,13 +28,15 @@ def _index(device):
     return -1
 
 
-def _as_torch_states_it(tensor, device):
+def _as_torch_states_it(slots, tensor, device):
     return (
         tensor.data_ptr(),
         list(tensor.shape),
         list(tensor.stride()),
         str(tensor.dtype).removeprefix("torch."),
-        device.type,
+        # The device type is torch's code for it, which the slots ask torch
+        # for by torch's own spelling: the slot crate names no device.
+        slots.device_type(device.type),
         _index(device),
         tensor.storage_offset(),
     )
@@ -55,7 +57,41 @@ _TENSORS = {
 @pytest.mark.parametrize("case", sorted(_TENSORS))
 def test_a_tensor_slot_reads_as_torch_states_it(slots, device, case):
     tensor = _TENSORS[case]()
-    assert tuple(slots.read_tensor(tensor)) == _as_torch_states_it(tensor, device)
+    assert tuple(slots.read_tensor(tensor)) == _as_torch_states_it(
+        slots, tensor, device
+    )
+
+
+def test_a_device_type_is_torchs_code_for_torchs_name(slots, device):
+    """A device type resolves by torch's own spelling, to the code torch
+    reads a tensor on that device with. torch's generic name for a device
+    registered at run time resolves the same way."""
+    assert slots.read_tensor(torch.ones(2))[4] == slots.device_type(device.type)
+    codes = {name: slots.device_type(name) for name in ("cpu", "meta", "privateuse1")}
+    assert len(set(codes.values())) == len(codes)
+    # The same name resolves to the same code every time.
+    assert slots.device_type("cpu") == codes["cpu"]
+
+
+@pytest.mark.parametrize("name", ["not_a_device", "Cpu", "", "cpu; rm"])
+def test_a_device_type_torch_does_not_have_is_refused_by_name(slots, name):
+    with pytest.raises(ValueError, match="device type"):
+        slots.device_type(name)
+
+
+def test_a_tensor_on_any_device_is_read_with_torchs_code(slots):
+    """Reading never refuses a tensor because of the device it is on: the
+    code torch states is reported, and the backend decides."""
+    tensor = torch.empty(2, 3, device="meta")
+    _, shape, strides, dtype, kind, _, offset = slots.read_tensor(tensor)
+    assert (shape, strides, dtype, offset) == ([2, 3], [3, 1], "float32", 0)
+    assert kind == slots.device_type("meta")
+    assert kind != slots.device_type("cpu")
+
+
+def test_an_output_on_a_device_torch_does_not_have_is_refused_by_name(slots):
+    with pytest.raises(ValueError, match='no device type named "nowhere"'):
+        slots.empty_strided([2], [1], "float32", "nowhere", -1)
 
 
 def test_a_tensor_with_no_elements_has_no_address(slots, device):

@@ -14,34 +14,27 @@ fn dtype(name: &str) -> PyResult<TorchDtype> {
         .ok_or_else(|| PyValueError::new_err(format!("{name:?} is not a torch dtype name")))
 }
 
-fn device(name: &str, index: i32) -> PyResult<Device> {
-    let kind = DeviceType::from_name(name)
-        .ok_or_else(|| PyValueError::new_err(format!("{name:?} is not a torch device type")))?;
-    Ok(Device { kind, index })
+/// torch's code for the device type it spells `name`.
+#[pyfunction]
+fn device_type(py: Python<'_>, name: &str) -> PyResult<i32> {
+    Ok(DeviceType::named(py, name)?.code())
 }
 
-/// `(data, shape, strides, dtype, device type, device index, storage
-/// offset)` of the tensor in a slot.
+/// `(data, shape, strides, dtype, device type code, device index, storage
+/// offset)` of the tensor in a slot. The device type is torch's code for
+/// it, as torch states it.
 #[pyfunction]
 #[allow(clippy::type_complexity)]
 fn read_tensor(
     value: &Bound<'_, PyAny>,
-) -> PyResult<(
-    usize,
-    Vec<i64>,
-    Vec<i64>,
-    &'static str,
-    &'static str,
-    i32,
-    i64,
-)> {
+) -> PyResult<(usize, Vec<i64>, Vec<i64>, &'static str, i32, i32, i64)> {
     let info = crate::read_tensor(value)?;
     Ok((
         info.data,
         info.shape,
         info.strides,
         info.dtype.name(),
-        info.device.kind.name(),
+        info.device.kind.code(),
         info.device.index,
         info.storage_offset,
     ))
@@ -77,7 +70,10 @@ fn empty_strided<'py>(
         &shape,
         &strides,
         dtype(dtype_name)?,
-        device(device_type, device_index)?,
+        Device {
+            kind: DeviceType::named(py, device_type)?,
+            index: device_index,
+        },
     )
 }
 
@@ -126,6 +122,7 @@ fn element_size(dtype_name: &str) -> PyResult<usize> {
 pub fn add_to(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let module = PyModule::new(parent.py(), "_slots")?;
     module.add_function(wrap_pyfunction!(read_tensor, &module)?)?;
+    module.add_function(wrap_pyfunction!(device_type, &module)?)?;
     module.add_function(wrap_pyfunction!(read_int, &module)?)?;
     module.add_function(wrap_pyfunction!(read_float, &module)?)?;
     module.add_function(wrap_pyfunction!(read_bool, &module)?)?;
