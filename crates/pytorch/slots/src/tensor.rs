@@ -27,6 +27,7 @@ pub enum TorchDtype {
     Bfloat16,
     Float32,
     Float64,
+    Complex32,
     Complex64,
     Complex128,
     Float8E5m2,
@@ -36,7 +37,7 @@ pub enum TorchDtype {
 }
 
 impl TorchDtype {
-    pub const ALL: [TorchDtype; 19] = [
+    pub const ALL: [TorchDtype; 20] = [
         TorchDtype::Bool,
         TorchDtype::Uint8,
         TorchDtype::Int8,
@@ -50,6 +51,7 @@ impl TorchDtype {
         TorchDtype::Bfloat16,
         TorchDtype::Float32,
         TorchDtype::Float64,
+        TorchDtype::Complex32,
         TorchDtype::Complex64,
         TorchDtype::Complex128,
         TorchDtype::Float8E5m2,
@@ -73,6 +75,7 @@ impl TorchDtype {
             TorchDtype::Bfloat16 => "bfloat16",
             TorchDtype::Float32 => "float32",
             TorchDtype::Float64 => "float64",
+            TorchDtype::Complex32 => "complex32",
             TorchDtype::Complex64 => "complex64",
             TorchDtype::Complex128 => "complex128",
             TorchDtype::Float8E5m2 => "float8_e5m2",
@@ -99,7 +102,10 @@ impl TorchDtype {
             TorchDtype::Int16 | TorchDtype::Uint16 | TorchDtype::Float16 | TorchDtype::Bfloat16 => {
                 2
             }
-            TorchDtype::Int32 | TorchDtype::Uint32 | TorchDtype::Float32 => 4,
+            TorchDtype::Int32
+            | TorchDtype::Uint32
+            | TorchDtype::Float32
+            | TorchDtype::Complex32 => 4,
             TorchDtype::Int64
             | TorchDtype::Uint64
             | TorchDtype::Float64

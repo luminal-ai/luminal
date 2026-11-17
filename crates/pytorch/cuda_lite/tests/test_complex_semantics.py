@@ -1,4 +1,4 @@
-import luminal_cuda_lite
+import luminal_torch_cuda_lite_compiler
 import pytest
 import torch
 
@@ -25,7 +25,7 @@ def test_complex_logcumsumexp_preserves_ieee_edges():
     module = ComplexLogcumsumexpEdges()
     compiled = torch.compile(
         module,
-        backend=luminal_cuda_lite.Compiler(search_iterations=1),
+        backend=luminal_torch_cuda_lite_compiler.Compiler(search_iterations=1),
         fullgraph=True,
     )
     torch.testing.assert_close(

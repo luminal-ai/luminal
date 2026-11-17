@@ -484,29 +484,61 @@ def _placeholder_argument(node: torch.fx.Node, value: Any) -> Any:
     return ConstantArgument(name=node.name, value=value)
 
 
+def _stated_symbols(placeholders) -> set:
+    """Every symbol a call's arguments state: in a tensor argument's sizes,
+    strides or storage offset, or an integer, float or bool argument's own
+    expression."""
+    stated = set()
+
+    def add(value):
+        if isinstance(value, _SYMBOLIC_SCALARS):
+            stated.update(value.node.expr.free_symbols)
+
+    for node in placeholders:
+        value = _value(node)
+        if isinstance(value, torch.Tensor):
+            for size in (*value.shape, *value.stride(), value.storage_offset()):
+                add(size)
+        else:
+            add(value)
+    return stated
+
+
 def _box_plain_scalar_leaves(gm, placeholders) -> tuple:
     """Box each output leaf a node computes as a plain Python scalar into a
     rank-zero tensor, and return those leaves' positions.
 
-    The program computes tensors. A symbolic scalar leaf is an expression
-    over sizes and is not touched here; a placeholder leaf is the caller's
+    The program computes tensors. A symbolic scalar leaf over sizes is an
+    expression and is not touched here; a placeholder leaf is the caller's
     own object. What is left is a number a node produced with no symbol
-    behind it, which the program returns as a rank-zero tensor and the
-    adapter unboxes with ``.item()``.
+    behind it, or a symbolic integer or bool over a symbol no argument of
+    the call states (an ``item()``, which torch traces as a fresh symbol):
+    model data, not an expression over sizes. The program returns it as a
+    rank-zero tensor and the adapter unboxes it with ``.item()``.
     """
     from torch._guards import detect_fake_mode
 
     output = next(node for node in gm.graph.nodes if node.op == "output")
     leaves, spec = tree_flatten(output.args[0])
     arguments = set(placeholders)
-    dtypes = ((bool, torch.bool), (int, torch.int64), (float, torch.float64))
+    # A symbolic float stays an expression: Dynamo keeps a float `item()`
+    # outside the graph, so only integers and bools arrive unbacked.
+    stated = _stated_symbols(placeholders)
+    dtypes = (
+        ((bool, torch.SymBool), torch.bool),
+        ((int, torch.SymInt), torch.int64),
+        (float, torch.float64),
+    )
     boxed = []
     for position, leaf in enumerate(leaves):
         if not isinstance(leaf, torch.fx.Node) or leaf in arguments:
             continue
         value = _value(leaf)
         dtype = next((dtype for kind, dtype in dtypes if isinstance(value, kind)), None)
-        if dtype is None or isinstance(value, _SYMBOLIC_SCALARS):
+        if dtype is None or (
+            isinstance(value, _SYMBOLIC_SCALARS)
+            and value.node.expr.free_symbols <= stated
+        ):
             continue
         with gm.graph.inserting_before(output):
             box = gm.graph.call_function(

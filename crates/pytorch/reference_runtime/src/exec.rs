@@ -132,8 +132,14 @@ impl Executable {
         for argument in &arguments.tensors {
             let name = &code.boundary.slot_names[argument.slot];
             let declared = &code.inputs[argument.input];
+            // A complex tensor's storage shape has one more axis, its two
+            // real components, which is the shape the program declares.
+            let mut shape = argument.info.shape.clone();
+            if buffers::is_complex(argument.info.dtype) {
+                shape.push(2);
+            }
             from_tensors.extend(
-                stated_dimensions(&declared.shape, &argument.info.shape)
+                stated_dimensions(&declared.shape, &shape)
                     .with_context(|| format!("argument '{name}'"))
                     .map_err(to_py)?,
             );
@@ -173,9 +179,14 @@ impl Executable {
             })
             .map_err(to_py)?;
             for (row, dtype) in code.rows.iter().zip(row_dtypes.iter()) {
-                let shape = resolve(&row.shape, dims)
+                let mut shape = resolve(&row.shape, dims)
                     .with_context(|| format!("output {:?}", row.name))
                     .map_err(to_py)?;
+                // A complex row is computed as its interleaved components;
+                // the caller receives the complex tensor over those bytes.
+                if buffers::is_complex(row.dtype) {
+                    shape.pop();
+                }
                 let buffer = runtime.get_buffer(row.buffer).map_err(to_py)?;
                 let elements = buffers::buffer_bytes(*dtype, buffer).map_err(to_py)?;
                 let tensor = new_tensor(py, &row.name, row.dtype, &shape, elements)?;

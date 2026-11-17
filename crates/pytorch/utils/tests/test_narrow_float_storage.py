@@ -153,8 +153,7 @@ ORDERING_OPS = (
 
 @pytest.mark.parametrize("dtype", NARROW)
 @pytest.mark.parametrize("fn,exact_tie_indices", ORDERING_OPS)
-def test_ordering_ops_on_narrow_storage_match_bitwise(fn, exact_tie_indices, dtype
-):
+def test_ordering_ops_on_narrow_storage_match_bitwise(fn, exact_tie_indices, dtype):
     """Sorting, selecting and comparing preserve values exactly. Stable and
     deterministic operations also preserve indices exactly; unstable ordering
     operations may choose any source index within an equal-value tie."""

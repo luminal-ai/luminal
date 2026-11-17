@@ -110,15 +110,13 @@ def test_a_dtype_with_no_storage_dtype_is_refused_by_name():
     assert "uint16" in message, message
 
 
-def test_complex_boundary_is_the_same_interleaved_component_storage():
-    """Complex stays complex at the caller boundary while the translated
-    graph addresses the exact same bytes as a trailing real/imaginary axis."""
+def test_a_complex_boundary_is_refused_by_name():
+    """The code-object CUDA runtime does not yet bind complex storage (main
+    #629 bound it as interleaved real components; not carried here), so a
+    complex boundary tensor is refused by name rather than misread."""
     value = _Boundary((3, 4), (4, 1), dtype=torch.complex64)
-    assert boundary.boundary_shape(value) == (3, 4, 2)
-    assert boundary.boundary_layout("x", value) == _chain((8, 2, 1))
-
-    binding = _binding("x", (3, 4, 2), _chain((8, 2, 1)), torch.complex64)
-    boundary.check_binding(binding, torch.empty(3, 4, dtype=torch.complex64))
+    with pytest.raises(boundary.UnsupportedBoundary, match="complex64"):
+        boundary.boundary_layout("x", value)
 
 
 def test_a_negative_stride_is_refused_by_name():

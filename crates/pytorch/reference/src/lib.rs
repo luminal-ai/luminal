@@ -64,6 +64,11 @@ pub struct CompiledGraph {
     searched: bool,
     /// The memory budget the search ran under; a code object carries it.
     memory_budget_bytes: usize,
+    /// The torch dtype of each complex boundary tensor, by graph name. The
+    /// translation holds such a tensor as its real components (interleaved
+    /// storage with a trailing axis of extent 2); the code object states the
+    /// complex dtype the caller passes and receives.
+    complex: HashMap<String, luminal_torch_slots::TorchDtype>,
     /// Current concrete value of every symbolic dim, seeded from the exported
     /// hints and updated from real input shapes as they are bound.
     dims: DynMap,
@@ -377,6 +382,19 @@ impl CompiledGraph {
 }
 
 impl CompiledGraph {
+    /// The torch dtype a boundary tensor crosses as: its complex dtype for a
+    /// complex tensor, else the one its storage dtype names.
+    fn boundary_dtype(
+        &self,
+        graph_name: &str,
+        storage: DType,
+    ) -> Result<luminal_torch_slots::TorchDtype> {
+        match self.complex.get(graph_name) {
+            Some(dtype) => Ok(*dtype),
+            None => runtime::buffers::torch_dtype(storage),
+        }
+    }
+
     fn build_code(&self, leaves: &str) -> Result<runtime::Code> {
         let translation = &self.translation;
         let boundary = &translation.boundary;
@@ -410,7 +428,7 @@ impl CompiledGraph {
                 };
                 Ok(runtime::Input {
                     name: input.graph_name.clone(),
-                    dtype: runtime::buffers::torch_dtype(input.dtype)?,
+                    dtype: self.boundary_dtype(&input.graph_name, input.dtype)?,
                     shape: input.shape.clone(),
                     buffer: *buffer,
                     constant,
@@ -440,7 +458,7 @@ impl CompiledGraph {
                     .transpose()?;
                 Ok(runtime::Row {
                     name: output.graph_name.clone(),
-                    dtype: runtime::buffers::torch_dtype(output.dtype)?,
+                    dtype: self.boundary_dtype(&output.graph_name, output.dtype)?,
                     shape: output.shape.clone(),
                     buffer: *buffer,
                     writes_back,
@@ -619,9 +637,28 @@ fn load(py: Python<'_>, parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<C
         staged: HashMap::new(),
         searched: false,
         memory_budget_bytes: luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
+        complex: complex_tensors(parsed).map_err(to_py)?,
         dims,
         bounds,
     })
+}
+
+/// The torch dtype of every complex tensor the program states, by graph
+/// name.
+fn complex_tensors(
+    parsed: &luminal_pytorch_utils::ParsedPT2,
+) -> Result<HashMap<String, luminal_torch_slots::TorchDtype>> {
+    let mut complex = HashMap::new();
+    for (name, meta) in &parsed.program.graph_module.graph.tensor_values {
+        let dtype = match TorchDType::from_code(meta.dtype) {
+            Ok(TorchDType::ComplexHalf) => luminal_torch_slots::TorchDtype::Complex32,
+            Ok(TorchDType::ComplexFloat) => luminal_torch_slots::TorchDtype::Complex64,
+            Ok(TorchDType::ComplexDouble) => luminal_torch_slots::TorchDtype::Complex128,
+            _ => continue,
+        };
+        complex.insert(name.clone(), dtype);
+    }
+    Ok(complex)
 }
 
 #[pyfunction]

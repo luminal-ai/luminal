@@ -494,6 +494,8 @@ impl OpWire {
             ops::RecipFunctionalDps,
             ops::SinFunctionalDps,
             ops::SqrtFunctionalDps,
+            ops::TanhFunctionalDps,
+            ops::HypotFunctionalDps,
             ops::LessThanDps,
             ops::SelectFunctionalDps
         );
@@ -505,6 +507,13 @@ impl OpWire {
             ("ops::AllGatherDps", serde_json::json!((&v.spec, v.dtype)))
         } else if let Some(v) = any.downcast_ref::<ops::ConstantDps>() {
             ("ops::ConstantDps", serde_json::json!(v.value.to_bits()))
+        } else if let Some(v) = any.downcast_ref::<ops::PolygammaFunctionalDps>() {
+            ("ops::PolygammaFunctionalDps", serde_json::json!(v.order))
+        } else if let Some(v) = any.downcast_ref::<ops::RoundDecimalsFunctionalDps>() {
+            (
+                "ops::RoundDecimalsFunctionalDps",
+                serde_json::json!(v.decimals),
+            )
         } else if let Some(v) = any.downcast_ref::<ops::GatherDps>() {
             ("ops::GatherDps", serde_json::json!(v.rank))
         } else if let Some(v) = any.downcast_ref::<ops::ScatterFunctionalDps>() {
@@ -580,6 +589,8 @@ impl OpWire {
             ops::RecipFunctionalDps,
             ops::SinFunctionalDps,
             ops::SqrtFunctionalDps,
+            ops::TanhFunctionalDps,
+            ops::HypotFunctionalDps,
             ops::LessThanDps,
             ops::SelectFunctionalDps
         );
@@ -598,6 +609,12 @@ impl OpWire {
             }
             "ops::ConstantDps" => Box::new(ops::ConstantDps {
                 value: f64::from_bits(serde_json::from_value(payload)?),
+            }),
+            "ops::PolygammaFunctionalDps" => Box::new(ops::PolygammaFunctionalDps {
+                order: serde_json::from_value(payload)?,
+            }),
+            "ops::RoundDecimalsFunctionalDps" => Box::new(ops::RoundDecimalsFunctionalDps {
+                decimals: serde_json::from_value(payload)?,
             }),
             "ops::GatherDps" => Box::new(ops::GatherDps {
                 rank: serde_json::from_value(payload)?,
@@ -651,6 +668,47 @@ mod tests {
     use luminal::shape::IntExpr;
 
     use crate::{ReferenceRuntime, TypedBuffer};
+
+    /// The direct math ops encode in a saved plan, parameters included: a
+    /// plan that elects one is saved whole, not refused.
+    #[test]
+    fn direct_math_ops_round_trip_on_the_wire() {
+        use luminal::buffer_tensor_ir::BufferTensorIrOp;
+
+        use super::OpWire;
+        use crate::ops;
+
+        let polygamma = OpWire::from_op(&ops::PolygammaFunctionalDps { order: 2 })
+            .unwrap()
+            .into_op()
+            .unwrap();
+        assert_eq!(
+            polygamma
+                .as_any()
+                .downcast_ref::<ops::PolygammaFunctionalDps>()
+                .unwrap()
+                .order,
+            2
+        );
+        let round = OpWire::from_op(&ops::RoundDecimalsFunctionalDps { decimals: -1 })
+            .unwrap()
+            .into_op()
+            .unwrap();
+        assert_eq!(
+            round
+                .as_any()
+                .downcast_ref::<ops::RoundDecimalsFunctionalDps>()
+                .unwrap()
+                .decimals,
+            -1
+        );
+        let units: [&dyn BufferTensorIrOp; 2] = [&ops::TanhFunctionalDps, &ops::HypotFunctionalDps];
+        for op in units {
+            let back = OpWire::from_op(op).unwrap().into_op().unwrap();
+            assert_eq!(back.label(), op.label());
+            assert_eq!(back.as_any().type_id(), op.as_any().type_id());
+        }
+    }
 
     #[test]
     fn selected_plan_round_trips_without_search() {

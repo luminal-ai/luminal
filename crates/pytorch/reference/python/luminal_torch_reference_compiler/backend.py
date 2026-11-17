@@ -26,6 +26,14 @@ def _tensor_bytes(tensor: torch.Tensor) -> bytes:
     return tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
+def _storage_shape(tensor: torch.Tensor) -> list[int]:
+    """The translated shape over the tensor's exact storage bytes: a complex
+    tensor is read as interleaved real/imaginary pairs, one trailing axis of
+    extent 2."""
+    shape = list(tensor.shape)
+    return [*shape, 2] if tensor.is_complex() else shape
+
+
 def _compile_local_graph(
     program: LoweredGraph,
     example_inputs: Sequence[Any],
@@ -70,7 +78,7 @@ def _compile_local_graph(
                     f"constant {constant_name!r} (graph input {name!r}) is not "
                     "among the constants lifted from the graph"
                 )
-        graph.set_input(name, _tensor_bytes(value), list(value.shape))
+        graph.set_input(name, _tensor_bytes(value), _storage_shape(value))
 
     # An integer argument that defines a symbol is profiled at the value
     # torch traced it with.

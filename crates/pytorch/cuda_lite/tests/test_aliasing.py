@@ -28,7 +28,7 @@ def test_large_read_only_view_is_not_charged_twice_to_the_search_arena():
     x = torch.randn(1024 * 1024, device="cuda")
     compiled = torch.compile(
         fn,
-        backend=luminal_cuda_lite.Compiler(
+        backend=luminal_torch_cuda_lite_compiler.Compiler(
             search_iterations=1,
             device_budget_bytes=1024 * 1024,
         ),
@@ -281,7 +281,9 @@ def test_computed_output_views_share_storage_and_write_every_offset():
     real = torch.arange(6, dtype=torch.float64, device="cuda")
     imag = torch.arange(6, dtype=torch.float64, device="cuda") * -3
     expected = fn(real, imag)
-    actual = torch.compile(fn, backend=luminal_cuda_lite.Compiler())(real, imag)
+    actual = torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())(
+        real, imag
+    )
 
     torch.testing.assert_close(actual[0], expected[0])
     torch.testing.assert_close(actual[1], expected[1])

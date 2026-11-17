@@ -23,11 +23,24 @@ pub fn storage_dtype(dtype: TorchDtype) -> Result<DType> {
         TorchDtype::Float8E5m2 => DType::F8E5M2,
         TorchDtype::Float8E4m3fnuz => DType::F8E4M3FNUZ,
         TorchDtype::Float8E5m2fnuz => DType::F8E5M2FNUZ,
+        // A complex tensor is held as its interleaved real components.
+        TorchDtype::Complex32 => DType::F16,
+        TorchDtype::Complex64 => DType::F32,
+        TorchDtype::Complex128 => DType::F64,
         other => bail!(
             "the reference backend does not hold torch.{} tensors yet",
             other.name()
         ),
     })
+}
+
+/// Whether a torch dtype is complex: held as interleaved real components,
+/// with one trailing axis of extent 2 beyond the tensor's own shape.
+pub fn is_complex(dtype: TorchDtype) -> bool {
+    matches!(
+        dtype,
+        TorchDtype::Complex32 | TorchDtype::Complex64 | TorchDtype::Complex128
+    )
 }
 
 /// The torch dtype a tensor of this storage dtype crosses the boundary as.
@@ -78,7 +91,10 @@ pub fn typed_buffer(dtype: DType, bytes: &[u8]) -> Result<TypedBuffer> {
         DType::I8 => prim!(i8, I8),
         DType::U8 => TypedBuffer::U8(bytes.to_vec()),
         DType::I16 => prim!(i16, I16),
-        DType::Bool => TypedBuffer::bool8(bytes.to_vec())?,
+        // torch reads every nonzero byte of bool storage as true (an
+        // uninitialised `torch.empty` holds any byte), while the Bool8
+        // carrier accepts only 0 and 1: stage the logical value.
+        DType::Bool => TypedBuffer::bool8(bytes.iter().map(|&b| u8::from(b != 0)).collect())?,
         // Narrow floats stage as CODES (storage only; the translator
         // computes them in F32). Every bit pattern is a legal code.
         DType::F16 => {

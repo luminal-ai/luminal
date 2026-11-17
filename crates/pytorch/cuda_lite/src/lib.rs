@@ -65,6 +65,10 @@ fn torch_dtype(dtype: DType) -> Result<TorchDtype> {
         DType::U8 => TorchDtype::Uint8,
         DType::I16 => TorchDtype::Int16,
         DType::Bool => TorchDtype::Bool,
+        DType::F8E4M3FN => TorchDtype::Float8E4m3fn,
+        DType::F8E5M2 => TorchDtype::Float8E5m2,
+        DType::F8E4M3FNUZ => TorchDtype::Float8E4m3fnuz,
+        DType::F8E5M2FNUZ => TorchDtype::Float8E5m2fnuz,
         other => bail!("the CUDA backend has no torch dtype for {other:?} at its boundary"),
     })
 }

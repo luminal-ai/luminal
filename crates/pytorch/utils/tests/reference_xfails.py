@@ -52,27 +52,6 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
     ),
     KnownFailure(
-        ticket="LUM-1101",
-        url="https://linear.app/luminalai/issue/LUM-1101/complex-aten-ops-are-not-lowered-through-real-components-fft-prod",
-        reason=("complex ATen op is not lowered through real components"),
-        tests=(
-            "test_constructors.py::test_constant_pad_nd_preserves_typed_fill_and_ieee_values",
-            "test_fft.py::test_c2r_ignores_dc_and_nyquist_imaginary_components",
-            "test_fft.py::test_complex_one_dimensional_fft_family_even_and_odd_lengths",
-            "test_fft.py::test_double_precision_fft_accuracy_and_dtype",
-            "test_fft.py::test_fft_accepts_symbolic_compile_time_length_expression",
-            "test_fft.py::test_fft_shifts_for_integer_and_complex_values",
-            "test_fft.py::test_istft_decomposition_accumulates_overlapping_inverse_fft_frames",
-            "test_fft.py::test_multidimensional_complex_inverse_and_hermitian_ffts",
-            "test_fft.py::test_multidimensional_fft_family_and_nonfinal_axes",
-            "test_fft.py::test_real_one_dimensional_fft_family",
-            "test_reduction.py::test_composed_complex_reductions_match_eager",
-            "test_reduction.py::test_cumprod_complex_scalar_and_empty_inputs",
-            "test_remaining_existing_hlir_lowerings.py::test_complex_movement_is_componentwise",
-            "test_straightforward_lowerings.py::test_optional_index_put_accumulates_real_and_complex_duplicates",
-        ),
-    ),
-    KnownFailure(
         ticket="LUM-1139",
         url="https://linear.app/luminalai/issue/LUM-1139/bilinear-bicubic-and-trilinear-interpolation-find-no-executable-plan",
         reason=(
@@ -84,23 +63,12 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
     ),
     KnownFailure(
-        ticket="LUM-1144",
-        url="https://linear.app/luminalai/issue/LUM-1144/test-writeback-metadata-exposed-reads-writeback-inputs-from-the-aot",
-        reason=(
-            "the test reads writeback_inputs from the AOT backend's boxed callable, "
-            "not from its compiled regions"
-        ),
-        tests=("test_writeback_mutations.py::test_writeback_metadata_exposed",),
-    ),
-    KnownFailure(
         ticket="LUM-1098",
         url="https://linear.app/luminalai/issue/LUM-1098/reference-scattergather-executor-rejects-valid-graphs-dtype-agreement",
         reason=(
             "reference scatter/gather executor rejects the graph (dtype-agreement false positive, injectivity, gather bounds)"
         ),
         tests=(
-            "test_constructors.py::test_full_preserves_dtype_and_literal_value",
-            "test_constructors.py::test_scalar_tensor_is_typed_zero_dimensional",
             "test_gather_scatter_dynamic.py::test_scatter_elements_dynamic_index_shape",
             "test_gather_scatter_dynamic.py::test_scatter_nd_dynamic_data_shape",
             "test_hlir_ops.py::test_int_index_put_scalar_src",
@@ -112,15 +80,10 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         url="https://linear.app/luminalai/issue/LUM-1104/pt2-translator-gaps-arange-non-integer-start-full-with-unresolved-sym",
         reason=("PT2 translator does not port this ATen variant yet"),
         tests=(
-            "test_constructors.py::test_full_supports_symbolic_shapes",
             "test_dtype_boundary.py::test_arange_uses_exported_shape_and_declared_dtype[fractional-to-int]",
-            "test_fft.py::test_stft_decomposition_uses_composed_r2c_lowering",
             "test_hlir_ops.py::test_onehot",
             "test_hlir_ops.py::test_sdpa_gqa_causal_bf16_parity",
             "test_hlir_ops.py::test_sdpa_gqa_fp32",
-            "test_reduction.py::test_scatter_and_index_reduce_accept_bounded_symbolic_update_extents",
-            "test_remaining_existing_hlir_lowerings.py::test_elementwise_composites_cover_ieee_edges",
-            "test_straightforward_lowerings.py::test_small_algebraic_aliases_use_existing_primitives",
         ),
     ),
     KnownFailure(
@@ -143,7 +106,6 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_binary.py::test_fmax_fmin_skip_nan_and_order_signed_zeros[dtype1]",
             "test_binary.py::test_fmax_fmin_skip_nan_and_order_signed_zeros[dtype2]",
             "test_binary.py::test_fmax_fmin_skip_nan_and_order_signed_zeros[dtype3]",
-            "test_complex.py::test_acos_and_acosh_take_the_side_of_the_cut_from_a_signed_zero[torch.float64]",
         ),
         machines=("x86_64", "AMD64"),
     ),
@@ -155,7 +117,6 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
         tests=(
             "test_llama3.py::test_hf_llama3_1b_bf16_error_within_fp32_floor",
-            "test_reduction.py::test_scalar_log_softmax_preserves_ieee_behavior",
             "test_tiny_llm.py::test_tiny_llm_dynamic_context_reuses_one_compile",
         ),
     ),
