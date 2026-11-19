@@ -161,8 +161,6 @@ function builds its executable from those bytes and runs: nothing is parsed,
 translated or searched after a load, and the loading process imports only the
 runtime package. Forward, backward and inference graphs are all saved, and a
 dynamic dimension keeps working at new sizes.
-`luminal_torch_reference_runtime.describe(code)` returns a code object's
-tables as plain data.
 
 The CUDA runtime has no serialized form of a searched plan yet, so
 `aot_compile` on the CUDA backend is refused by name.

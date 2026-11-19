@@ -4,40 +4,30 @@
 //! The frontend writes one row per output leaf (`LocalGraph.leaf_rows` in
 //! `luminal_torch_common`). [`parse`] reads those rows into the leaf table
 //! every backend's code object holds (`luminal_torch_code::Leaf`): the same
-//! facts with every expression parsed.
+//! facts with every expression parsed over the program's dimensions. Where
+//! a call states each of those dimensions is the code object's dimension
+//! table, which every leaf, check and program of the code object shares.
 
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use luminal::prelude::Symbol;
-use luminal_torch_code::{Leaf, Literal, Source};
+use luminal_torch_code::{Leaf, Literal};
 
 /// One output leaf as the frontend writes it.
 #[derive(serde::Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 enum LeafRow {
-    Row {
-        row: usize,
-        scalar: bool,
-    },
-    Argument {
-        slot: usize,
-    },
-    Expression {
-        kind: String,
-        expr: String,
-        /// Where a call states each dimension the expression names:
-        /// `(name, argument slot, axis or null)`.
-        sources: Vec<(String, usize, Option<usize>)>,
-    },
-    Literal {
-        value: serde_json::Value,
-    },
+    Row { row: usize, scalar: bool },
+    Argument { slot: usize },
+    Expression { kind: String, expr: String },
+    Literal { value: serde_json::Value },
 }
 
-/// Read the frontend's leaf rows (JSON text). A symbolic float is refused by
+/// Read the frontend's leaf rows (JSON text). `symbols` maps each PT2
+/// symbol name to the program's dimension. A symbolic float is refused by
 /// name: a code object carries symbolic integers and bools only (LUM-1490).
-pub fn parse(leaves: &str) -> Result<Vec<Leaf>> {
+pub fn parse(leaves: &str, symbols: &HashMap<String, Symbol>) -> Result<Vec<Leaf>> {
     let rows: Vec<LeafRow> = serde_json::from_str(leaves).context("reading the output leaves")?;
     rows.into_iter()
         .enumerate()
@@ -45,47 +35,22 @@ pub fn parse(leaves: &str) -> Result<Vec<Leaf>> {
             Ok(match row {
                 LeafRow::Row { row, scalar } => Leaf::Row { row, scalar },
                 LeafRow::Argument { slot } => Leaf::Argument { slot },
-                LeafRow::Expression {
-                    kind,
-                    expr,
-                    sources,
-                } => {
+                LeafRow::Expression { kind, expr } => {
                     ensure!(
                         kind == "int" || kind == "bool",
                         "output leaf {position} is a symbolic {kind} ({expr}); a code object \
                          carries symbolic integers and bools only (LUM-1490)"
                     );
-                    // The expression is evaluated from the call's own
-                    // arguments, so its symbols are the leaf's alone.
-                    let symbols: HashMap<String, Symbol> = sources
-                        .iter()
-                        .map(|(name, _, _)| (name.clone(), Symbol::new(name.as_str())))
-                        .collect();
-                    let parsed =
-                        crate::translate::parse_expr(&symbols, &expr).ok_or_else(|| {
-                            anyhow!(
-                                "output leaf {position} is {expr}, which names a dimension no \
-                             argument of the call states, or a form the parser does not read"
-                            )
-                        })?;
-                    let sources = sources
-                        .into_iter()
-                        .map(|(name, slot, axis)| Source {
-                            symbol: symbols[&name],
-                            slot,
-                            axis,
-                        })
-                        .collect();
+                    let parsed = crate::translate::parse_expr(symbols, &expr).ok_or_else(|| {
+                        anyhow!(
+                            "output leaf {position} is {expr}, which names a dimension the \
+                             program does not have, or a form the parser does not read"
+                        )
+                    })?;
                     if kind == "bool" {
-                        Leaf::Bool {
-                            expr: parsed,
-                            sources,
-                        }
+                        Leaf::Bool { expr: parsed }
                     } else {
-                        Leaf::Integer {
-                            expr: parsed,
-                            sources,
-                        }
+                        Leaf::Integer { expr: parsed }
                     }
                 }
                 LeafRow::Literal { value } => Leaf::Literal(match value {
@@ -109,6 +74,12 @@ pub fn parse(leaves: &str) -> Result<Vec<Leaf>> {
 mod tests {
     use super::*;
 
+    fn symbols() -> HashMap<String, Symbol> {
+        [("s0".to_string(), Symbol::new("s0"))]
+            .into_iter()
+            .collect()
+    }
+
     #[test]
     fn the_frontends_rows_are_read_with_their_expressions_parsed() {
         let leaves = parse(
@@ -116,15 +87,14 @@ mod tests {
                 {"source": "row", "row": 1, "scalar": true},
                 {"source": "argument", "slot": 2},
                 {"source": "expression", "kind": "int",
-                 "expr": "Mul(Integer(2), Symbol('s0', integer=True, positive=True))",
-                 "sources": [["s0", 0, 1]]},
+                 "expr": "Mul(Integer(2), Symbol('s0', integer=True, positive=True))"},
                 {"source": "expression", "kind": "bool",
-                 "expr": "Symbol('s0', integer=True, positive=True)",
-                 "sources": [["s0", 3, null]]},
+                 "expr": "Symbol('s0', integer=True, positive=True)"},
                 {"source": "literal", "value": null},
                 {"source": "literal", "value": 1.5},
                 {"source": "literal", "value": "text"}
             ]"#,
+            &symbols(),
         )
         .unwrap();
         let s0 = Symbol::new("s0");
@@ -136,30 +106,15 @@ mod tests {
             }
         ));
         assert!(matches!(leaves[1], Leaf::Argument { slot: 2 }));
-        let Leaf::Integer { expr, sources } = &leaves[2] else {
+        let Leaf::Integer { expr } = &leaves[2] else {
             panic!("leaf 2 read as {:?}", leaves[2]);
         };
-        assert_eq!(
-            sources,
-            &[Source {
-                symbol: s0,
-                slot: 0,
-                axis: Some(1)
-            }]
-        );
         let stated = [(s0, 5)].into_iter().collect();
         assert_eq!(expr.exec(&stated), Some(10));
-        let Leaf::Bool { sources, .. } = &leaves[3] else {
+        let Leaf::Bool { expr } = &leaves[3] else {
             panic!("leaf 3 read as {:?}", leaves[3]);
         };
-        assert_eq!(
-            sources,
-            &[Source {
-                symbol: s0,
-                slot: 3,
-                axis: None
-            }]
-        );
+        assert_eq!(expr.to_symbols(), [s0]);
         assert!(matches!(&leaves[4], Leaf::Literal(Literal::None)));
         assert!(matches!(&leaves[5], Leaf::Literal(Literal::Float(value)) if *value == 1.5));
         assert!(matches!(&leaves[6], Leaf::Literal(Literal::Str(text)) if text == "text"));
@@ -168,12 +123,24 @@ mod tests {
     #[test]
     fn a_symbolic_float_is_refused_by_name() {
         let error = parse(
-            r#"[{"source": "expression", "kind": "float", "expr": "Symbol('zf0')",
-                 "sources": []}]"#,
+            r#"[{"source": "expression", "kind": "float", "expr": "Symbol('zf0')"}]"#,
+            &symbols(),
         )
         .unwrap_err()
         .to_string();
         assert!(error.contains("symbolic float"), "{error}");
         assert!(error.contains("LUM-1490"), "{error}");
+    }
+
+    #[test]
+    fn a_leaf_over_a_dimension_the_program_lacks_is_refused() {
+        let error = parse(
+            r#"[{"source": "expression", "kind": "int",
+                 "expr": "Symbol('s9', integer=True, positive=True)"}]"#,
+            &symbols(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("output leaf 0"), "{error}");
     }
 }

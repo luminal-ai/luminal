@@ -12,16 +12,11 @@ use luminal_torch_code::{Boundary, hex};
 use luminal_torch_slots::TorchDtype;
 use serde::{Deserialize, Serialize};
 
-/// The version of the byte form. A program saved under another version is
-/// refused by number, never read as this one.
-pub const FORMAT: u32 = 1;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Code {
-    pub format: u32,
     /// Torch's side of a call, which every backend states the same way:
-    /// the argument slots, the output leaves, the conditions torch asserted
-    /// and the value each dimension starts at. A slot that is read is
+    /// the argument slots, where a call states each dimension, the output
+    /// leaves and the conditions torch asserted. A slot that is read is
     /// staged: its elements are copied to the host buffer of its input.
     #[serde(flatten)]
     pub boundary: Boundary,
@@ -70,7 +65,7 @@ impl Code {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let code: Code = luminal_torch_code::bytes::read(bytes, FORMAT, "reference")?;
+        let code: Code = luminal_torch_code::bytes::read(bytes, "reference")?;
         code.validate()?;
         Ok(code)
     }
@@ -84,6 +79,20 @@ impl Code {
             .map(|input| input.constant.is_none())
             .collect();
         self.boundary.validate(&arguments, self.rows.len())?;
+        // Every extent a call evaluates names only dimensions the call
+        // states.
+        for input in &self.inputs {
+            for extent in &input.shape {
+                self.boundary
+                    .ensure_stated(extent, format_args!("input {:?}", input.name))?;
+            }
+        }
+        for row in &self.rows {
+            for extent in &row.shape {
+                self.boundary
+                    .ensure_stated(extent, format_args!("row {:?}", row.name))?;
+            }
+        }
         for row in &self.rows {
             if let Some(slot) = row.writes_back
                 && slot >= self.boundary.slots.len()
@@ -101,7 +110,7 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use luminal::prelude::Symbol;
-    use luminal_torch_code::{Leaf, SlotAction};
+    use luminal_torch_code::{Dimension, Leaf, SlotAction, Stated};
     use luminal_torch_slots::SlotKind;
 
     use super::*;
@@ -109,13 +118,12 @@ mod tests {
     fn sample() -> Code {
         let n = Symbol::new("s0");
         Code {
-            format: FORMAT,
             boundary: Boundary {
                 slots: vec![SlotKind::Tensor, SlotKind::Int, SlotKind::Tensor],
                 slot_names: vec!["x".into(), "n".into(), "unused".into()],
                 actions: vec![
                     SlotAction::Read { input: 0 },
-                    SlotAction::Dimension { symbol: n },
+                    SlotAction::Skip,
                     SlotAction::Skip,
                 ],
                 leaves: vec![
@@ -126,7 +134,10 @@ mod tests {
                     Leaf::Argument { slot: 2 },
                 ],
                 checks: Vec::new(),
-                dims: vec![(n, 3)],
+                dimensions: vec![Dimension {
+                    symbol: n,
+                    stated: Stated::Axis { slot: 0, axis: 0 },
+                }],
             },
             inputs: vec![
                 Input {
@@ -166,7 +177,7 @@ mod tests {
         let read = Code::from_bytes(&bytes).unwrap();
         assert_eq!(read.to_bytes().unwrap(), bytes);
         assert_eq!(read.boundary.actions, code.boundary.actions);
-        assert_eq!(read.boundary.dims, code.boundary.dims);
+        assert_eq!(read.boundary.dimensions, code.boundary.dimensions);
         assert_eq!(read.inputs[1].constant, code.inputs[1].constant);
     }
 
@@ -192,19 +203,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn another_format_is_refused_by_number() {
-        let mut code = sample();
-        code.format = FORMAT + 1;
-        let error = Code::from_bytes(&code.to_bytes().unwrap()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("format {}", FORMAT + 1)),
-            "{error}"
-        );
-    }
-
     /// Tables that index outside one another are refused at load, so a call
     /// never has to check.
     #[test]
@@ -221,5 +219,14 @@ mod tests {
         code.rows[0].writes_back = Some(9);
         let error = Code::from_bytes(&code.to_bytes().unwrap()).unwrap_err();
         assert!(error.to_string().contains("slot 9"), "{error}");
+
+        // Every extent a call evaluates names a dimension a call states.
+        let mut code = sample();
+        code.rows[0].shape[1] = IntExpr::from(Symbol::new("s5"));
+        let error = Code::from_bytes(&code.to_bytes().unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("row \"add\" names dimension s5"),
+            "{error}"
+        );
     }
 }

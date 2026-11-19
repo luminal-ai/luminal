@@ -6,11 +6,11 @@ object torch holds, calls, saves and loads.
 
 This package is everything a saved program needs at load. It imports no
 compiler: not the parser, not the translator, not search, and it compiles no
-kernel. Its import path is written into every saved program, so the name
-``luminal_torch_cuda_lite_runtime.Code`` is a compatibility contract.
+kernel. Its import path is written into every saved program, so a saved
+program loads only where ``luminal_torch_cuda_lite_runtime.Code`` imports.
+Nothing promises that another build of this package reads it.
 """
 
-import json
 import threading
 from typing import Any
 
@@ -18,10 +18,7 @@ from torch._inductor.output_code import OutputCode
 
 from . import _runtime
 
-__all__ = ["FORMAT", "BoundaryRefusal", "Code", "describe"]
-
-# The version of the code object's byte form this runtime reads.
-FORMAT: int = _runtime.FORMAT
+__all__ = ["BoundaryRefusal", "Code"]
 
 # Raised for a tensor the backend cannot bind in place: one that does not
 # start at its storage's base, or two that share storage while one is
@@ -89,10 +86,3 @@ class Code(OutputCode):
 
     def set_triton_bundle(self, triton_bundle: Any) -> None:
         """Part of the ``OutputCode`` interface; there is nothing to bundle."""
-
-
-def describe(code: "Code | bytes") -> dict:
-    """A code object's tables, with a summary in place of its program: what
-    a call reads its arguments against and builds its outputs from."""
-    raw = code.code if isinstance(code, Code) else code
-    return json.loads(_runtime.describe(raw))

@@ -22,86 +22,102 @@
 //! at the same addresses, and dearer when an address moves, because every
 //! node that names it is updated and every library call is recorded again.
 
-use std::ffi::c_void;
+use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use cudarc::driver::{result, sys as cu};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg, result, sys as cu,
+};
+use cudarc::nvrtc::Ptx;
 use luminal::{bufferize::BufferId, prelude::FxHashMap, shape::DynMap};
 
 use crate::{
     CudaArena,
-    device::{
-        CudaDevice, ExternalBuffers, ExternalPtr, Launch, load_kernel, lock_modules, prepare_host,
-        range,
-    },
+    device::{ExternalBuffers, ExternalPtr, Launch, prepare_host, range},
     host::CaptureCtx,
-    lowered::{ArgRef, DEFAULT_BLOCK, HostCall, LaunchRecord, LoweredProgram, Step},
+    lowered::{ArgRef, DEFAULT_BLOCK, HostCall, KernelCode, LaunchRecord, LoweredProgram, Step},
 };
-
-/// Cumulative counters of a stream executable.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StreamStats {
-    /// Calls that ran the program.
-    pub launches: u64,
-    /// Kernels compiled from source to load this program. Zero for a
-    /// program whose kernels were compiled ahead.
-    pub kernel_compilations: u64,
-}
-
-/// The loaded function of one kernel.
-#[derive(Clone, Copy)]
-struct Function(cu::CUfunction);
-// SAFETY: a function handle belongs to the CUDA context, not to a thread,
-// and every launch binds that context on the calling thread first. The
-// module that owns the function is kept by the device's cache.
-unsafe impl Send for Function {}
-unsafe impl Sync for Function {}
 
 // A loaded program is handed between threads: a compiled graph may be
 // called, and freed, on a thread other than the one that loaded it.
 const _: () = {
-    const fn movable<T: Send>() {}
+    const fn movable<T: Send + Sync>() {}
     movable::<StreamExecutable>();
-    movable::<CudaDevice>();
 };
 
 /// One lowered program, loaded on a device and ready to be run on any
-/// stream of it. It holds the program and its loaded kernels, and no device
-/// memory.
+/// stream of it.
+///
+/// It holds the program and its own copy of every kernel module the program
+/// launches, and no other device memory. Nothing is shared with any other
+/// executable: two executables of one program each load every module, and
+/// an executable's modules are unloaded when it is dropped.
 pub struct StreamExecutable {
-    device: CudaDevice,
+    /// The device's primary context, which torch's work runs in too.
+    ctx: Arc<CudaContext>,
     program: LoweredProgram,
-    /// The loaded function of each kernel in the program's table.
-    functions: Vec<Function>,
+    /// Each kernel of the program's table, loaded from its PTX. A function
+    /// keeps its module loaded.
+    functions: Vec<CudaFunction>,
     /// The program buffer each caller-supplied buffer id names.
     boundary: Vec<(i64, BufferId)>,
-    stats: StreamStats,
+}
+
+impl Drop for StreamExecutable {
+    /// Unload this executable's kernel modules.
+    ///
+    /// Unloading a module waits for its queued kernels to finish, so it is
+    /// safe while a call this executable queued is still running. CUDA
+    /// counts such a wait as an unsafe call during a graph capture: in
+    /// torch's default capture mode (`global`), an unload on any thread
+    /// while some stream captures would break that capture. torch relaxes
+    /// the calling thread's capture mode around its own such calls
+    /// (`CUDAStreamCaptureModeGuard`), and so does this. Waiting is safe
+    /// here because no kernel of this executable is ever part of a capture:
+    /// a call on a capturing stream is refused.
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        let mut mode = cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED;
+        // SAFETY: `mode` is a valid place to read from and write to.
+        let relaxed = unsafe { cu::cuThreadExchangeStreamCaptureMode(&mut mode) }
+            .result()
+            .is_ok();
+        // A function holds its module; the last one dropped unloads it.
+        self.functions.clear();
+        if relaxed {
+            // SAFETY: as above; this puts the thread's mode back.
+            let _ = unsafe { cu::cuThreadExchangeStreamCaptureMode(&mut mode) };
+        }
+    }
 }
 
 impl StreamExecutable {
-    /// Load a program's kernels on a device. A kernel compiled ahead is
-    /// loaded as it is; one that is still source is compiled first.
-    pub fn new(device: &CudaDevice, program: LoweredProgram) -> Result<Self> {
-        device.ctx.bind_to_thread()?;
-        let mut stats = StreamStats::default();
-        let mut functions = Vec::with_capacity(program.kernels.len());
-        {
-            let mut cache = lock_modules(&device.cache);
-            for (index, code) in program.kernels.iter().enumerate() {
-                functions.push(Function(load_kernel(
-                    &mut cache,
-                    &device.ctx,
-                    code,
-                    &format!("kernel {index}"),
-                    &mut stats.kernel_compilations,
-                )?));
-            }
-        }
+    /// Load a program's kernels on the device with this ordinal. Every
+    /// kernel is already PTX, so loading compiles nothing.
+    pub fn new(ordinal: usize, program: LoweredProgram) -> Result<Self> {
+        let ctx = CudaContext::new(ordinal)?;
+        let functions = program
+            .kernels
+            .iter()
+            .enumerate()
+            .map(|(index, code)| {
+                let KernelCode::Ptx(ptx) = code else {
+                    bail!(
+                        "kernel {index} is CUDA source: a program's kernels are compiled before \
+                         it is loaded"
+                    );
+                };
+                let module = ctx
+                    .load_module(Ptx::from_src(ptx.clone()))
+                    .with_context(|| format!("load kernel {index}"))?;
+                Ok(module.load_function("k")?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         for step in &program.steps {
             let Step::Kernel(record) = step else {
                 continue;
             };
-            let Function(function) = *functions.get(record.code).ok_or_else(|| {
+            let function = functions.get(record.code).ok_or_else(|| {
                 anyhow!(
                     "{}: the program holds no kernel {}",
                     record.label,
@@ -115,13 +131,10 @@ impl StreamExecutable {
                 ..
             } = &record.launch
             {
-                unsafe {
-                    result::function::set_function_attribute(
-                        function,
-                        cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        *bytes,
-                    )
-                }?;
+                function.set_attribute(
+                    cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    *bytes,
+                )?;
             }
         }
         let boundary = program
@@ -130,24 +143,48 @@ impl StreamExecutable {
             .filter_map(|(id, record)| record.lit.map(|lit| (lit, id.clone())))
             .collect();
         Ok(Self {
-            device: device.clone(),
+            ctx,
             program,
             functions,
             boundary,
-            stats,
         })
     }
 
-    pub fn device(&self) -> &CudaDevice {
-        &self.device
+    /// A stream torch or another library owns, as a handle cudarc's calls
+    /// take. It is not destroyed when the handle is dropped.
+    fn borrowed(&self, raw_stream: u64) -> Arc<CudaStream> {
+        // SAFETY: the owner keeps the stream alive while work is issued on
+        // it through this handle, which lives only for that.
+        unsafe {
+            self.ctx
+                .wrap_borrowed_stream(raw_stream as usize as cu::CUstream)
+        }
+    }
+
+    /// Whether a stream of this device is recording a graph capture.
+    pub fn is_capturing(&self, raw_stream: u64) -> Result<bool> {
+        self.ctx.bind_to_thread()?;
+        // SAFETY: the caller's stream is live.
+        let status = unsafe { result::stream::is_capturing(raw_stream as usize as cu::CUstream) }?;
+        Ok(status != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    }
+
+    /// Copy host bytes to device memory on this executable's device, and
+    /// wait for the copy.
+    /// # Safety
+    /// `device_ptr` must be a live allocation of at least `bytes.len()`
+    /// bytes on this device.
+    pub unsafe fn upload(&self, device_ptr: u64, bytes: &[u8]) -> Result<()> {
+        self.ctx.bind_to_thread()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: upheld by the caller.
+        Ok(unsafe { result::memcpy_htod_sync(device_ptr, bytes) }?)
     }
 
     pub fn program(&self) -> &LoweredProgram {
         &self.program
-    }
-
-    pub fn stats(&self) -> StreamStats {
-        self.stats
     }
 
     /// Run the program once on a stream of this device, and wait for it.
@@ -164,7 +201,7 @@ impl StreamExecutable {
         // queueing failed part of the way, so nothing queued outlives the
         // borrow of the arena.
         let queued = unsafe { self.queue(raw_stream, arena, dims, external_ptrs) };
-        let completed = self.device.borrowed(raw_stream).synchronize();
+        let completed = self.borrowed(raw_stream).synchronize();
         queued?;
         completed?;
         Ok(())
@@ -184,7 +221,7 @@ impl StreamExecutable {
     /// # Safety
     /// The arena and every boundary buffer must stay allocated until the
     /// queued work has run. Freeing them in stream order on this stream
-    /// does that (memory from [`CudaDevice::allocate_on`] is freed that way
+    /// does that (memory from [`crate::device::CudaDevice::allocate_on`] is freed that way
     /// when dropped), as does synchronizing the stream first. This holds
     /// also when queueing fails part of the way: what was queued still
     /// runs.
@@ -195,14 +232,14 @@ impl StreamExecutable {
         dims: &DynMap,
         external_ptrs: &FxHashMap<i64, ExternalPtr>,
     ) -> Result<()> {
+        let stream = self.borrowed(raw_stream);
         let Self {
-            device,
+            ctx,
             program,
             functions,
             boundary,
-            stats,
         } = self;
-        device.ctx.bind_to_thread()?;
+        ctx.bind_to_thread()?;
         ensure!(
             arena.bytes >= program.arena_bytes,
             "arena has {} bytes, program needs {}",
@@ -230,7 +267,6 @@ impl StreamExecutable {
                 external.insert(id.clone(), *ptr);
             }
         }
-        let stream = device.borrowed(raw_stream);
         let raw = stream.cu_stream();
         let parameters = base + program.parameters.offset as u64;
         let issue = || -> Result<()> {
@@ -269,7 +305,7 @@ impl StreamExecutable {
                         if !launch.enabled() {
                             continue;
                         }
-                        let mut args = record
+                        let args = record
                             .args
                             .iter()
                             .map(|arg| {
@@ -282,24 +318,20 @@ impl StreamExecutable {
                             })
                             .collect::<Result<Vec<u64>>>()
                             .with_context(|| format!("launch {}", record.label))?;
-                        let mut pointers: Vec<*mut c_void> = args
-                            .iter_mut()
-                            .map(|arg| arg as *mut u64 as *mut c_void)
-                            .collect();
-                        // SAFETY: the function takes one pointer per
+                        let mut builder = stream.launch_builder(&functions[record.code]);
+                        for arg in &args {
+                            builder.arg(arg);
+                        }
+                        let config = LaunchConfig {
+                            grid_dim: (launch.grid[0], launch.grid[1], launch.grid[2]),
+                            block_dim: (launch.block[0], launch.block[1], launch.block[2]),
+                            shared_mem_bytes: launch.shared,
+                        };
+                        // SAFETY: the function takes one device address per
                         // argument, each resolved above to memory the arena
                         // or the caller holds for this call.
-                        unsafe {
-                            result::launch_kernel(
-                                functions[record.code].0,
-                                (launch.grid[0], launch.grid[1], launch.grid[2]),
-                                (launch.block[0], launch.block[1], launch.block[2]),
-                                launch.shared,
-                                raw,
-                                &mut pointers,
-                            )
-                        }
-                        .with_context(|| format!("launch {}", record.label))?;
+                        unsafe { builder.launch(config) }
+                            .with_context(|| format!("launch {}", record.label))?;
                     }
                     Step::Copy(record) => {
                         let bytes = record.size.eval(dims)?;
@@ -333,8 +365,6 @@ impl StreamExecutable {
             }
             Ok(())
         };
-        issue()?;
-        stats.launches += 1;
-        Ok(())
+        issue()
     }
 }

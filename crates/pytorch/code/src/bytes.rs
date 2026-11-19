@@ -1,28 +1,12 @@
-//! The byte form of a code object: JSON text, read version first.
+//! The byte form of a code object: JSON text.
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
-/// Read a code object saved under `format` by the `backend` backend.
-///
-/// The version is read alone first: a program saved under another version
-/// is refused by number, and a field that changed with the format is never
-/// what fails.
-pub fn read<T: DeserializeOwned>(bytes: &[u8], format: u32, backend: &str) -> Result<T> {
-    #[derive(Deserialize)]
-    struct Version {
-        format: u32,
-    }
-    let version: Version = serde_json::from_slice(bytes)
-        .with_context(|| format!("reading a {backend} code object's format"))?;
-    if version.format != format {
-        bail!(
-            "this program was saved in {backend} code format {}; this build reads format \
-             {format}",
-            version.format
-        );
-    }
+/// Read a code object the `backend` backend wrote. The byte form carries
+/// no version: it is whatever the runtime that reads it writes, and a
+/// program saved by another build of it may not load.
+pub fn read<T: DeserializeOwned>(bytes: &[u8], backend: &str) -> Result<T> {
     serde_json::from_slice(bytes).with_context(|| format!("reading a {backend} code object"))
 }
 
@@ -91,7 +75,6 @@ mod tests {
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Saved {
-        format: u32,
         #[serde(with = "hex")]
         bytes: Vec<u8>,
         #[serde(with = "hex::option", default, skip_serializing_if = "Option::is_none")]
@@ -101,29 +84,16 @@ mod tests {
     #[test]
     fn bytes_are_spelled_in_hex_and_read_back() {
         let saved = Saved {
-            format: 3,
             bytes: vec![0, 1, 254, 255],
             maybe: Some(vec![16]),
         };
         let text = serde_json::to_string(&saved).unwrap();
-        assert_eq!(text, r#"{"format":3,"bytes":"0001feff","maybe":"10"}"#);
-        assert_eq!(read::<Saved>(text.as_bytes(), 3, "test").unwrap(), saved);
+        assert_eq!(text, r#"{"bytes":"0001feff","maybe":"10"}"#);
+        assert_eq!(read::<Saved>(text.as_bytes(), "test").unwrap(), saved);
 
-        let absent: Saved = read(br#"{"format":3,"bytes":""}"#, 3, "test").unwrap();
+        let absent: Saved = read(br#"{"bytes":""}"#, "test").unwrap();
         assert_eq!(absent.maybe, None);
-        assert!(read::<Saved>(br#"{"format":3,"bytes":"0g"}"#, 3, "test").is_err());
-        assert!(read::<Saved>(br#"{"format":3,"bytes":"000"}"#, 3, "test").is_err());
-    }
-
-    /// The version decides before any other field is read, so a field that
-    /// changed with the format is not what fails.
-    #[test]
-    fn another_format_is_refused_by_number() {
-        let error = read::<Saved>(br#"{"format":4,"bytes":7}"#, 3, "test").unwrap_err();
-        assert!(
-            error.to_string().contains("test code format 4"),
-            "{error:#}"
-        );
-        assert!(error.to_string().contains("reads format 3"), "{error:#}");
+        assert!(read::<Saved>(br#"{"bytes":"0g"}"#, "test").is_err());
+        assert!(read::<Saved>(br#"{"bytes":"000"}"#, "test").is_err());
     }
 }

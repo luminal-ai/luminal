@@ -98,8 +98,7 @@ fn a_program_read_back_from_bytes_runs_with_no_plan_and_no_compiler() {
 
     // The same program issued on a stream: no graph, and scratch memory
     // that is allocated for each call and freed after it.
-    let mut stream_executable = StreamExecutable::new(&device, on_a_stream).unwrap();
-    assert_eq!(stream_executable.stats().kernel_compilations, 0);
+    let mut stream_executable = StreamExecutable::new(0, on_a_stream).unwrap();
     let other_stream = device.stream().clone();
     let raw_stream = other_stream.cu_stream() as usize as u64;
 
@@ -167,10 +166,8 @@ fn a_program_read_back_from_bytes_runs_with_no_plan_and_no_compiler() {
             .collect();
         last = Some((dims, staged, expected));
     }
-    // Nothing was compiled to run it, either way.
+    // Nothing was compiled to run it as a graph.
     assert_eq!(executable.stats().kernel_compilations, 0);
-    assert_eq!(stream_executable.stats().kernel_compilations, 0);
-    assert_eq!(stream_executable.stats().launches, 4);
 
     // A loaded program is handed to another thread and run there, on a
     // device handle, a stream and an arena of that thread's own. The
@@ -178,27 +175,38 @@ fn a_program_read_back_from_bytes_runs_with_no_plan_and_no_compiler() {
     let (dims, staged, expected) = last.expect("the program ran");
     let output_offset = output_home.offset;
     let output_bytes = expected.len();
-    let (elsewhere, launches) = std::thread::spawn(move || -> anyhow::Result<(Vec<u8>, u64)> {
-        let device = CudaDevice::new(0)?;
-        let raw_stream = device.stream().cu_stream() as usize as u64;
-        let mut scratch =
-            device.allocate_on(raw_stream, stream_executable.program().arena_bytes)?;
-        for (offset, bytes) in &staged {
-            scratch.write(*offset, bytes)?;
-        }
-        stream_executable.run(raw_stream, scratch.arena(), &dims, &Default::default())?;
-        let mut written = vec![0u8; output_bytes];
-        scratch.read(output_offset, &mut written)?;
-        let stats = stream_executable.stats();
-        anyhow::ensure!(
-            stats.kernel_compilations == 0,
-            "a kernel was compiled again"
-        );
-        Ok((written, stats.launches))
-    })
-    .join()
-    .expect("the other thread")
-    .unwrap();
+    let (elsewhere, stream_executable) =
+        std::thread::spawn(move || -> anyhow::Result<(Vec<u8>, StreamExecutable)> {
+            let device = CudaDevice::new(0)?;
+            let raw_stream = device.stream().cu_stream() as usize as u64;
+            let mut scratch =
+                device.allocate_on(raw_stream, stream_executable.program().arena_bytes)?;
+            for (offset, bytes) in &staged {
+                scratch.write(*offset, bytes)?;
+            }
+            stream_executable.run(raw_stream, scratch.arena(), &dims, &Default::default())?;
+            let mut written = vec![0u8; output_bytes];
+            scratch.read(output_offset, &mut written)?;
+            Ok((written, stream_executable))
+        })
+        .join()
+        .expect("the other thread")
+        .unwrap();
     assert_eq!(elsewhere, expected, "run on another thread");
-    assert_eq!(launches, 5);
+
+    // Freeing a program unloads its kernels, which waits for them. It must
+    // not break a capture another thread has open in torch's default
+    // (global) capture mode.
+    let capturing = device.stream().clone();
+    capturing
+        .begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL)
+        .unwrap();
+    std::thread::spawn(move || drop(stream_executable))
+        .join()
+        .expect("the other thread");
+    capturing
+        .end_capture(
+            cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        )
+        .expect("freeing a program on another thread broke a capture");
 }

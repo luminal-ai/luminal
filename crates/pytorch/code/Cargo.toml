@@ -4,7 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 
 # What every PyTorch backend's code object states the same way: the boundary
-# tables (argument slots, output leaves, runtime checks, dimension values),
+# tables (argument slots, where a call states each dimension, output leaves,
+# runtime checks),
 # how a code object is read from its bytes, and, with the `python` feature,
 # the steps of a call that read nothing but those tables.
 #

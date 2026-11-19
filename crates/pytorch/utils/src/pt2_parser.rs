@@ -219,7 +219,13 @@ pub fn extract_symbol_name_pub(expr_str: &str) -> Option<String> {
 /// The symbol a serialized symbolic integer IS, when its expression is one
 /// bare symbol (`Symbol('u0', integer=True)`) and nothing else.
 pub fn bare_symbol_of_value(value: &serde_json::Value) -> Option<String> {
-    let expr = value.get("as_expr")?.get("expr_str")?.as_str()?.trim();
+    bare_symbol_of_expr(value.get("as_expr")?.get("expr_str")?.as_str()?)
+}
+
+/// The symbol a sympy `srepr` expression IS, when it is one bare symbol and
+/// nothing else.
+pub fn bare_symbol_of_expr(expr: &str) -> Option<String> {
+    let expr = expr.trim();
     // A compound expression starts with its function (`Mul(`, `Add(`), and
     // a bare symbol's `srepr` has no nested call.
     if !expr.starts_with("Symbol(") || expr.matches('(').count() != 1 {

@@ -77,27 +77,3 @@ def test_static_cache_prefill_smoke(device):
     for ref_layer, lum_layer in zip(ref_cache.layers, lum_cache.layers):
         assert torch.allclose(lum_layer.keys, ref_layer.keys, atol=1e-4)
         assert torch.allclose(lum_layer.values, ref_layer.values, atol=1e-4)
-
-
-def test_writeback_metadata_exposed(device):
-    """The compiled program names its write-back outputs and their inputs."""
-    config, model = tiny_llama()
-    model = model.to(device)
-    input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
-
-    compiler = Compiler()
-    cache = make_static_cache(config, 16, device)
-    compiled_model = torch.compile(model, backend=compiler, fullgraph=True)
-    with torch.inference_mode():
-        static_cache_forward(compiled_model, cache, input_ids)
-
-    (record,) = compiler.graphs
-    # Each output row names the argument slot it writes back into, or nothing.
-    from luminal_torch_reference_runtime import describe
-
-    rows = describe(record.program)["rows"]
-    writebacks = [row["writes_back"] for row in rows if row["writes_back"] is not None]
-    # 2 layers x (keys, values) index_put mutations + 2 cumulative_length
-    # counters = 6 write-back outputs, each bound to a distinct input.
-    assert len(writebacks) == 2 * config.num_hidden_layers + config.num_hidden_layers
-    assert len(set(writebacks)) == len(writebacks)

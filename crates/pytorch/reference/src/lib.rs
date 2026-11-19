@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use luminal::layout_ir::{Access, FreedBy};
 use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
 
@@ -22,7 +22,6 @@ use luminal_torch_reference_runtime as runtime;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use runtime::buffers::typed_buffer;
-use runtime::exec::bind_extent;
 use rustc_hash::FxHashMap;
 
 use luminal::shape::SymbolBounds;
@@ -446,12 +445,7 @@ impl CompiledGraph {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(runtime::Code {
-            format: runtime::FORMAT,
-            boundary: luminal_pytorch_utils::boundary::code_boundary(
-                translation,
-                leaves,
-                self.dims.iter().map(|(symbol, value)| (*symbol, *value)),
-            )?,
+            boundary: luminal_pytorch_utils::boundary::code_boundary(translation, leaves)?,
             inputs,
             rows,
             memory_budget_bytes: self.memory_budget_bytes,
@@ -465,10 +459,8 @@ impl CompiledGraph {
 #[pyfunction]
 fn forwarding_code(program: &[u8], leaves: &str) -> PyResult<Vec<u8>> {
     let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
-    let plan = luminal_pytorch_utils::boundary::plan(&parsed).map_err(to_py)?;
     runtime::Code {
-        format: runtime::FORMAT,
-        boundary: luminal_pytorch_utils::boundary::forwarding_boundary(&plan, leaves)
+        boundary: luminal_pytorch_utils::boundary::forwarding_boundary(&parsed, leaves)
             .map_err(to_py)?,
         inputs: Vec::new(),
         rows: Vec::new(),
@@ -587,6 +579,60 @@ fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // goes through them.
     luminal_torch_slots::debug::add_to(m)?;
     Ok(())
+}
+
+/// Solve a declared extent `a * symbol + b = value` exactly, to bind an
+/// example input's shape during search. Never bind every symbol to the
+/// whole extent: the size of `3*s` is not `s`.
+fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> {
+    use luminal::shape::Term;
+    let mut symbols = expr.to_symbols();
+    symbols.sort();
+    symbols.dedup();
+    if symbols.is_empty() {
+        ensure!(
+            expr.to_usize() == Some(value),
+            "input extent {value} does not match {expr:?}"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        symbols.len() == 1,
+        "cannot bind multivariate input extent {expr:?}"
+    );
+    let mut stack: Vec<(i128, i128)> = Vec::new();
+    for term in expr.terms.read().iter() {
+        match term {
+            Term::Num(n) => stack.push((0, i128::from(*n))),
+            Term::Var(_) => stack.push((1, 0)),
+            op => {
+                let (a, b) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
+                let (c, d) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
+                let pair = match op {
+                    Term::Add => a.checked_add(c).zip(b.checked_add(d)),
+                    Term::Sub => a.checked_sub(c).zip(b.checked_sub(d)),
+                    Term::Mul if c == 0 => a.checked_mul(d).zip(b.checked_mul(d)),
+                    Term::Mul if a == 0 => c.checked_mul(b).zip(d.checked_mul(b)),
+                    Term::Div if c == 0 && d != 0 && a % d == 0 && b % d == 0 => {
+                        Some((a / d, b / d))
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    anyhow!("input extent {expr:?} is not a supported affine dimension")
+                })?;
+                stack.push(pair);
+            }
+        }
+    }
+    let (scale, offset) = stack.pop().ok_or_else(|| anyhow!("empty extent"))?;
+    let numerator = value as i128 - offset;
+    ensure!(
+        scale > 0 && numerator >= 0 && numerator % scale == 0,
+        "input extent {value} violates {expr:?}"
+    );
+    let root = usize::try_from(numerator / scale)?;
+    Ok(Some((symbols[0], root)))
 }
 
 #[cfg(test)]

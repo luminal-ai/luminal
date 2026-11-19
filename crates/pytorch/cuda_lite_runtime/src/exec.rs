@@ -50,9 +50,6 @@ fn refuse(error: anyhow::Error) -> PyErr {
 /// one call uses it at a time.
 pub struct Executable {
     code: Code,
-    /// The value every dimension has now: the saved one until a call states
-    /// it, then the last call's.
-    dims: DynMap,
     /// Whether each call evaluates the conditions torch asserted on the
     /// call's dimensions. Binding does not depend on them.
     pub runtime_assertions: bool,
@@ -66,10 +63,8 @@ pub struct Executable {
 impl Executable {
     pub fn new(code: Code) -> Result<Self> {
         code.validate()?;
-        let dims = code.boundary.state();
         Ok(Self {
             code,
-            dims,
             runtime_assertions: true,
             #[cfg(feature = "device")]
             session: None,
@@ -84,13 +79,14 @@ impl Executable {
     /// the result has one value per output leaf, in torch's order.
     pub fn call<'py>(&mut self, args: &Bound<'py, PyList>) -> PyResult<Bound<'py, PyList>> {
         let py = args.py();
-        // Read every slot. Each tensor the program reads is bound in place
-        // as the input its slot names.
+        // Read the call's arguments: each tensor the program reads, bound in
+        // place as the input its slot names, and every dimension, from the
+        // argument that states it.
         let arguments = self
             .code
             .boundary
             .read_arguments(args, "luminal_torch_cuda_lite_runtime")?;
-        let integers = arguments.integers;
+        let dims = arguments.dims;
         let tensors: Vec<(usize, TensorInfo)> = arguments
             .tensors
             .into_iter()
@@ -108,24 +104,15 @@ impl Executable {
             self.refuse_overlap(&tensors)?;
         }
 
-        let stated = {
-            let bound: Vec<_> = tensors
-                .iter()
-                .map(|(input, info)| (&self.code.inputs[*input], info))
-                .collect();
-            call::state_dimensions(&integers, &bound)
-        };
-        self.dims.extend(stated);
-
         if self.runtime_assertions
-            && let Some(check) = self.code.boundary.failed_check(&self.dims)
+            && let Some(check) = self.code.boundary.failed_check(&dims)
         {
             return Err(PyRuntimeError::new_err(check.message.clone()));
         }
 
-        let rows = self.run(py, args, &tensors)?;
+        let rows = self.run(py, args, &tensors, &dims)?;
 
-        self.code.boundary.outputs(args, &rows)
+        self.code.boundary.outputs(args, &rows, &dims)
     }
 
     /// Run the program and return the tensor in each row. A code object
@@ -136,6 +123,7 @@ impl Executable {
         _py: Python<'py>,
         _args: &Bound<'py, PyList>,
         _tensors: &[(usize, TensorInfo)],
+        _dims: &DynMap,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         if self.code.program.is_some() {
             return Err(PyRuntimeError::new_err(
@@ -150,12 +138,9 @@ impl Executable {
 /// The device half of an executable.
 #[cfg(feature = "device")]
 mod device {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
     use anyhow::{Context, anyhow, ensure};
     use luminal_cuda_lite::CudaArena;
-    use luminal_cuda_lite::device::{CudaDevice, ExternalPtr};
+    use luminal_cuda_lite::device::ExternalPtr;
     use luminal_cuda_lite::stream::StreamExecutable;
     use luminal_torch_code::to_py;
     use luminal_torch_slots::read_tensor;
@@ -166,27 +151,6 @@ mod device {
 
     use super::*;
     use crate::code::{Input, Owner, Row, Storage};
-
-    /// One device handle per CUDA device for the process: every executable
-    /// shares the device's loaded kernels, whichever thread it runs on.
-    static DEVICES: Mutex<Option<HashMap<i32, CudaDevice>>> = Mutex::new(None);
-
-    fn device(index: i32) -> Result<CudaDevice> {
-        // No Python runs while this is held, so a plain lock cannot wait on
-        // the interpreter.
-        let mut devices = DEVICES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let devices = devices.get_or_insert_with(HashMap::new);
-        if let Some(device) = devices.get(&index) {
-            return Ok(device.clone());
-        }
-        let ordinal = usize::try_from(index)
-            .map_err(|_| anyhow!("CUDA device index {index} is not a device"))?;
-        let device = CudaDevice::new(ordinal)?;
-        devices.insert(index, device.clone());
-        Ok(device)
-    }
 
     /// The CUDA device torch would put a new tensor on: where a program
     /// with no tensor argument runs.
@@ -217,8 +181,11 @@ mod device {
                 .program
                 .take()
                 .expect("a session is built for a code object with a program");
-            let device = device(index).map_err(to_py)?;
-            let executable = StreamExecutable::new(&device, program).map_err(to_py)?;
+            // The program's kernels, loaded for this executable alone.
+            let ordinal = usize::try_from(index).map_err(|_| {
+                PyRuntimeError::new_err(format!("CUDA device index {index} is not a device"))
+            })?;
+            let executable = StreamExecutable::new(ordinal, program).map_err(to_py)?;
 
             let mut constants = Vec::new();
             for (input, declared) in code.inputs.iter().enumerate() {
@@ -247,7 +214,7 @@ mod device {
                 }
                 // SAFETY: torch just allocated `span` bytes at this address
                 // on this device, and the tensor is kept below.
-                unsafe { device.upload(info.data as u64, &constant.bytes) }
+                unsafe { executable.upload(info.data as u64, &constant.bytes) }
                     .with_context(|| format!("constant {:?}", declared.name))
                     .map_err(to_py)?;
                 constants.push(Held {
@@ -322,13 +289,9 @@ mod device {
             py: Python<'py>,
             args: &Bound<'py, PyList>,
             tensors: &[(usize, TensorInfo)],
+            dims: &DynMap,
         ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-            let Self {
-                code,
-                dims,
-                session,
-                ..
-            } = self;
+            let Self { code, session, .. } = self;
             let Some(session) = session else {
                 return Ok(Vec::new());
             };
@@ -341,12 +304,7 @@ mod device {
             // alone, so a capture of the program on that stream would replay
             // it against memory the call no longer holds.
             let caller = current_cuda_stream(py, session.index)? as u64;
-            if session
-                .executable
-                .device()
-                .is_capturing(caller)
-                .map_err(to_py)?
-            {
+            if session.executable.is_capturing(caller).map_err(to_py)? {
                 return Err(PyRuntimeError::new_err(
                     "luminal_torch_cuda_lite_runtime cannot run while the caller's stream is \
                      capturing a CUDA graph",

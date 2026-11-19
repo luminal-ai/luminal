@@ -15,16 +15,11 @@ use luminal_torch_code::{Boundary, hex};
 use luminal_torch_slots::TorchDtype;
 use serde::{Deserialize, Serialize};
 
-/// The version of the byte form. A program saved under another version is
-/// refused by number, never read as this one.
-pub const FORMAT: u32 = 1;
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Code {
-    pub format: u32,
     /// Torch's side of a call, which every backend states the same way:
-    /// the argument slots, the output leaves, the conditions torch asserted
-    /// and the value each dimension starts at. A slot that is read is
+    /// the argument slots, where a call states each dimension, the output
+    /// leaves and the conditions torch asserted. A slot that is read is
     /// bound: its device memory is the program's input, in place.
     #[serde(flatten)]
     pub boundary: Boundary,
@@ -126,7 +121,7 @@ impl Code {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let code: Code = luminal_torch_code::bytes::read(bytes, FORMAT, "CUDA")?;
+        let code: Code = luminal_torch_code::bytes::read(bytes, "CUDA")?;
         code.validate()?;
         Ok(code)
     }
@@ -140,6 +135,24 @@ impl Code {
             .map(|input| input.constant.is_none())
             .collect();
         self.boundary.validate(&arguments, self.rows.len())?;
+        // Every extent and stride a call evaluates names only dimensions
+        // the call states.
+        for input in &self.inputs {
+            for extent in &input.shape {
+                self.boundary
+                    .ensure_stated(extent, format_args!("input {:?}", input.name))?;
+            }
+        }
+        for row in &self.rows {
+            let strides = match &row.strides {
+                Strides::Elements(strides) => strides.as_slice(),
+                Strides::RowMajor | Strides::ColumnMajor => &[],
+            };
+            for extent in row.shape.iter().chain(strides) {
+                self.boundary
+                    .ensure_stated(extent, format_args!("row {:?}", row.name))?;
+            }
+        }
         let slots = self.boundary.slots.len();
         for (index, row) in self.rows.iter().enumerate() {
             let in_range = match &row.storage {
@@ -169,6 +182,10 @@ impl Code {
                 self.rows.len()
             ),
             Some(program) => {
+                for dim in &program.dims {
+                    self.boundary
+                        .ensure_stated(&IntExpr::from(dim.symbol), "the program")?;
+                }
                 // Each row the caller provides memory for is written where
                 // the tables say: the program's own output record names the
                 // row's buffer.
@@ -196,7 +213,7 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use luminal::prelude::Symbol;
-    use luminal_torch_code::{Check, Leaf, Literal, SlotAction, Source};
+    use luminal_torch_code::{Check, Dimension, Leaf, Literal, SlotAction, Stated};
     use luminal_torch_slots::SlotKind;
 
     use super::*;
@@ -205,24 +222,18 @@ mod tests {
         let n = Symbol::new("s0");
         let shape = vec![IntExpr::from(n), IntExpr::from(4i64)];
         Code {
-            format: FORMAT,
             boundary: Boundary {
                 slots: vec![SlotKind::Tensor, SlotKind::Int, SlotKind::Tensor],
                 slot_names: vec!["x".into(), "n".into(), "unused".into()],
                 actions: vec![
                     SlotAction::Read { input: 0 },
-                    SlotAction::Dimension { symbol: n },
+                    SlotAction::Skip,
                     SlotAction::Skip,
                 ],
                 leaves: vec![
                     Leaf::Argument { slot: 2 },
                     Leaf::Integer {
                         expr: IntExpr::from(n) * IntExpr::from(2i64),
-                        sources: vec![Source {
-                            symbol: n,
-                            slot: 0,
-                            axis: Some(0),
-                        }],
                     },
                     Leaf::Literal(Literal::None),
                     Leaf::Literal(Literal::Float(1.5)),
@@ -231,7 +242,10 @@ mod tests {
                     condition: IntExpr::from(n),
                     message: "n must not be zero".into(),
                 }],
-                dims: vec![(n, 3)],
+                dimensions: vec![Dimension {
+                    symbol: n,
+                    stated: Stated::Integer { slot: 1 },
+                }],
             },
             inputs: vec![
                 Input {
@@ -280,7 +294,7 @@ mod tests {
         let read = Code::from_bytes(&bytes).unwrap();
         assert_eq!(read.to_bytes().unwrap(), bytes);
         assert_eq!(read.boundary.actions, code.boundary.actions);
-        assert_eq!(read.boundary.dims, code.boundary.dims);
+        assert_eq!(read.boundary.dimensions, code.boundary.dimensions);
         let constant = read.inputs[1].constant.as_ref().unwrap();
         assert_eq!(constant.bytes, [0, 1, 254, 255, 0, 0, 0, 0]);
     }
@@ -302,19 +316,6 @@ mod tests {
             serde_json::json!({"read": {"input": 0}})
         );
         assert!(saved.get("boundary").is_none(), "{text}");
-    }
-
-    #[test]
-    fn another_format_is_refused_by_number() {
-        let mut code = sample();
-        code.format = FORMAT + 1;
-        let error = Code::from_bytes(&code.to_bytes().unwrap()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("format {}", FORMAT + 1)),
-            "{error}"
-        );
     }
 
     /// Tables that index outside one another are refused at load, so a call
@@ -355,5 +356,10 @@ mod tests {
             offset: 0,
         }));
         assert!(refused(code).contains("row \"add\" is stored in"));
+
+        // Every extent a call evaluates names a dimension a call states.
+        let mut code = sample();
+        code.inputs[0].shape[1] = IntExpr::from(Symbol::new("s5"));
+        assert!(refused(code).contains("input \"x\" names dimension s5"));
     }
 }

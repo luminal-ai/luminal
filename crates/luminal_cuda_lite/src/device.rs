@@ -149,37 +149,21 @@ pub struct GraphStats {
     pub arena_bytes: usize,
     pub staging_bytes: usize,
 }
-pub(crate) struct Module {
+struct Module {
     raw: cu::CUmodule,
     func: cu::CUfunction,
     ctx: Arc<CudaContext>,
 }
-// SAFETY: a module and its function belong to the CUDA context, not to a
-// thread. Every use of the handles, and the unload in `Drop`, binds that
-// context on the calling thread first, so a module may be moved to, and
-// read from, any thread. cudarc states the same for its own module type.
-unsafe impl Send for Module {}
-unsafe impl Sync for Module {}
 
 /// The kernels loaded on a device, by their code: shared by every handle to
-/// the device, on any thread.
-pub(crate) type ModuleCache = Arc<std::sync::Mutex<HashMap<String, Module>>>;
-
-/// Lock a module cache. A panic while it was held leaves a map of whole
-/// entries, so the lock is taken either way.
-pub(crate) fn lock_modules(
-    cache: &ModuleCache,
-) -> std::sync::MutexGuard<'_, HashMap<String, Module>> {
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// the device.
+type ModuleCache = Rc<std::cell::RefCell<HashMap<String, Module>>>;
 
 /// The loaded function of one kernel: from the device's module cache, or
 /// loaded into it now. A kernel that is still source is compiled first, and
 /// counted in `compilations`; one that was compiled ahead is loaded as it
 /// is.
-pub(crate) fn load_kernel(
+fn load_kernel(
     cache: &mut HashMap<String, Module>,
     ctx: &Arc<CudaContext>,
     code: &KernelCode,
@@ -257,9 +241,9 @@ fn shared_context(ordinal: usize) -> Result<Arc<CudaContext>> {
 /// or execution arena. Executables created from it have independent state.
 #[derive(Clone)]
 pub struct CudaDevice {
-    pub(crate) ctx: Arc<CudaContext>,
+    ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
-    pub(crate) cache: ModuleCache,
+    cache: ModuleCache,
 }
 impl CudaDevice {
     /// Native stream/context dependency. Applications use cudarc directly for storage.
@@ -287,31 +271,6 @@ impl CudaDevice {
     pub fn allocate_on(&self, raw_stream: u64, bytes: usize) -> Result<CudaMemory> {
         self.ctx.bind_to_thread()?;
         CudaMemory::new(self.borrowed(raw_stream), bytes)
-    }
-
-    /// Whether a stream of this device is recording a graph capture.
-    pub fn is_capturing(&self, raw_stream: u64) -> Result<bool> {
-        self.ctx.bind_to_thread()?;
-        let mut status = cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
-        // SAFETY: `status` is a valid place to write.
-        unsafe {
-            cu::cuStreamIsCapturing(raw_stream as usize as cu::CUstream, &mut status).result()?;
-        }
-        Ok(status != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
-    }
-
-    /// Copy host bytes to device memory the caller owns, and wait for the
-    /// copy.
-    /// # Safety
-    /// `device_ptr` must be a live allocation of at least `bytes.len()`
-    /// bytes on this device.
-    pub unsafe fn upload(&self, device_ptr: u64, bytes: &[u8]) -> Result<()> {
-        self.ctx.bind_to_thread()?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: upheld by the caller.
-        Ok(unsafe { result::memcpy_htod_sync(device_ptr, bytes) }?)
     }
 
     /// A stream another library owns, as a handle this crate's calls take.
@@ -733,7 +692,7 @@ impl CudaExecutable {
                 &self.stream,
                 &staging.storage,
                 Rc::downgrade(&staging.identity),
-                &mut lock_modules(&self.cache),
+                &mut self.cache.borrow_mut(),
                 &mut self.stats,
             )?);
         }

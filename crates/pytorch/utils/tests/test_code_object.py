@@ -1,9 +1,7 @@
 """A compiled graph is a code object: plain bytes that the backend's runtime
-package builds every executable from.
-
-These are the facts every backend's code object has in common, and they run
-against whichever backend is selected. What a backend states about its own
-inputs, rows and program is tested beside that backend.
+package builds every executable from. A saved one is those bytes, and it runs
+where the compiler cannot be imported. These run against whichever backend
+is selected.
 """
 
 import importlib
@@ -14,7 +12,6 @@ import textwrap
 
 import torch
 from backend_test_utils import selected_backend
-from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
 
 COMPILER = f"luminal_torch_{selected_backend()}_compiler"
 RUNTIME = f"luminal_torch_{selected_backend()}_runtime"
@@ -64,49 +61,6 @@ def test_a_compiled_graph_is_its_bytes(device):
     assert loaded.code == code.code
     (out,) = loaded(list(args))
     torch.testing.assert_close(out, affine(*args), **_TOLERANCE)
-
-
-def test_a_code_object_states_torchs_side_of_a_call_as_plain_data(device):
-    """What a call reads its arguments against and builds its outputs from
-    is readable in the code object, in the same tables on every backend:
-    the kind of each argument slot, what a call does with it, where each
-    output leaf comes from, and the value each dimension starts at."""
-
-    def fn(x, y):
-        y.add_(1.0)
-        return x * 2.0, x.shape[0] * 3
-
-    size = ShapeVar("n", min=2, max=8, optimization_hint=4)
-    x, y = torch.randn(4, 3, device=device), torch.zeros(2, device=device)
-    _, compiler = _compiled(
-        fn, x, y, dynamic_shapes=ShapesSpec(params={"x": TensorSpec([size, 3])})
-    )
-    runtime = _runtime()
-    table = runtime.describe(compiler.graphs[0].program)
-
-    assert table["format"] == runtime.FORMAT
-    # torch passes the dynamic size as an argument of its own.
-    assert table["slots"] == ["tensor", "int", "tensor"]
-    assert len(table["slot_names"]) == 3
-    # Both tensors are read by the program; the integer is the dimension.
-    actions = [next(iter(action)) for action in table["actions"]]
-    assert actions == ["read", "dimension", "read"]
-    # Each tensor slot names an input of the backend's own table, and that
-    # input is an argument, not a constant the program holds.
-    read = [action["read"]["input"] for action in table["actions"] if "read" in action]
-    assert len(set(read)) == 2
-    assert all(not table["inputs"][input].get("constant") for input in read)
-    # One row per tensor the program writes: the product, and `y`.
-    assert len(table["rows"]) == 2
-    # The leaves: the product, and the size expression read from the
-    # integer argument that states it.
-    (row,) = [leaf["row"] for leaf in table["leaves"] if "row" in leaf]
-    assert row["row"] < len(table["rows"]) and not row["scalar"]
-    (integer,) = [leaf["integer"] for leaf in table["leaves"] if "integer" in leaf]
-    (source,) = integer["sources"]
-    assert table["slots"][source["slot"]] == "int" and source["axis"] is None
-    # The dimension starts at the size the program was compiled with.
-    assert [value for _, value in table["dims"]] == [4]
 
 
 def test_a_saved_program_runs_in_a_process_that_cannot_import_the_compiler(

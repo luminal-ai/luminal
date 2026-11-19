@@ -1,15 +1,15 @@
 //! Running a code object: one call, from torch's argument list to the
 //! values torch gets back.
 //!
-//! Everything a call does happens here, in order: read each argument slot,
-//! state the call's dimensions, check them, stage the tensors the program
-//! reads, run the plan, and build the outputs. Nothing in this module parses
+//! Everything a call does happens here, in order: read the call's
+//! arguments and dimensions, check the dimensions, stage the tensors the
+//! program reads, run the plan, and build the outputs. Nothing in this module parses
 //! a program or looks at a graph.
 
 use std::ptr;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
+use anyhow::{Context, Result, anyhow, ensure};
+use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex};
 use luminal_reference::{ReferenceRuntime, TypedBuffer};
 use luminal_torch_code::to_py;
 use luminal_torch_slots::{Device, DeviceType, TensorInfo, TorchDtype, empty_strided, read_tensor};
@@ -29,9 +29,6 @@ pub struct Executable {
     /// The storage dtype of each input and of each row, resolved once.
     input_dtypes: Vec<DType>,
     row_dtypes: Vec<DType>,
-    /// The value every dimension has now: the saved one until a call states
-    /// it, then the last call's.
-    dims: DynMap,
     /// Whether each call evaluates the conditions torch asserted on the
     /// call's dimensions. Binding does not depend on them.
     pub runtime_assertions: bool,
@@ -54,7 +51,6 @@ impl Executable {
                 buffers::storage_dtype(row.dtype).with_context(|| format!("output {:?}", row.name))
             })
             .collect::<Result<Vec<_>>>()?;
-        let dims = code.boundary.state();
         let runtime = match &code.plan {
             None => {
                 ensure!(
@@ -90,9 +86,6 @@ impl Executable {
                         runtime.set_data_buffer(input.buffer, buffer);
                     }
                 }
-                for (symbol, value) in &dims {
-                    runtime.set_dim(*symbol, *value);
-                }
                 Some(runtime)
             }
         };
@@ -101,7 +94,6 @@ impl Executable {
             runtime,
             input_dtypes,
             row_dtypes,
-            dims,
             runtime_assertions: true,
         })
     }
@@ -119,34 +111,23 @@ impl Executable {
             runtime,
             input_dtypes,
             row_dtypes,
-            dims,
             runtime_assertions,
         } = self;
-        // Read every slot, then stage each tensor the program reads: its
-        // shape states dimensions, and its elements are copied to the host.
+        // Read the call's arguments and dimensions, then stage each tensor
+        // the program reads: its elements are copied to the host.
         let arguments = code
             .boundary
             .read_arguments(args, "luminal_torch_reference_runtime")?;
+        let dims = &arguments.dims;
         let mut staged: Vec<(usize, TypedBuffer)> = Vec::new();
-        let mut from_tensors: Vec<(Symbol, usize)> = Vec::new();
         for argument in &arguments.tensors {
             let name = &code.boundary.slot_names[argument.slot];
-            let declared = &code.inputs[argument.input];
-            from_tensors.extend(
-                stated_dimensions(&declared.shape, &argument.info.shape)
-                    .with_context(|| format!("argument '{name}'"))
-                    .map_err(to_py)?,
-            );
             let buffer =
                 buffers::typed_buffer(input_dtypes[argument.input], &elements(&argument.info))
                     .with_context(|| format!("argument '{name}'"))
                     .map_err(to_py)?;
             staged.push((argument.input, buffer));
         }
-        // An integer argument that is a dimension defines it, as it does for
-        // torch, so it is applied after the tensor shapes.
-        dims.extend(from_tensors);
-        dims.extend(arguments.integers);
 
         if *runtime_assertions && let Some(check) = code.boundary.failed_check(dims) {
             return Err(PyRuntimeError::new_err(check.message.clone()));
@@ -193,87 +174,8 @@ impl Executable {
             }
         }
 
-        code.boundary.outputs(args, &rows)
+        code.boundary.outputs(args, &rows, dims)
     }
-}
-
-/// Solve a declared extent `a * symbol + b = value` exactly. Never bind
-/// every symbol to the whole extent: the size of `3*s` is not `s`.
-pub fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> {
-    use luminal::shape::Term;
-    let mut symbols = expr.to_symbols();
-    symbols.sort();
-    symbols.dedup();
-    if symbols.is_empty() {
-        ensure!(
-            expr.to_usize() == Some(value),
-            "input extent {value} does not match {expr:?}"
-        );
-        return Ok(None);
-    }
-    ensure!(
-        symbols.len() == 1,
-        "cannot bind multivariate input extent {expr:?}"
-    );
-    let mut stack: Vec<(i128, i128)> = Vec::new();
-    for term in expr.terms.read().iter() {
-        match term {
-            Term::Num(n) => stack.push((0, i128::from(*n))),
-            Term::Var(_) => stack.push((1, 0)),
-            op => {
-                let (a, b) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
-                let (c, d) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
-                let pair = match op {
-                    Term::Add => a.checked_add(c).zip(b.checked_add(d)),
-                    Term::Sub => a.checked_sub(c).zip(b.checked_sub(d)),
-                    Term::Mul if c == 0 => a.checked_mul(d).zip(b.checked_mul(d)),
-                    Term::Mul if a == 0 => c.checked_mul(b).zip(d.checked_mul(b)),
-                    Term::Div if c == 0 && d != 0 && a % d == 0 && b % d == 0 => {
-                        Some((a / d, b / d))
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| {
-                    anyhow!("input extent {expr:?} is not a supported affine dimension")
-                })?;
-                stack.push(pair);
-            }
-        }
-    }
-    let (scale, offset) = stack.pop().ok_or_else(|| anyhow!("empty extent"))?;
-    let numerator = value as i128 - offset;
-    ensure!(
-        scale > 0 && numerator >= 0 && numerator % scale == 0,
-        "input extent {value} violates {expr:?}"
-    );
-    let root = usize::try_from(numerator / scale)?;
-    Ok(Some((symbols[0], root)))
-}
-
-/// The dimensions one tensor's shape states, read against its declared
-/// extents. Two axes that state one dimension must agree.
-fn stated_dimensions(declared: &[IntExpr], shape: &[i64]) -> Result<Vec<(Symbol, usize)>> {
-    ensure!(
-        declared.len() == shape.len(),
-        "was compiled at rank {} and called at rank {} (shape {shape:?})",
-        declared.len(),
-        shape.len()
-    );
-    let mut stated: Vec<(Symbol, usize)> = Vec::new();
-    for (extent, size) in declared.iter().zip(shape) {
-        if let Some((symbol, root)) = bind_extent(extent, *size as usize)? {
-            if let Some((_, first)) = stated.iter().find(|(known, _)| *known == symbol)
-                && *first != root
-            {
-                bail!(
-                    "axes sharing dimension {symbol} must have equal sizes, got {first} and \
-                     {root}"
-                );
-            }
-            stated.push((symbol, root));
-        }
-    }
-    Ok(stated)
 }
 
 /// Each extent at the call's dimensions.
@@ -434,30 +336,6 @@ mod tests {
         );
         assert_eq!(floats(&elements(&info(&storage, &[], &[]))), [0.0]);
         assert!(elements(&info(&storage, &[0, 3], &[3, 1])).is_empty());
-    }
-
-    /// A declared extent is solved for its dimension, never assumed to be
-    /// it, and two axes that state one dimension must agree.
-    #[test]
-    fn a_shape_states_dimensions_through_its_declared_extents() {
-        let n = Symbol::new("s0");
-        let declared = vec![
-            IntExpr::from(n) * IntExpr::from(2i64),
-            IntExpr::from(4i64),
-            IntExpr::from(n),
-        ];
-        assert_eq!(
-            stated_dimensions(&declared, &[6, 4, 3]).unwrap(),
-            [(n, 3), (n, 3)]
-        );
-        let error = stated_dimensions(&declared, &[6, 4, 5]).unwrap_err();
-        assert!(error.to_string().contains("equal sizes"), "{error}");
-        let error = stated_dimensions(&declared, &[7, 4, 3]).unwrap_err();
-        assert!(error.to_string().contains("violates"), "{error}");
-        let error = stated_dimensions(&declared, &[6, 5, 3]).unwrap_err();
-        assert!(error.to_string().contains("does not match"), "{error}");
-        let error = stated_dimensions(&declared, &[6, 4]).unwrap_err();
-        assert!(error.to_string().contains("rank 3"), "{error}");
     }
 
     #[test]

@@ -212,95 +212,6 @@ def test_in_graph_input_mutations_compile_through_the_shared_adapter():
             assert got[0] is x and got[1] is x
 
 
-def test_symbolic_scalar_outputs_keep_their_python_type():
-    """AOTAutograd returns a symbolic int, float or bool that the backward
-    graph needs as an output leaf of the forward graph, and torch's contract
-    for such a leaf is the Python ``int``, ``float`` or ``bool`` at call
-    time. The shared adapter evaluates those leaves from the call's sizes.
-
-    The tensor leaves here come from running the graph in eager torch, so
-    the test covers the adapter alone, whatever the translator lowers."""
-    from functorch.compile import make_boxed_func
-    from luminal_torch_common.aot_graph import prepare_local_graph
-    from torch._dynamo.backends.common import aot_autograd
-    from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
-
-    def through_adapter(seen):
-        def forward(gm, inputs):
-            local = prepare_local_graph(
-                gm,
-                inputs,
-                device_type="cpu",
-                boundary_plan=luminal_torch_reference_compiler._luminal.boundary_plan,
-            )
-
-            def run(*args):
-                # The rows the program would write, taken from eager.
-                eager = gm.forward(*local.bind(args))
-                rows = [None] * len(local.written)
-                for slot, value in zip(local.output_slots, eager):
-                    if slot.source == "program":
-                        rows[slot.index] = value
-                leaves = local.assemble(args, rows)
-                seen.append((local, leaves))
-                return leaves
-
-            return make_boxed_func(run)
-
-        # The backward graph reads the saved scalar as an input, which the
-        # adapter does not compile yet; torch runs that graph itself.
-        return aot_autograd(
-            fw_compiler=forward,
-            bw_compiler=lambda gm, inputs: make_boxed_func(gm.forward),
-        )
-
-    cases = [
-        (
-            "float",
-            float,
-            lambda t: (t ** (t.shape[0] / 2.0)).sum(),
-            lambda rows: rows / 2.0,
-        ),
-        (
-            "bool",
-            bool,
-            lambda t: (
-                torch.where(torch.tensor(t.shape[0] > 3), t, -t).sum()
-                * (t.shape[0] > 3)
-            ),
-            lambda rows: rows > 3,
-        ),
-    ]
-    for kind, python, fn, expected in cases:
-        torch._dynamo.reset()
-        seen = []
-        size = ShapeVar("n", min=2, max=8, optimization_hint=4)
-        compiled = torch.compile(
-            fn,
-            backend=through_adapter(seen),
-            dynamic_shapes=ShapesSpec(params={"t": TensorSpec([size, 3])}),
-        )
-        for rows in (4, 5, 2):
-            torch.manual_seed(rows)
-            t = torch.rand(rows, 3, requires_grad=True)
-            out, want = compiled(t), fn(t)
-            torch.testing.assert_close(out, want)
-            (grad,) = torch.autograd.grad(out, t)
-            (reference,) = torch.autograd.grad(want, t)
-            torch.testing.assert_close(grad, reference)
-
-            local, leaves = seen[-1]
-            positions = [
-                position
-                for position, slot in enumerate(local.output_slots)
-                if slot.source == "expression" and slot.kind == kind
-            ]
-            assert positions, f"the forward graph returns no {kind} leaf"
-            for position in positions:
-                assert type(leaves[position]) is python
-                assert leaves[position] == expected(rows)
-
-
 def test_every_placeholder_and_output_leaf_has_a_slot():
     """torch calls a compiled graph with one value per placeholder and
     expects one value per output leaf. The boundary states each of those
@@ -371,9 +282,6 @@ def test_every_placeholder_and_output_leaf_has_a_slot():
         (saved,) = [slot for slot in backward.input_slots if slot.kind == scalar]
         assert saved.read, f"the backward graph reads the saved {scalar}"
         assert saved.symbol is None, "its value is an expression, not a binding"
-        # A call passes one value per slot.
-        with pytest.raises(RuntimeError, match="one per placeholder"):
-            backward.bind([0] * (len(backward.input_slots) - 1))
 
 
 def test_a_saved_symbolic_bool_is_read_as_its_expression():

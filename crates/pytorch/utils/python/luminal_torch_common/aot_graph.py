@@ -113,16 +113,6 @@ def _shape_env(values):
     return None
 
 
-def _python_scalar(kind, expression):
-    """The call-time value of a symbolic output leaf, in the Python type
-    torch's backend contract gives a leaf of that kind."""
-    if kind == BOOL:
-        return bool(expression)
-    if kind == FLOAT:
-        return float(expression)
-    return int(expression)
-
-
 def integer_argument(name: str, value: Any) -> int:
     """The value a call passes in an integer slot. torch passes a Python
     ``int`` there; anything else is refused by the slot's name."""
@@ -190,23 +180,6 @@ def input_slots(rows) -> tuple:
     )
 
 
-def _symbol_sources(inputs) -> dict:
-    """Where a call states each symbol, as ``(argument position, axis)``:
-    an integer argument that is the symbol (``axis`` is ``None``), else a
-    tensor axis that is. An integer argument comes first, as it does for
-    torch."""
-    sources: dict = {}
-    for position, value in enumerate(inputs):
-        if isinstance(value, torch.SymInt) and value.node.expr.is_Symbol:
-            sources.setdefault(value.node.expr, (position, None))
-    for position, value in enumerate(inputs):
-        if isinstance(value, torch.Tensor):
-            for axis, size in enumerate(value.shape):
-                if isinstance(size, torch.SymInt) and size.node.expr.is_Symbol:
-                    sources.setdefault(size.node.expr, (position, axis))
-    return sources
-
-
 @dataclass
 class LocalGraph:
     """One AOTAutograd graph: the program a native runtime compiles, and its
@@ -227,7 +200,6 @@ class LocalGraph:
     leaf_values: list
     written: tuple
     spec: Any
-    sources: dict
     scalar_leaves: frozenset
     device: torch.device
 
@@ -256,24 +228,6 @@ class LocalGraph:
         graph that only forwards inputs and sizes runs in Python alone."""
         return bool(self.written)
 
-    def portable(self) -> "LocalGraph":
-        """The boundary alone, as plain data: the slots, the output tree and
-        where a call states each symbol. It holds no graph, no example
-        value and no shape environment, so it pickles, and it is everything
-        a call needs beside the compiled program."""
-        return LocalGraph(
-            program=None,
-            example_inputs=[],
-            input_slots=self.input_slots,
-            output_slots=self.output_slots,
-            leaf_values=[],
-            written=self.written,
-            spec=self.spec,
-            sources=self.sources,
-            scalar_leaves=self.scalar_leaves,
-            device=self.device,
-        )
-
     def leaf_rows(self) -> list:
         """The output leaves as plain rows, one per leaf in order: what a
         backend puts in its compiled program so a call can build the output
@@ -283,10 +237,10 @@ class LocalGraph:
           program wrote in row ``i``; ``scalar`` when the graph returned a
           Python scalar that was boxed into a rank-zero tensor.
         * ``{"source": "argument", "slot": i}``: the caller's own argument.
-        * ``{"source": "expression", "kind": kind, "expr": srepr,
-          "sources": [[symbol, slot, axis], ...]}``: a symbolic scalar, with
-          where a call states each dimension it names (``axis`` is ``None``
-          for an integer argument that is the dimension).
+        * ``{"source": "expression", "kind": kind, "expr": srepr}``: a
+          symbolic scalar over the program's dimensions. Where a call states
+          each dimension is the code object's dimension table, which the
+          compiler builds.
         * ``{"source": "literal", "value": value}``: a value written in the
           program.
         """
@@ -321,59 +275,9 @@ class LocalGraph:
                         "source": "expression",
                         "kind": slot.kind,
                         "expr": sympy.srepr(expression),
-                        "sources": [
-                            [symbol.name, *self.sources[symbol]]
-                            for symbol in sorted(expression.free_symbols, key=str)
-                            if symbol in self.sources
-                        ],
                     }
                 )
         return rows
-
-    def bind(self, args) -> list:
-        """One AOT call's arguments, one per slot."""
-        if len(args) != len(self.input_slots):
-            raise RuntimeError(
-                f"AOT graph takes {len(self.input_slots)} arguments, one per "
-                f"placeholder, and was called with {len(args)}"
-            )
-        return list(args)
-
-    def _scalar(self, slot, args):
-        """A symbolic scalar leaf at this call: torch's expression with
-        each symbol read from the argument that states it."""
-        expression = slot.value
-        values = {}
-        for symbol in expression.free_symbols:
-            source = self.sources.get(symbol)
-            if source is not None:
-                position, axis = source
-                value = args[position]
-                values[symbol] = value if axis is None else value.shape[axis]
-        expression = expression.subs(values)
-        if expression.free_symbols:
-            raise RuntimeError(f"unbound AOT output dimension: {expression}")
-        return _python_scalar(slot.kind, expression)
-
-    def assemble(self, args, rows) -> Any:
-        """The AOT output tree: one value per output slot, in order.
-        ``rows`` are the tensors the program wrote, by row."""
-        result = []
-        for position, slot in enumerate(self.output_slots):
-            if slot.source == PROGRAM:
-                value = rows[slot.index]
-                # A Python scalar the graph returns was boxed into a
-                # rank-zero tensor for the program.
-                if position in self.scalar_leaves:
-                    value = value.item()
-            elif slot.source == INPUT:
-                value = args[slot.index]
-            elif slot.source == LITERAL:
-                value = slot.value
-            else:
-                value = self._scalar(slot, args)
-            result.append(value)
-        return tree_unflatten(result, self.spec)
 
 
 def prepare_local_graph(
@@ -443,7 +347,6 @@ def prepare_local_graph(
         ],
         written=tuple(written),
         spec=spec,
-        sources=_symbol_sources(inputs),
         scalar_leaves=frozenset(scalar_leaves),
         device=device,
     )

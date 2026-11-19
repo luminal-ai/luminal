@@ -14,18 +14,10 @@
 //! dimensions.
 
 use anyhow::{Result, anyhow, bail};
-use luminal::prelude::{DynMap, IntExpr, Symbol};
+use luminal::prelude::{DynMap, IntExpr};
 use luminal_torch_slots::TensorInfo;
 
 use crate::code::{Input, Strides};
-
-/// The dimension an extent IS, when it is exactly one symbol. A compound
-/// extent (`2*s0`) is a statement about dimensions and is never inverted
-/// into one.
-fn bare(extent: &IntExpr) -> Option<Symbol> {
-    let symbols = extent.to_symbols();
-    (symbols.len() == 1 && *extent == IntExpr::from(symbols[0])).then(|| symbols[0])
-}
 
 /// The names of the dimensions `expr` still needs once `dims` is applied.
 fn unstated(expr: &IntExpr, dims: &DynMap) -> String {
@@ -38,29 +30,6 @@ fn unstated(expr: &IntExpr, dims: &DynMap) -> String {
     names.sort();
     names.dedup();
     names.join(", ")
-}
-
-/// The value one call gives each dynamic dimension.
-///
-/// An integer argument that is the dimension states it, and so does every
-/// axis of a bound tensor whose extent is that dimension alone. `integers`
-/// are `(the dimension an argument defines, its value)`. The first statement
-/// of a dimension is the one read: that every statement of it agrees is what
-/// Dynamo's shape guards check.
-pub fn state_dimensions(integers: &[(Symbol, usize)], tensors: &[(&Input, &TensorInfo)]) -> DynMap {
-    let mut values = DynMap::default();
-    for (symbol, value) in integers {
-        values.entry(*symbol).or_insert(*value);
-    }
-    for (input, info) in tensors {
-        for (extent, size) in input.shape.iter().zip(&info.shape) {
-            if let Some(symbol) = bare(extent) {
-                // A size is never negative; the conversion cannot fail.
-                values.entry(symbol).or_insert(*size as usize);
-            }
-        }
-    }
-    values
 }
 
 /// Each extent at the call's dimensions.
@@ -204,6 +173,7 @@ pub fn refuse_overlapping_writebacks(tensors: &[(&Input, &TensorInfo)]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luminal::prelude::Symbol;
     use luminal_torch_slots::{Device, DeviceType, TorchDtype};
 
     fn input(name: &str, shape: Vec<IntExpr>, written: bool) -> Input {
@@ -232,34 +202,6 @@ mod tests {
             },
             storage_offset: 0,
         }
-    }
-
-    /// A dimension is read off the first argument that states it: an integer
-    /// argument that is the dimension, else a tensor axis compiled as it.
-    /// A compound extent states nothing.
-    #[test]
-    fn a_dimension_is_read_from_the_first_argument_that_states_it() {
-        let s0 = Symbol::new("s0");
-        let s1 = Symbol::new("s1");
-        let x = input(
-            "x",
-            vec![IntExpr::from(s0), IntExpr::from(s1) * IntExpr::from(2i64)],
-            false,
-        );
-        let value = tensor(&[3, 8], &[8, 1]);
-        let stated = state_dimensions(&[], &[(&x, &value)]);
-        assert_eq!(stated.get(&s0), Some(&3));
-        assert_eq!(
-            stated.get(&s1),
-            None,
-            "2*s1 is a statement about s1, not s1"
-        );
-        let stated = state_dimensions(&[(s0, 7)], &[(&x, &value)]);
-        assert_eq!(
-            stated.get(&s0),
-            Some(&7),
-            "the integer argument comes first"
-        );
     }
 
     /// Dynamo guards shapes, not storage offsets, so a program compiled on a

@@ -535,10 +535,8 @@ impl CompiledGraph {
             .compile_kernels()
             .context("compiling the program's kernels")?;
 
-        let dims = self.dims.iter().map(|(symbol, value)| (*symbol, *value));
         let code = runtime::Code {
-            format: runtime::FORMAT,
-            boundary: luminal_pytorch_utils::boundary::code_boundary(translation, leaves, dims)?,
+            boundary: luminal_pytorch_utils::boundary::code_boundary(translation, leaves)?,
             inputs,
             rows,
             program: Some(program),
@@ -1091,10 +1089,8 @@ fn load(
 #[pyfunction]
 fn forwarding_code(program: &[u8], leaves: &str) -> PyResult<Vec<u8>> {
     let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
-    let plan = luminal_pytorch_utils::boundary::plan(&parsed).map_err(to_py)?;
     runtime::Code {
-        format: runtime::FORMAT,
-        boundary: luminal_pytorch_utils::boundary::forwarding_boundary(&plan, leaves)
+        boundary: luminal_pytorch_utils::boundary::forwarding_boundary(&parsed, leaves)
             .map_err(to_py)?,
         inputs: Vec::new(),
         rows: Vec::new(),
@@ -1431,6 +1427,7 @@ mod tests {
                     kind: luminal_pytorch_utils::SlotKind::Int,
                     read: true,
                     binds: Some("s0".to_string()),
+                    axes: Vec::new(),
                 });
             compiled(translation)
         };

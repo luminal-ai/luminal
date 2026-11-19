@@ -19,10 +19,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Result, anyhow};
-use luminal::prelude::{DynMap, IntExpr};
+use anyhow::{Result, anyhow, ensure};
+use luminal::prelude::{DynMap, IntExpr, Symbol};
+use luminal_torch_code::{Boundary, Check, Dimension, Leaf, SlotAction, Stated};
 
-use crate::pt2_parser::{InputKind, ParsedPT2};
+use crate::pt2_parser::{InputKind, ParsedPT2, bare_symbol_of_expr};
 use crate::pt2_schema::{Argument, InputSpec, OutputSpec};
 
 /// What the value in a slot is. Defined with the slot readers, which every
@@ -46,6 +47,11 @@ pub struct InputSlot {
     /// argument (`2*s0`) is a statement about symbols other arguments
     /// define, and its call-time value is not read.
     pub binds: Option<String>,
+    /// For a tensor argument, one entry per axis: the PT2 name of the
+    /// symbol the axis's extent IS, when it is one symbol alone. A literal
+    /// or compound extent (`2*s0`) states no symbol. Empty for any other
+    /// argument.
+    pub axes: Vec<Option<String>>,
 }
 
 /// Where the value of an output leaf comes from.
@@ -268,11 +274,20 @@ pub fn plan(parsed: &ParsedPT2) -> Result<BoundaryPlan> {
             };
             (kind.unwrap_or(SlotKind::Object), None)
         };
+        let axes = match (kind, parsed.tensor_meta(name)) {
+            (SlotKind::Tensor, Some(meta)) => meta
+                .sizes
+                .iter()
+                .map(|size| size.symbol_name().and_then(bare_symbol_of_expr))
+                .collect(),
+            _ => Vec::new(),
+        };
         inputs.push(InputSlot {
             graph_name: name.to_string(),
             kind,
             read: !name.is_empty() && (operands.contains(name) || written.contains(name)),
             binds,
+            axes,
         });
     }
 
@@ -359,19 +374,90 @@ pub fn plan(parsed: &ParsedPT2) -> Result<BoundaryPlan> {
     Ok(plan)
 }
 
+/// Where a call states each dimension in `needed`: an integer argument
+/// that IS the dimension, else the first tensor axis, in slot order, whose
+/// extent is the dimension alone. torch reads an integer argument that is a
+/// symbol as defining it, so one is preferred. The rule needs nothing of
+/// torch beyond positional arguments that are tensors or integers.
+///
+/// A dimension no argument states on its own (it appears only inside a
+/// compound extent such as `2*s0`) is refused by name: a call would have no
+/// value for it. `symbols` maps each PT2 symbol name to its dimension.
+pub fn dimension_table(
+    plan: &BoundaryPlan,
+    symbols: &HashMap<String, Symbol>,
+    needed: impl IntoIterator<Item = Symbol>,
+) -> Result<Vec<Dimension>> {
+    let mut statements: Vec<Dimension> = Vec::new();
+    let mut state = |symbol: Symbol, stated: Stated| {
+        if !statements.iter().any(|known| known.symbol == symbol) {
+            statements.push(Dimension { symbol, stated });
+        }
+    };
+    let named = |name: &Option<String>| name.as_deref().and_then(|name| symbols.get(name).copied());
+    for (slot, input) in plan.inputs.iter().enumerate() {
+        if input.kind == SlotKind::Int
+            && let Some(symbol) = named(&input.binds)
+        {
+            state(symbol, Stated::Integer { slot });
+        }
+    }
+    for (slot, input) in plan.inputs.iter().enumerate() {
+        for (axis, name) in input.axes.iter().enumerate() {
+            if let Some(symbol) = named(name) {
+                state(symbol, Stated::Axis { slot, axis });
+            }
+        }
+    }
+
+    let mut needed: Vec<Symbol> = needed.into_iter().collect();
+    needed.sort_by_key(|symbol| symbol.to_string());
+    needed.dedup();
+    let missing: Vec<String> = needed
+        .iter()
+        .filter(|symbol| !statements.iter().any(|known| known.symbol == **symbol))
+        .map(|symbol| format!("`{symbol}`"))
+        .collect();
+    let one = missing.len() == 1;
+    ensure!(
+        missing.is_empty(),
+        "the program uses dimension{} {}, and no argument of a call states {}: a call states \
+         a dimension by an integer argument that is the dimension, or by a tensor axis whose \
+         extent is the dimension alone",
+        if one { "" } else { "s" },
+        missing.join(", "),
+        if one { "it" } else { "them" },
+    );
+    // The table names what the code object uses and nothing more, in slot
+    // order.
+    statements.retain(|dimension| needed.contains(&dimension.symbol));
+    Ok(statements)
+}
+
+/// Every dimension an output leaf names.
+fn leaf_symbols(leaves: &[Leaf]) -> impl Iterator<Item = Symbol> + '_ {
+    leaves.iter().flat_map(|leaf| match leaf {
+        Leaf::Integer { expr } | Leaf::Bool { expr } => expr.to_symbols(),
+        _ => Vec::new(),
+    })
+}
+
 /// The boundary tables of the code object of a translated program: what
 /// every backend's code object states the same way.
 ///
 /// A tensor argument the program reads is input `i` of the translation's
 /// inputs, which is the order of every backend's own input table. `leaves`
-/// is the frontend's output leaf rows, and `dims` the value each dimension
-/// has when the code object is built.
+/// is the frontend's output leaf rows.
+///
+/// The program's dimensions are every symbol its translation names, which
+/// is also what its search ranges over: one may appear in no boundary shape
+/// and have no hint (an integer argument read only as a value, `t * n`).
+/// Each is stated by an argument, as is every dimension a leaf or a check
+/// names, or the program is refused by name.
 pub fn code_boundary(
     translation: &crate::translate::Translation,
     leaves: &str,
-    dims: impl IntoIterator<Item = (luminal::prelude::Symbol, usize)>,
-) -> Result<luminal_torch_code::Boundary> {
-    use luminal_torch_code::{Boundary, Check, SlotAction};
+) -> Result<Boundary> {
     let plan = &translation.boundary;
     let actions = plan
         .inputs
@@ -391,25 +477,32 @@ pub fn code_boundary(
                             )
                         })?,
                 },
-                SlotKind::Int => match &slot.binds {
-                    Some(name) => SlotAction::Dimension {
-                        symbol: *translation.symbols.get(name).ok_or_else(|| {
-                            anyhow!(
-                                "integer argument {:?} defines unknown symbol {name}",
-                                slot.graph_name
-                            )
-                        })?,
-                    },
-                    None => SlotAction::Skip,
-                },
                 _ => SlotAction::Skip,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // In one order whatever the map they came from, so the same program
-    // gives the same bytes.
-    let mut dims: Vec<_> = dims.into_iter().collect();
-    dims.sort_by_key(|(symbol, _)| symbol.to_string());
+    let leaves = crate::leaves::parse(leaves, &translation.symbols)?;
+    let checks: Vec<Check> = plan
+        .checks
+        .iter()
+        .map(|check| Check {
+            condition: check.condition,
+            message: check.message.clone(),
+        })
+        .collect();
+    let shapes = translation
+        .inputs
+        .iter()
+        .map(|input| &input.shape)
+        .chain(translation.outputs.iter().map(|output| &output.shape));
+    let needed: Vec<Symbol> = translation
+        .symbols
+        .values()
+        .copied()
+        .chain(shapes.flatten().flat_map(|extent| extent.to_symbols()))
+        .chain(checks.iter().flat_map(|check| check.condition.to_symbols()))
+        .chain(leaf_symbols(&leaves))
+        .collect();
     Ok(Boundary {
         slots: plan.inputs.iter().map(|slot| slot.kind).collect(),
         slot_names: plan
@@ -418,32 +511,110 @@ pub fn code_boundary(
             .map(|slot| slot.graph_name.clone())
             .collect(),
         actions,
-        leaves: crate::leaves::parse(leaves)?,
-        checks: plan
-            .checks
-            .iter()
-            .map(|check| Check {
-                condition: check.condition,
-                message: check.message.clone(),
-            })
-            .collect(),
-        dims,
+        dimensions: dimension_table(plan, &translation.symbols, needed)?,
+        leaves,
+        checks,
     })
 }
 
 /// The boundary tables of the code object of a graph that computes
 /// nothing: it forwards arguments, sizes and constants, and no slot is read
 /// by a program.
-pub fn forwarding_boundary(
-    plan: &BoundaryPlan,
-    leaves: &str,
-) -> Result<luminal_torch_code::Boundary> {
-    Ok(luminal_torch_code::Boundary::forwarding(
+pub fn forwarding_boundary(parsed: &ParsedPT2, leaves: &str) -> Result<Boundary> {
+    let plan = plan(parsed)?;
+    let symbols = parsed.build_sym_dim_map().sym_to_symbol;
+    let leaves = crate::leaves::parse(leaves, &symbols)?;
+    let dimensions = dimension_table(&plan, &symbols, leaf_symbols(&leaves).collect::<Vec<_>>())?;
+    Ok(Boundary::forwarding(
         plan.inputs.iter().map(|slot| slot.kind).collect(),
         plan.inputs
             .iter()
             .map(|slot| slot.graph_name.clone())
             .collect(),
-        crate::leaves::parse(leaves)?,
+        leaves,
+        dimensions,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tensor(name: &str, read: bool, axes: &[Option<&str>]) -> InputSlot {
+        InputSlot {
+            graph_name: name.to_string(),
+            kind: SlotKind::Tensor,
+            read,
+            binds: None,
+            axes: axes.iter().map(|axis| axis.map(str::to_string)).collect(),
+        }
+    }
+
+    fn integer(name: &str, binds: Option<&str>) -> InputSlot {
+        InputSlot {
+            graph_name: name.to_string(),
+            kind: SlotKind::Int,
+            read: binds.is_some(),
+            binds: binds.map(str::to_string),
+            axes: Vec::new(),
+        }
+    }
+
+    fn symbols(names: &[&str]) -> HashMap<String, Symbol> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), Symbol::new(name)))
+            .collect()
+    }
+
+    /// An integer argument that is a dimension states it, as torch reads
+    /// it; else the first tensor axis whose extent is the dimension alone,
+    /// whether or not the program reads that tensor. The table names only
+    /// the dimensions asked for.
+    #[test]
+    fn each_dimension_is_stated_by_one_argument() {
+        let (s0, s1, s2) = (Symbol::new("s0"), Symbol::new("s1"), Symbol::new("s2"));
+        let plan = BoundaryPlan {
+            inputs: vec![
+                tensor("x", true, &[Some("s0"), None, Some("s2")]),
+                integer("n", Some("s0")),
+                tensor("unused", false, &[Some("s1")]),
+            ],
+            ..Default::default()
+        };
+        let table = dimension_table(&plan, &symbols(&["s0", "s1", "s2"]), [s1, s0]).unwrap();
+        assert_eq!(
+            table,
+            [
+                Dimension {
+                    symbol: s0,
+                    stated: Stated::Integer { slot: 1 },
+                },
+                Dimension {
+                    symbol: s1,
+                    stated: Stated::Axis { slot: 2, axis: 0 },
+                },
+            ]
+        );
+        assert!(!table.iter().any(|dimension| dimension.symbol == s2));
+    }
+
+    /// A dimension that appears only inside a compound extent (`2*s3`) has
+    /// no argument that states it, so the program is refused by name rather
+    /// than run with a value no call gave.
+    #[test]
+    fn a_dimension_no_argument_states_alone_is_refused() {
+        let plan = BoundaryPlan {
+            inputs: vec![tensor("x", true, &[None, Some("s0")])],
+            ..Default::default()
+        };
+        let symbols = symbols(&["s0", "s3"]);
+        let error = dimension_table(&plan, &symbols, [Symbol::new("s3"), Symbol::new("s0")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the program uses dimension `s3`, and no argument of a call states it"),
+            "{error}"
+        );
+    }
 }

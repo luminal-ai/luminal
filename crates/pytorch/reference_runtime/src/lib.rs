@@ -13,8 +13,8 @@ pub mod buffers;
 pub mod code;
 pub mod exec;
 
-pub use code::{Code, FORMAT, Input, Row};
-pub use luminal_torch_code::{Boundary, Check, Leaf, Literal, SlotAction, Source};
+pub use code::{Code, Input, Row};
+pub use luminal_torch_code::{Boundary, Check, Dimension, Leaf, Literal, SlotAction, Stated};
 
 use luminal_torch_code::Serialized;
 use pyo3::exceptions::PyRuntimeError;
@@ -66,19 +66,8 @@ impl Executable {
     }
 }
 
-/// A code object's tables as JSON text, without its plan: what a call reads
-/// its arguments against and builds its outputs from.
-#[pyfunction]
-fn describe(code: &[u8]) -> PyResult<String> {
-    let mut code = Code::from_bytes(code).map_err(to_py)?;
-    code.plan = None;
-    serde_json::to_string_pretty(&code).map_err(|error| PyRuntimeError::new_err(error.to_string()))
-}
-
 #[pymodule]
 fn _runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Executable>()?;
-    m.add_function(wrap_pyfunction!(describe, m)?)?;
-    m.add("FORMAT", FORMAT)?;
     Ok(())
 }

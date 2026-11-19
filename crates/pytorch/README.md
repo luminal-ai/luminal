@@ -172,8 +172,7 @@ What a code object's program is differs by backend. The reference one is
 the reference runtime's saved plan. The CUDA one is the searched plan
 lowered to what the device runs: a list of kernel launches, copies and
 cuBLASLt calls, with every kernel already compiled to PTX. Loading it
-parses, translates, searches and compiles nothing. Each runtime's
-`describe(code)` returns a code object's tables as plain data.
+parses, translates, searches and compiles nothing.
 
 The CUDA runtime issues a program step by step on torch's current stream;
 it captures no CUDA graph and issues nothing on a stream of its own. The
@@ -189,7 +188,10 @@ device, taken for the call and released before the call returns, sized to
 the largest dimensions the program was compiled for. torch accounts for it
 like any tensor's memory and keeps the released block in its cache, where
 a later allocation on the same stream reuses it behind the queued program.
-An executable holds no device memory between calls.
+An executable holds no scratch memory between calls. On its first call it
+loads its own copy of every kernel module the program launches into the
+device's context, and unloads them when it is freed: nothing is shared
+between executables, so a program loaded eight times holds eight copies.
 
 Two things are refused by name while compiling. A size computed from tensor
 data (`nonzero`, `x[mask]`, a size read with `.item()`) reaches a backend

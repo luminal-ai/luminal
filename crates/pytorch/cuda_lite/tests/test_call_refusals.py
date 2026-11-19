@@ -1,0 +1,85 @@
+"""What a CUDA call refuses while it runs: a call that comes back into its
+own executable, and a tensor the program cannot bind in place."""
+
+import pytest
+import torch
+from luminal_torch_cuda_lite_compiler import Compiler
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA device required"
+)
+
+
+def _compiled(fn, *args, **options):
+    compiler = Compiler()
+    compiled = torch.compile(fn, backend=compiler, fullgraph=True, **options)
+    with torch.no_grad():
+        compiled(*args)
+    return compiled, compiler
+
+
+def test_a_call_that_reenters_its_own_executable_is_refused(monkeypatch):
+    """Calls run one at a time, so a call that came back in on its own
+    thread could only wait for itself. It is refused by name instead, and
+    the call it interrupted finishes.
+
+    A program with no tensor argument asks torch which device is current,
+    which is the one place a call runs Python that a caller can replace."""
+    from torch.fx.experimental.dynamic_spec import IntVar, ShapesSpec
+
+    def program(n):
+        return torch.full((n, 3), 1.5, device="cuda") + n
+
+    compiler = Compiler()
+    compiled = torch.compile(
+        program,
+        backend=compiler,
+        dynamic_shapes=ShapesSpec(params={"n": IntVar("n", min=1, max=6)}),
+    )
+    compiled(3)
+    code = compiler.graphs[0].program
+    current_device = torch.cuda.current_device
+    refused = []
+
+    def reentering():
+        if not refused:
+            try:
+                code([4])
+                refused.append(None)
+            except RuntimeError as error:
+                refused.append(str(error))
+        return current_device()
+
+    monkeypatch.setattr(torch.cuda, "current_device", reentering)
+    (out,) = code([4])
+    monkeypatch.undo()
+    (message,) = refused
+    assert message is not None, "the re-entrant call was let in"
+    assert "called again from inside its own call" in message, message
+    torch.testing.assert_close(out, program(4))
+
+
+def test_a_tensor_a_call_cannot_bind_is_refused_by_the_runtime():
+    """Dynamo guards what a tensor is, not where it starts in its storage
+    or what it shares storage with. The runtime refuses both by name, with
+    the one refusal class the compiler also raises."""
+    from luminal_torch_cuda_lite_compiler.boundary import UnsupportedBoundary
+    from luminal_torch_cuda_lite_runtime import BoundaryRefusal
+
+    assert UnsupportedBoundary is BoundaryRefusal
+    assert issubclass(BoundaryRefusal, RuntimeError)
+
+    def bump(x, y):
+        y.add_(1.0)
+        return x * 2.0
+
+    x, y = torch.randn(8, device="cuda"), torch.zeros(8, device="cuda")
+    _, compiler = _compiled(bump, x, y)
+    code = compiler.graphs[0].program
+
+    storage = torch.randn(16, device="cuda")
+    with pytest.raises(BoundaryRefusal, match="storage offset 4"):
+        code([storage[4:12], torch.zeros(8, device="cuda")])
+    # Both arguments on one storage while one is written back into.
+    with pytest.raises(BoundaryRefusal, match="share device storage"):
+        code([storage[:8], storage.as_strided((8,), (1,), 0)])
