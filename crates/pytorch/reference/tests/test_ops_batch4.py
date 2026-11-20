@@ -215,7 +215,8 @@ def test_max_pool_training_step_gradients() -> None:
     torch.testing.assert_close(model.scale.grad, expected_model.scale.grad)
     torch.testing.assert_close(x.grad, expected_x.grad)
     assert any(
-        graph.phase == "backward" and "max_pool2d_with_indices_backward" in graph.code
+        graph.phase == "backward"
+        and "aten.max_pool2d_with_indices_backward.default" in graph.targets
         for graph in backend.graphs
     ), "the compiled backward must run the max-pool backward lowering"
 

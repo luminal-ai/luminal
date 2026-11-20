@@ -22,7 +22,7 @@ import importlib
 import pytest
 import torch
 import torch.nn.functional as F
-from backend_test_utils import selected_backend
+from backend_test_utils import CompileCounter, selected_backend
 from torch.fx.experimental.dynamic_spec import IntVar, ShapesSpec, ShapeVar, TensorSpec
 
 # The integer's declared range, and the values each case is called with. The
@@ -132,14 +132,14 @@ def _program_and_calls(fn, source, device):
 @pytest.mark.parametrize("name", _case_params())
 def test_symbolic_scalar_matches_eager(device, name, source):
     program, spec, calls = _program_and_calls(ALL_CASES[name], source, device)
-    compiler = _compiler()
-    compiled = torch.compile(program, backend=compiler, dynamic_shapes=spec)
+    counter = CompileCounter(_compiler())
+    compiled = torch.compile(program, backend=counter, dynamic_shapes=spec)
     for args in calls:
         value = args[1] if isinstance(args[1], int) else args[1].shape[0]
         _assert_matches_eager(compiled(*args), program(*args), f"{name} at n={value}")
-    assert len(compiler.graphs) == 1, (
+    assert counter.count == 1, (
         f"{name}: every value should run on the one dynamic graph, "
-        f"compiled {len(compiler.graphs)}"
+        f"compiled {counter.count}"
     )
 
 
@@ -185,26 +185,15 @@ def test_a_symbolic_topk_k_not_kept_inside_the_axis_is_refused(device):
 
 def test_an_integer_argument_is_bound_by_value(device):
     """torch hands a backend one value per graph placeholder, and a changing
-    ``int`` is a placeholder of its own. The compiled program takes it as
-    an integer slot whose value defines its symbol: the program has one
-    tensor input, with no extra tensor standing in for the integer."""
+    ``int`` is a placeholder of its own. Each call's value binds the
+    program's symbol: every value runs on one compiled graph and matches
+    eager."""
     program, spec, calls = _program_and_calls(CASES["square"], "int_arg", device)
-    compiler = _compiler()
-    compiled = torch.compile(program, backend=compiler, dynamic_shapes=spec)
+    counter = CompileCounter(_compiler())
+    compiled = torch.compile(program, backend=counter, dynamic_shapes=spec)
     for args in calls:
         _assert_matches_eager(compiled(*args), program(*args), f"n={args[1]}")
-
-    (record,) = compiler.graphs
-    # One slot per argument: `(kind, name, read, symbol)`.
-    slots = record.slots
-    assert [(kind, read) for kind, _, read, _ in slots] == [
-        ("tensor", True),
-        ("int", True),
-    ], slots
-    assert slots[1][3] is not None, "the integer argument defines a symbol"
-    assert record.input_shapes == ((4, 3),), (
-        f"the program's tensor inputs are the caller's alone: {record.input_shapes}"
-    )
+    assert counter.count == 1, f"compiled {counter.count} graphs"
 
 
 def test_a_program_whose_only_argument_is_an_integer_matches_eager(device):
@@ -214,15 +203,15 @@ def test_a_program_whose_only_argument_is_an_integer_matches_eager(device):
     def program(n):
         return torch.full((n, 3), 1.5, device=device) + n
 
-    compiler = _compiler()
+    counter = CompileCounter(_compiler())
     compiled = torch.compile(
         program,
-        backend=compiler,
+        backend=counter,
         dynamic_shapes=ShapesSpec(params={"n": IntVar("n", min=LOW, max=HIGH)}),
     )
     for n in VALUES:
         _assert_matches_eager(compiled(n), program(n), f"n={n}")
-    assert len(compiler.graphs) == 1, f"compiled {len(compiler.graphs)} graphs"
+    assert counter.count == 1, f"compiled {counter.count} graphs"
 
 
 def test_a_negative_integer_argument_is_refused_by_name(device):
@@ -236,18 +225,18 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
 
     torch.manual_seed(0)
     x = torch.randn(4, 3, device=device)
-    compiler = _compiler()
+    counter = CompileCounter(_compiler())
     previous = torch._dynamo.config.cache_size_limit
     # The second value recompiles the frame with a symbolic integer.
     torch._dynamo.config.cache_size_limit = 4
     try:
-        compiled = torch.compile(program, backend=compiler)
+        compiled = torch.compile(program, backend=counter)
         for n in (3, 4, 5):
             _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")
-        graphs = len(compiler.graphs)
+        compiles = counter.count
         with pytest.raises(RuntimeError, match=r"is -4.*unsigned.*LUM-1337"):
             compiled(x, -4)
-        assert len(compiler.graphs) == graphs, (
+        assert counter.count == compiles, (
             "the negative value reached the graph compiled for a symbolic "
             "integer; no guard of ours sent it to a recompile"
         )
@@ -255,22 +244,20 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
         torch._dynamo.config.cache_size_limit = previous
 
 
-def test_a_runtime_check_the_user_wrote_is_enforced(device):
+def test_a_runtime_check_the_user_wrote_is_enforced(device, monkeypatch):
     """``torch._check`` on a symbolic size is not a guard: torch asserts it
     inside the graph it hands the backend, and expects the backend to raise
-    when a call breaks it. The declared range of the same size is guarded
-    by torch before the graph is called, so only the user's check is left
-    for the compiled program to evaluate."""
+    when a call breaks it. The compiled program evaluates it at each call,
+    and the runtime's ``Code.runtime_assertions`` switches it off."""
 
     def program(t):
         torch._check(t.shape[0] != 5)
         return t * 2
 
     size = ShapeVar("n", min=2, max=8, optimization_hint=4)
-    compiler = _compiler()
     compiled = torch.compile(
         program,
-        backend=compiler,
+        backend=_compiler(),
         dynamic_shapes=ShapesSpec(params={"t": TensorSpec([size, 3])}),
     )
     torch.manual_seed(0)
@@ -284,10 +271,7 @@ def test_a_runtime_check_the_user_wrote_is_enforced(device):
     ):
         compiled(broken)
 
-    (record,) = compiler.graphs
-    assert list(record.checks) == [
-        "Runtime assertion failed for expression Ne(u0, 5) on node 'ne'"
-    ], "the declared range is decided by the range itself and needs no check"
     # The checks are separate from binding: switched off, the call runs.
-    record.program.runtime_assertions = False
+    runtime = importlib.import_module(f"luminal_torch_{selected_backend()}_runtime")
+    monkeypatch.setattr(runtime.Code, "runtime_assertions", False)
     _assert_matches_eager(compiled(broken), broken * 2, "unchecked n=5")

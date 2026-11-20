@@ -25,7 +25,7 @@ import importlib
 
 import pytest
 import torch
-from backend_test_utils import selected_backend
+from backend_test_utils import CompileCounter, selected_backend
 
 
 def _compiler():
@@ -92,19 +92,15 @@ def _input(device):
 def test_a_data_dependent_size_is_refused_by_name_under_fullgraph(device, name):
     """The refusal names the op whose result has the size, says that the size
     is computed from tensor data, and points at the ticket. It is raised while
-    compiling: nothing reaches the search, and no program is built."""
+    compiling."""
     program, op = PROGRAMS[name]
-    compiler = _compiler()
-    compiled = torch.compile(program, backend=compiler, fullgraph=True)
+    compiled = torch.compile(program, backend=_compiler(), fullgraph=True)
     with pytest.raises(torch._dynamo.exc.BackendCompilerFailed) as refusal:
         compiled(_input(device))
     message = str(refusal.value)
     assert op in message, message
     assert "from tensor data" in message, message
     assert "LUM-1580" in message, message
-    assert all(record.program is None for record in compiler.graphs), (
-        "a program with a data-dependent size was built"
-    )
 
 
 @pytest.mark.parametrize("name", _programs({"nonzero": _COLUMN_MAJOR_OUTPUT}))
@@ -127,7 +123,7 @@ def test_a_value_read_with_item_and_used_as_an_operand_stays_in_one_graph(device
         return x * x.sum().item()
 
     x = _input(device)
-    compiler = _compiler()
-    got = torch.compile(scaled, backend=compiler, fullgraph=True)(x)
-    assert len(compiler.graphs) == 1
+    counter = CompileCounter(_compiler())
+    got = torch.compile(scaled, backend=counter, fullgraph=True)(x)
+    assert counter.count == 1
     torch.testing.assert_close(got, scaled(x), rtol=1e-5, atol=1e-5)

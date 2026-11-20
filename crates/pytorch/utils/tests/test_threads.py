@@ -20,19 +20,18 @@ import weakref
 
 import pytest
 import torch
-from backend_test_utils import selected_backend
+from backend_test_utils import keeping_code, selected_backend
 
 _TOLERANCE = {"atol": 1e-5, "rtol": 1e-5}
 
 
 def _program(fn, *args):
     """The code object of ``fn`` compiled as one graph and called once."""
-    compiler = importlib.import_module(
-        f"luminal_torch_{selected_backend()}_compiler"
-    ).Compiler()
+    compiler = keeping_code()()
     with torch.no_grad():
         torch.compile(fn, backend=compiler, fullgraph=True)(*args)
-    return compiler.graphs[0].program
+    (code,) = compiler.code_objects
+    return code
 
 
 def _on_another_thread(work):

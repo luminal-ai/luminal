@@ -11,7 +11,7 @@ import sys
 import textwrap
 
 import torch
-from backend_test_utils import selected_backend
+from backend_test_utils import keeping_code, selected_backend
 
 COMPILER = f"luminal_torch_{selected_backend()}_compiler"
 RUNTIME = f"luminal_torch_{selected_backend()}_runtime"
@@ -26,7 +26,7 @@ def _runtime():
 
 
 def _compiled(fn, *args, **options):
-    compiler = importlib.import_module(COMPILER).Compiler()
+    compiler = keeping_code(importlib.import_module(COMPILER).Compiler)()
     compiled = torch.compile(fn, backend=compiler, fullgraph=True, **options)
     with torch.no_grad():
         compiled(*args)
@@ -51,7 +51,7 @@ def test_a_compiled_graph_is_its_bytes(device):
 
     args = _affine_inputs(device)
     _, compiler = _compiled(affine, *args)
-    code = compiler.graphs[0].program
+    (code,) = compiler.code_objects
 
     payload = pickle.dumps(code)
     assert RUNTIME.encode() in payload
@@ -75,7 +75,7 @@ def test_a_saved_program_runs_in_a_process_that_cannot_import_the_compiler(
 
     args = _affine_inputs(device)
     _, compiler = _compiled(affine, *args)
-    code = compiler.graphs[0].program
+    (code,) = compiler.code_objects
 
     saved = tmp_path / "program.pkl"
     saved.write_bytes(pickle.dumps(code))

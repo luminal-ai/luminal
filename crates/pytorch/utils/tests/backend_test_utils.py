@@ -29,6 +29,75 @@ def luminal_backend(gm, example_inputs, options=None):
     return _backend(example_inputs).Compiler(**(options or {}))(gm, example_inputs)
 
 
+class CompileCounter:
+    """A ``torch.compile`` backend that counts the graphs Dynamo compiles and
+    hands each one on to ``backend``.
+
+    ``count`` is the number of Dynamo graphs: one per traced frame, per
+    recompile and per graph break. A training graph counts once, however
+    many AOT graphs (forward, backward) the backend makes of it. A test asks
+    whether a new size recompiled by reading ``count``.
+    """
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.count = 0
+
+    def __call__(self, gm, example_inputs):
+        self.count += 1
+        return self.backend(gm, example_inputs)
+
+
+def keeping_code(compiler_class=None):
+    """A test-only subclass of a backend's ``Compiler`` that keeps every code
+    object it compiles on ``code_objects``, one per AOT graph, in the order
+    they compiled. ``compiler_class`` defaults to the selected backend's.
+
+    A compiler keeps no reference to the code objects it returns: torch owns
+    them. A test that calls, pickles or frees a code object itself compiles
+    through this subclass to get hold of one.
+
+    AOTAutograd calls ``_compile`` once per AOT graph. The reference
+    ``Compiler`` is that AOT backend itself. The CUDA ``Compiler`` builds a
+    ``CudaAOTBackend`` and hands it every graph, so there the backend it
+    builds is replaced with one of this kind.
+    """
+    if compiler_class is None:
+        compiler_class = importlib.import_module(
+            f"luminal_torch_{selected_backend()}_compiler"
+        ).Compiler
+
+    if hasattr(compiler_class, "_compile"):
+
+        class KeepingCode(compiler_class):
+            def __init__(self, *args, **kwargs):
+                self.code_objects = []
+                super().__init__(*args, **kwargs)
+
+            def _compile(self, gm, example_inputs, *, phase):
+                code = super()._compile(gm, example_inputs, phase=phase)
+                self.code_objects.append(code)
+                return code
+
+        return KeepingCode
+
+    class KeepingCodeCompiler(compiler_class):
+        def __post_init__(self):
+            super().__post_init__()
+            # AOTAutograd holds the backend's ``_compile`` from the moment
+            # the backend is built, so the backend is rebuilt, with the same
+            # options, as one that keeps its code objects.
+            backend = self._backend
+            keeping = keeping_code(type(backend))(**backend.compile_options)
+            object.__setattr__(self, "_backend", keeping)
+
+        @property
+        def code_objects(self):
+            return self._backend.code_objects
+
+    return KeepingCodeCompiler
+
+
 def record_lowered_graphs(monkeypatch) -> list:
     """Record every graph the backend hands to the translator from here on,
     one ``LoweredGraph`` per compiled graph.

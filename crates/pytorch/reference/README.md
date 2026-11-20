@@ -32,7 +32,8 @@ search progress. The existing core `SEARCH_LOG`/`LUMINAL_LOG` environment settin
 still take precedence when set.
 
 The compiler exposes `graphs`: one record per compiled AOT graph with its phase,
-FX source, local input shapes, ATen targets, execution count, and dimension bounds.
+ATen targets, and dimension bounds. A record holds no compiled graph: PyTorch
+owns each one, and the compiler keeps no reference to it.
 
 AOTAutograd traces each graph once with a fixed decomposition table: the core
 ATen decompositions, minus the composites the translator lowers directly (for

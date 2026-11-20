@@ -1,6 +1,7 @@
 import pytest
 import torch
 import torch._dynamo
+from backend_test_utils import CompileCounter
 from luminal_torch_cuda_lite_compiler import Compiler
 
 from reference.tests.models.test_llama3 import _assert_bf16_logits_match
@@ -39,9 +40,10 @@ def test_dynamic_dim_reuse_no_recompile(device: torch.device):
     # ShapeVar, so every length in [2, 16] runs the same program.
     seq = ShapeVar("seq", min=2, max=16, optimization_hint=4)
     compiler = Compiler(search_iterations=5)
+    counter = CompileCounter(compiler)
     compiled = torch.compile(
         model,
-        backend=compiler,
+        backend=counter,
         fullgraph=True,
         isolate_recompiles=True,
         dynamic_shapes=ShapesSpec(params={"x": TensorSpec([1, seq])}),
@@ -57,7 +59,7 @@ def test_dynamic_dim_reuse_no_recompile(device: torch.device):
         assert torch.allclose(out, ref, atol=1e-5), (
             f"seq_len={seq_len}: max_diff={torch.max(torch.abs(out - ref)).item():.2e}"
         )
-    assert len(compiler.graphs) == 1, "a new sequence length recompiled the program"
+    assert counter.count == 1, "a new sequence length recompiled the program"
     assert list(compiler.graphs[0].bounds.values()) == [(2, 16)]
     torch._dynamo.reset()
 

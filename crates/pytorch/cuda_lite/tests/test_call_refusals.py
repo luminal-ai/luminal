@@ -5,6 +5,7 @@ import pickle
 
 import pytest
 import torch
+from backend_test_utils import keeping_code
 from luminal_torch_cuda_lite_compiler import Compiler
 
 pytestmark = pytest.mark.skipif(
@@ -13,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _compiled(fn, *args, **options):
-    compiler = Compiler()
+    compiler = keeping_code(Compiler)()
     compiled = torch.compile(fn, backend=compiler, fullgraph=True, **options)
     with torch.no_grad():
         compiled(*args)
@@ -32,14 +33,14 @@ def test_a_call_that_reenters_its_own_executable_is_refused(monkeypatch):
     def program(n):
         return torch.full((n, 3), 1.5, device="cuda") + n
 
-    compiler = Compiler()
+    compiler = keeping_code(Compiler)()
     compiled = torch.compile(
         program,
         backend=compiler,
         dynamic_shapes=ShapesSpec(params={"n": IntVar("n", min=1, max=6)}),
     )
     compiled(3)
-    code = compiler.graphs[0].program
+    (code,) = compiler.code_objects
     current_device = torch.cuda.current_device
     refused = []
 
@@ -77,7 +78,7 @@ def test_a_tensor_a_call_cannot_bind_is_refused_by_the_runtime():
 
     x, y = torch.randn(8, device="cuda"), torch.zeros(8, device="cuda")
     _, compiler = _compiled(bump, x, y)
-    code = compiler.graphs[0].program
+    (code,) = compiler.code_objects
 
     storage = torch.randn(16, device="cuda")
     with pytest.raises(BoundaryRefusal, match="storage offset 4"):
@@ -98,7 +99,7 @@ def test_a_first_call_that_fails_to_load_leaves_the_program_callable():
     x = torch.randn(8, device="cuda")
     _, compiler = _compiled(double, x)
     # A copy that has never been called, so its first call loads it.
-    code = pickle.loads(pickle.dumps(compiler.graphs[0].program))
+    code = pickle.loads(pickle.dumps(compiler.code_objects[0]))
 
     with pytest.raises(RuntimeError, match="not a device"):
         code([x.cpu()])

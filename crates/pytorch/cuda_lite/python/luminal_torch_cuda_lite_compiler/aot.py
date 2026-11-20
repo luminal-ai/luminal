@@ -35,20 +35,6 @@ from .boundary import layout_from_spec
 __all__ = ["Code", "CudaAOTBackend", "GraphRecord"]
 
 
-class _Recorded(Code):
-    """A code object that also counts its calls on the compiler's inspection
-    record. It saves as a plain ``Code``: the record is the compiler's, and
-    a saved program names the runtime alone."""
-
-    def __init__(self, code: bytes, record: GraphRecord) -> None:
-        super().__init__(code)
-        self.record = record
-
-    def __call__(self, inputs: list):
-        self.record.executions += 1
-        return super().__call__(inputs)
-
-
 def _saved_activation_outputs(local, phase):
     """The output leaves that are the forward's activations saved for the
     backward graph and computed by the program.
@@ -164,9 +150,6 @@ def _compile_graph(
     leaves = local.leaf_rows()
     if local.computes:
         dense = _saved_activation_outputs(local, phase)
-        record.input_shapes = tuple(
-            tuple(v.shape) for v in local.inputs if isinstance(v, torch.Tensor)
-        )
         record.targets = tuple(
             str(n.target) for n in gm.graph.nodes if n.op == "call_function"
         )
@@ -191,8 +174,6 @@ def _compile_graph(
             )
         _report_output_strides(local, graph)
         record.bounds = graph.dim_bounds
-        record.slots = tuple(graph.input_slots)
-        record.checks = tuple(graph.runtime_assertions)
     else:
         # Nothing is computed: the graph forwards arguments, sizes and
         # constants, and its code object has no program.
@@ -201,11 +182,9 @@ def _compile_graph(
         )
 
     # From here on a call needs only the code object. The lowered graph, the
-    # translation and the search state are the compiler's.
-    compiled = _Recorded(code, record)
-    if local.computes:
-        record.program = compiled
-    return compiled
+    # translation and the search state are the compiler's, and the code
+    # object is torch's: the compiler keeps no reference to it.
+    return Code(code)
 
 
 class CudaAOTBackend:
@@ -251,7 +230,7 @@ class CudaAOTBackend:
 
     def _compile(self, gm, example_inputs, *, phase):
         refuse_collectives(gm, phase, "luminal_torch_cuda_lite_compiler")
-        record = GraphRecord(phase, gm.code)
+        record = GraphRecord(phase)
         self.graphs.append(record)
         return _compile_graph(
             gm, example_inputs, record, phase=phase, **self.compile_options

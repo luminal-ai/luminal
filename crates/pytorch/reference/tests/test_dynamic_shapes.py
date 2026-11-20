@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import pytest
 import torch
 import torch._dynamo
+from backend_test_utils import CompileCounter
 from luminal_torch_reference_compiler import Compiler
 
 luminal_backend = Compiler()
@@ -424,14 +425,14 @@ def test_compiler_explicit_dynamic_float_input(device, bounded):
     model = Model().eval().to(device)
     example = torch.randn(4, 8, device=device)
     torch._dynamo.mark_dynamic(example, 0, **({"min": 2, "max": 64} if bounded else {}))
-    compiler = Compiler()
-    compiled = torch.compile(model, backend=compiler, fullgraph=True)
+    counter = CompileCounter(Compiler())
+    compiled = torch.compile(model, backend=counter, fullgraph=True)
     torch.testing.assert_close(compiled(example), model(example))
-    count = len(compiler.graphs)
+    count = counter.count
     for rows in (3, 5, 16):
         x = torch.randn(rows, 8, device=device)
         torch.testing.assert_close(compiled(x), model(x))
-    assert len(compiler.graphs) == count
+    assert counter.count == count
 
 
 def test_dynamic_two_dim_via_torch_compile(device: torch.device):

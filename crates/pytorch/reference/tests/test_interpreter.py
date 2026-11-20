@@ -1,6 +1,7 @@
 """The reference runtime releases the interpreter while a plan computes."""
 
 import torch
+from backend_test_utils import keeping_code
 from luminal_torch_reference_compiler import Compiler
 
 
@@ -17,10 +18,10 @@ def test_other_python_threads_run_while_a_plan_computes():
 
     torch.manual_seed(0)
     x, w = torch.randn(128, 128), torch.randn(128, 128)
-    compiler = Compiler()
+    compiler = keeping_code(Compiler)()
     with torch.no_grad():
         torch.compile(program, backend=compiler, fullgraph=True)(x, w)
-    code = compiler.graphs[0].program
+    (code,) = compiler.code_objects
 
     ticks = [0]
     stop = threading.Event()

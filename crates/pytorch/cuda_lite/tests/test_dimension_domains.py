@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from backend_test_utils import CompileCounter
 from luminal_torch_cuda_lite_compiler import Compiler
 from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
 
@@ -22,6 +23,7 @@ def test_compile_preserves_shapespec_bounds_and_shared_symbols(upper):
     the compiled program carries the declared domain, not the hint, and
     serves every extent inside it from one compile."""
     compiler = Compiler()
+    counter = CompileCounter(compiler)
 
     def model(x, y):
         return x + y.sum()
@@ -29,7 +31,7 @@ def test_compile_preserves_shapespec_bounds_and_shared_symbols(upper):
     size = ShapeVar("size", min=2, max=upper, optimization_hint=4)
     compiled = torch.compile(
         model,
-        backend=compiler,
+        backend=counter,
         fullgraph=True,
         isolate_recompiles=True,
         dynamic_shapes=ShapesSpec(
@@ -39,7 +41,7 @@ def test_compile_preserves_shapespec_bounds_and_shared_symbols(upper):
     for n in (4, 9):
         x, y = torch.randn(n, device="cuda"), torch.randn(3 * n, device="cuda")
         torch.testing.assert_close(compiled(x, y), model(x, y))
-    assert len(compiler.graphs) == 1
+    assert counter.count == 1
     assert list(compiler.graphs[0].bounds.values()) == [(2, upper)]
 
 
