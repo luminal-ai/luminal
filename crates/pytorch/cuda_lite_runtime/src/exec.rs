@@ -25,8 +25,11 @@
 //! between calls. Its size is the program's own requirement at the largest
 //! dimensions it was compiled for.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use luminal::prelude::DynMap;
+use luminal_cuda_lite::lowered::LoweredProgram;
 use luminal_torch_slots::TensorInfo;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -49,30 +52,34 @@ fn refuse(error: anyhow::Error) -> PyErr {
 /// One code object, ready to be called. It is handed between threads, and
 /// one call uses it at a time.
 pub struct Executable {
+    /// The code object's tables. Its program is held in `program`.
     code: Code,
+    /// The program the device runs, if the code object has one. The
+    /// executable keeps it for its whole life and a session shares it, so
+    /// a first call that fails to load it leaves the executable as it was:
+    /// the next call loads it again.
+    program: Option<Arc<LoweredProgram>>,
     /// Whether each call evaluates the conditions torch asserted on the
     /// call's dimensions. Binding does not depend on them.
     pub runtime_assertions: bool,
-    /// The device half, built on the first call: a call's tensors say which
-    /// device the program runs on. `None` until then, and always for a code
-    /// object with no program.
+    /// The device half, built on the first call that loads the program: a
+    /// call's tensors say which device it runs on. `None` until then, and
+    /// always for a code object with no program.
     #[cfg(feature = "device")]
     session: Option<device::Session>,
 }
 
 impl Executable {
-    pub fn new(code: Code) -> Result<Self> {
+    pub fn new(mut code: Code) -> Result<Self> {
         code.validate()?;
+        let program = code.program.take().map(Arc::new);
         Ok(Self {
             code,
+            program,
             runtime_assertions: true,
             #[cfg(feature = "device")]
             session: None,
         })
-    }
-
-    pub fn code(&self) -> &Code {
-        &self.code
     }
 
     /// Run one call. `args` is torch's argument list, one value per slot;
@@ -99,7 +106,7 @@ impl Executable {
             call::require_base(&self.code.inputs[*input].name, info).map_err(refuse)?;
         }
         #[cfg(feature = "device")]
-        if self.code.program.is_some() || self.session.is_some() {
+        if self.program.is_some() {
             self.ensure_session(py, &tensors)?;
             self.refuse_overlap(&tensors)?;
         }
@@ -125,10 +132,10 @@ impl Executable {
         _tensors: &[(usize, TensorInfo)],
         _dims: &DynMap,
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        if self.code.program.is_some() {
+        if self.program.is_some() {
             return Err(PyRuntimeError::new_err(
                 "luminal_torch_cuda_lite_runtime was built without the `device` feature: a \
-                 program can be read and described but not run on this host",
+                 program can be read but not run on this host",
             ));
         }
         Ok(Vec::new())
@@ -176,11 +183,14 @@ mod device {
     }
 
     impl Session {
-        fn new(py: Python<'_>, code: &mut Code, index: i32) -> PyResult<Self> {
-            let program = code
-                .program
-                .take()
-                .expect("a session is built for a code object with a program");
+        /// Load `program` on device `index`. A failure drops whatever was
+        /// built, and the caller still holds the program.
+        fn new(
+            py: Python<'_>,
+            code: &Code,
+            program: Arc<LoweredProgram>,
+            index: i32,
+        ) -> PyResult<Self> {
             // The program's kernels, loaded for this executable alone.
             let ordinal = usize::try_from(index).map_err(|_| {
                 PyRuntimeError::new_err(format!("CUDA device index {index} is not a device"))
@@ -251,7 +261,11 @@ mod device {
                     session.index
                 ))),
                 None => {
-                    self.session = Some(Session::new(py, &mut self.code, index)?);
+                    let program = self
+                        .program
+                        .clone()
+                        .expect("a session is built for a code object with a program");
+                    self.session = Some(Session::new(py, &self.code, program, index)?);
                     Ok(())
                 }
             }

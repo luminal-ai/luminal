@@ -55,7 +55,9 @@ const _: () = {
 pub struct StreamExecutable {
     /// The device's primary context, which torch's work runs in too.
     ctx: Arc<CudaContext>,
-    program: LoweredProgram,
+    /// Shared, not copied: whoever built this executable may keep the
+    /// program, and build another from it if this one fails to load.
+    program: Arc<LoweredProgram>,
     /// Each kernel of the program's table, loaded from its PTX. A function
     /// keeps its module loaded.
     functions: Vec<CudaFunction>,
@@ -94,7 +96,8 @@ impl Drop for StreamExecutable {
 impl StreamExecutable {
     /// Load a program's kernels on the device with this ordinal. Every
     /// kernel is already PTX, so loading compiles nothing.
-    pub fn new(ordinal: usize, program: LoweredProgram) -> Result<Self> {
+    pub fn new(ordinal: usize, program: impl Into<Arc<LoweredProgram>>) -> Result<Self> {
+        let program = program.into();
         let ctx = CudaContext::new(ordinal)?;
         let functions = program
             .kernels

@@ -1,6 +1,8 @@
 """What a CUDA call refuses while it runs: a call that comes back into its
 own executable, and a tensor the program cannot bind in place."""
 
+import pickle
+
 import pytest
 import torch
 from luminal_torch_cuda_lite_compiler import Compiler
@@ -83,3 +85,22 @@ def test_a_tensor_a_call_cannot_bind_is_refused_by_the_runtime():
     # Both arguments on one storage while one is written back into.
     with pytest.raises(BoundaryRefusal, match="share device storage"):
         code([storage[:8], storage.as_strided((8,), (1,), 0)])
+
+
+def test_a_first_call_that_fails_to_load_leaves_the_program_callable():
+    """A program is loaded onto its device by its first call, and loading
+    can fail there. A failed load leaves the callable as it was: the next
+    call loads the program and runs it."""
+
+    def double(x):
+        return x * 2.0
+
+    x = torch.randn(8, device="cuda")
+    _, compiler = _compiled(double, x)
+    # A copy that has never been called, so its first call loads it.
+    code = pickle.loads(pickle.dumps(compiler.graphs[0].program))
+
+    with pytest.raises(RuntimeError, match="not a device"):
+        code([x.cpu()])
+    (out,) = code([x])
+    torch.testing.assert_close(out, double(x))
