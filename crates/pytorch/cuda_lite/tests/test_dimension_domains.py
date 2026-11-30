@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from backend_test_utils import CompileCounter
+from backend_test_utils import CompileCounter, compiled_graphs
 from luminal_torch_cuda_lite_compiler import Compiler
 from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
 
@@ -18,12 +18,12 @@ def reset_dynamo():
 
 @cuda
 @pytest.mark.parametrize("upper", [12, 6000])
-def test_compile_preserves_shapespec_bounds_and_shared_symbols(upper):
+def test_compile_preserves_shapespec_bounds_and_shared_symbols(caplog, upper):
     """One root symbol shared by two inputs, one spelled as ``3 * size``:
     the compiled program carries the declared domain, not the hint, and
     serves every extent inside it from one compile."""
-    compiler = Compiler()
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler())
+    graphs = compiled_graphs(caplog)
 
     def model(x, y):
         return x + y.sum()
@@ -42,14 +42,15 @@ def test_compile_preserves_shapespec_bounds_and_shared_symbols(upper):
         x, y = torch.randn(n, device="cuda"), torch.randn(3 * n, device="cuda")
         torch.testing.assert_close(compiled(x, y), model(x, y))
     assert counter.count == 1
-    assert list(compiler.graphs[0].bounds.values()) == [(2, upper)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, upper)]
 
 
 @cuda
-def test_mark_dynamic_bounds_are_preserved():
+def test_mark_dynamic_bounds_are_preserved(caplog):
     compiler = Compiler()
+    graphs = compiled_graphs(caplog)
     x = torch.randn(4, 3, device="cuda")
     torch._dynamo.mark_dynamic(x, 0, min=2, max=20)
     compiled = torch.compile(lambda x: x.sin(), backend=compiler, fullgraph=True)
     torch.testing.assert_close(compiled(x), x.sin())
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 20)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 20)]

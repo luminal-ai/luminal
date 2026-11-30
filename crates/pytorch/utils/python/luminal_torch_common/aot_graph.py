@@ -43,23 +43,6 @@ from .graph_prep import (
 )
 
 
-@dataclass
-class GraphRecord:
-    """Plain facts about one compiled AOT graph.
-
-    ``phase`` is the AOT phase that compiled it. ``targets`` are the ATen
-    targets of a graph the native runtime computes, and ``bounds`` the
-    range of each of its dimensions; both stay empty for a graph that only
-    forwards inputs and sizes. A record holds no code object and none of the
-    compiler's own state: torch owns the code object, and the compiler's
-    state is dropped once the code object exists.
-    """
-
-    phase: str
-    targets: tuple[str, ...] = ()
-    bounds: dict = field(default_factory=dict)
-
-
 def _collective(node):
     return node.op == "call_function" and "c10d" in str(node.target)
 

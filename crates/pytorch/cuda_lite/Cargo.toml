@@ -20,7 +20,7 @@ device = ["luminal_cuda_lite/device", "luminal_torch_cuda_lite_runtime/device"]
 [dependencies]
 luminal = { path = "../../.." }
 luminal_cuda_lite = { path = "../../luminal_cuda_lite" }
-luminal_pytorch_utils = { path = "../utils" }
+luminal_pytorch_utils = { path = "../utils", features = ["python"] }
 luminal_torch_slots = { path = "../slots", features = ["python"] }
 # The code object this compiler builds. The dependency points one way: the
 # runtime never depends on the compiler.

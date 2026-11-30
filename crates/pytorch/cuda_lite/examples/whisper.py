@@ -447,7 +447,8 @@ def main() -> None:
     )
     print("Compiling decoder with dynamic seq dim (search_iters=10)...")
     compile_start = time.time()
-    compiler = Compiler(search_iterations=10, search_log=True)
+    # Search progress: run with TORCH_LOGS=luminal.
+    compiler = Compiler(search_iterations=10)
     torch._dynamo.mark_dynamic(example_tokens, 0, min=2, max=N_TEXT_CTX)
     compiled_decoder = torch.compile(model.decoder, backend=compiler, fullgraph=True)
     # torch.compile is lazy. Reuse the first call's logits for the first token.

@@ -7,11 +7,13 @@
 //! runtime crate builds every executable from those bytes, and depends on
 //! nothing in this crate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use luminal::egglog_utils::SerializedEGraph;
 use luminal::layout_ir::{Access, FreedBy};
-use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
+use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol, egraph_serialize};
+use luminal::visualization::ToDot;
 
 use luminal_pytorch_utils::{
     CpuGeluBehavior, CpuGeluSemantics, InputKind, TorchDType, Translation,
@@ -65,6 +67,9 @@ pub struct CompiledGraph {
     /// hints and updated from real input shapes as they are bound.
     dims: DynMap,
     bounds: SymbolBounds,
+    /// The e-graph search explored, when `search(keep_egraph=True)` kept
+    /// it for `render_egraph`.
+    egraph: Option<egraph_serialize::EGraph>,
 }
 
 /// Resolve a symbolic recorder shape to concrete extents. Literals and
@@ -288,29 +293,25 @@ impl CompiledGraph {
             .collect()
     }
 
+    /// Each dimension's declared range by symbol name, in name order:
+    /// `(min, max)`, with `max` `None` when torch gave no upper bound.
     #[getter]
-    fn dim_bounds(&self) -> HashMap<String, (usize, usize)> {
-        self.translation
-            .symbols
-            .iter()
-            .map(|(name, symbol)| {
-                let range = self
-                    .bounds
-                    .get(symbol)
-                    .expect("translated dimension bounds");
-                (name.clone(), (range.min(), range.max()))
-            })
-            .collect()
+    fn dim_bounds(&self) -> BTreeMap<String, (usize, Option<usize>)> {
+        luminal_pytorch_utils::declared_bounds(&self.translation, &self.bounds)
     }
 
     /// Saturate and search. Every input must be staged first.
-    #[pyo3(signature = (generations = None, *, max_intermediate_bytes = None, memory_budget_bytes = None, search_log = false))]
+    ///
+    /// Search progress is logged on `luminal.search` (`TORCH_LOGS=luminal`).
+    /// `keep_egraph` keeps the e-graph search explored, for
+    /// `render_egraph`.
+    #[pyo3(signature = (generations = None, *, max_intermediate_bytes = None, memory_budget_bytes = None, keep_egraph = false))]
     fn search(
         &mut self,
         generations: Option<usize>,
         max_intermediate_bytes: Option<usize>,
         memory_budget_bytes: Option<usize>,
-        search_log: bool,
+        keep_egraph: bool,
     ) -> PyResult<()> {
         if self.searched {
             return Err(PyRuntimeError::new_err("search() already completed"));
@@ -338,20 +339,52 @@ impl CompiledGraph {
         if let Some(bytes) = memory_budget_bytes {
             options.memory_budget_bytes = bytes;
         }
-        options.search_log = search_log;
+        options.keep_egraph = keep_egraph;
         self.memory_budget_bytes = options.memory_budget_bytes;
-        let search = || -> PyResult<()> {
-            self.runtime
+        let search = || -> PyResult<Option<egraph_serialize::EGraph>> {
+            let outcome = self
+                .runtime
                 .search(&self.bounds, &self.dims, &data, &options)
                 .map_err(to_py)?;
-            Ok(())
+            Ok(outcome.egraph)
         };
-        luminal_reference::search::with_interrupt_check(
+        let egraph = luminal_reference::search::with_interrupt_check(
             || Python::attach(|py| py.check_signals().map_err(anyhow::Error::from)),
             search,
         )?;
+        self.egraph = egraph;
         self.searched = true;
         Ok(())
+    }
+
+    /// The HLIR graph the ATen graph was translated to, as Graphviz DOT:
+    /// the `luminal_hlir` artifact. Available as soon as the graph is
+    /// compiled, before or after `search`.
+    fn render_hlir(&self) -> PyResult<String> {
+        ToDot::to_dot(&self.translation.graph.logical).map_err(to_py)
+    }
+
+    /// The e-graph search explored, as Graphviz DOT: the `luminal_egraph`
+    /// artifact. Only after `search(keep_egraph=True)`.
+    fn render_egraph(&self) -> PyResult<String> {
+        let egraph = self.egraph.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "no e-graph was kept: render_egraph() needs search(keep_egraph=True)",
+            )
+        })?;
+        ToDot::to_dot(&SerializedEGraph::from_serialized(egraph)).map_err(to_py)
+    }
+
+    /// The LLIR graph search chose, as Graphviz DOT: the `luminal_llir`
+    /// artifact. This is the selected plan, bufferized, as the code object
+    /// carries it. Only after `search`.
+    fn render_llir(&self) -> PyResult<String> {
+        let plan = self
+            .runtime
+            .plan()
+            .filter(|_| self.searched)
+            .ok_or_else(|| PyRuntimeError::new_err("render_llir() needs search() first"))?;
+        ToDot::to_dot(plan).map_err(to_py)
     }
 
     /// The compiled graph as a code object's bytes: everything a call needs
@@ -557,6 +590,7 @@ fn load(parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<CompiledGraph> {
         memory_budget_bytes: luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
         dims,
         bounds,
+        egraph: None,
     })
 }
 
@@ -570,6 +604,11 @@ fn _torch_dtype_codes() -> HashMap<&'static str, u32> {
 
 #[pymodule]
 fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Rust `tracing` events (search progress on `luminal::search`) go to
+    // Python `logging`, on the logger named after the target. This
+    // extension links its own `tracing`, so it installs its own
+    // subscriber; one already set is left in place.
+    luminal_pytorch_utils::logs::install();
     m.add_class::<CompiledGraph>()?;
     m.add_function(wrap_pyfunction!(_torch_dtype_codes, m)?)?;
     m.add_function(wrap_pyfunction!(compile_graph, m)?)?;

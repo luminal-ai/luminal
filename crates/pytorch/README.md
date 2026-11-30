@@ -17,12 +17,36 @@ with torch.inference_mode():
 ```
 
 Use `from luminal_torch_cuda_lite_compiler import Compiler` for CUDA. Configure search and
-memory options on the compiler, for example `Compiler(search_log=True)`.
+memory options on the compiler, for example `Compiler(search_iterations=10)`.
 `Compiler` is the only public compilation entry point.
 PyTorch 2.14.0 or newer is required; package imports enforce the minimum before
 loading native extensions.
 
 For AOTAutograd details, see [reference/README.md](reference/README.md).
+
+## Logs
+
+Luminal logs through PyTorch's own switch, `TORCH_LOGS`, and every backend
+logs the same way:
+
+| `TORCH_LOGS=` | Turns on |
+|---|---|
+| `luminal` (`+luminal` for debug) | What every backend shares: one line per compiled graph (phase, op count, dimension ranges, search time) and the search's progress on `luminal.search` (the baseline, each improvement and a summary; each slower candidate at debug) |
+| `luminal_reference`, `luminal_cuda_lite` | One backend's compiler and runtime |
+| `luminal_hlir`, `luminal_egraph`, `luminal_llir` | Artifacts, as Graphviz DOT, for each compiled graph: the HLIR graph it translates to, the e-graph search explores, and the LLIR graph search chooses. Written only when named |
+
+Names combine with torch's own, for example
+`TORCH_LOGS=+dynamo,luminal,luminal_llir`. `TORCH_TRACE=<dir>` also writes the
+artifacts into torch's structured trace under each graph's compile id, for
+`tlparse`. From code, `torch._logging.set_logs(modules={"luminal": logging.INFO,
+"luminal_llir": True})` does the same.
+
+`luminal_torch_common` registers these names through PyTorch's
+`torch.backends` entry point, which `import torch` calls before it reads
+`TORCH_LOGS`. With `TORCH_DEVICE_BACKEND_AUTOLOAD=0` that entry point does not
+run and `TORCH_LOGS` refuses the names; `set_logs` still takes them once a
+Luminal compiler is imported. Setting `SEARCH_LOG=1` adds the search's
+terminal display on stderr.
 
 ## Development
 

@@ -27,10 +27,12 @@ is how a writeback and the input it mutates share a pointer.
 """
 
 import json
+import time
 from collections.abc import Sequence
 from typing import Any
 
 import torch
+from luminal_torch_common import logs
 from luminal_torch_common.aot_graph import LoweredGraph, integer_argument
 from luminal_torch_common.dimensions import profile_value
 from torch.export.graph_signature import TensorArgument
@@ -280,15 +282,15 @@ def _compile_local_graph(
     example_inputs: Sequence[Any],
     leaves: list,
     search_iterations: int | None = None,
-    search_log: bool = False,
     device_budget_bytes: int | None = None,
     max_intermediate_bytes: int | None = None,
     dense_outputs: frozenset = frozenset(),
-) -> tuple[bytes, Any]:
+) -> tuple[bytes, Any, float]:
     """Compile one lowered AOTAutograd graph with the CUDA-lite runtime, and
     return its code object's bytes beside the searched graph they were made
-    from. The bytes are all a call needs; the graph is the compiler's, kept
-    only for what it reports about the compile.
+    from and the search's wall time in seconds. The bytes are all a call
+    needs; the graph is the compiler's, kept only for what it reports about
+    the compile.
 
     ``leaves`` is the output leaf table (``LocalGraph.leaf_rows``).
 
@@ -369,12 +371,15 @@ def _compile_local_graph(
             if kind == "int" and symbol is not None
         ],
     )
+    start = time.perf_counter()
     graph.search(
         search_iterations,
-        search_log=search_log,
         device_budget_bytes=device_budget_bytes,
         max_intermediate_bytes=max_intermediate_bytes,
+        # Kept only when an artifact writes it: it can be large.
+        keep_egraph=logs.wanted("luminal_egraph"),
     )
+    seconds = time.perf_counter() - start
 
     # The code object: the searched plan lowered to what the device runs,
     # with the boundary tables a call reads beside it. A constant the graph
@@ -390,4 +395,4 @@ def _compile_local_graph(
         if kind != "user_input"
     ]
     code = bytes(graph.code(json.dumps(leaves), constants, alias_rows))
-    return code, graph
+    return code, graph, seconds

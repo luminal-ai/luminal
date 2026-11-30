@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from backend_test_utils import CompileCounter
+from backend_test_utils import CompileCounter, compiled_graphs
 from luminal_torch_reference_compiler import Compiler
 from torch.fx.experimental.dynamic_spec import ShapesSpec, ShapeVar, TensorSpec
 
@@ -15,10 +15,10 @@ def reset():
     torch._dynamo.reset()
 
 
-def test_shared_shapevar_varies_sizes_without_recompile():
+def test_shared_shapevar_varies_sizes_without_recompile(caplog):
     s = ShapeVar("s", min=2, max=16, optimization_hint=4)
-    compiler = Compiler()
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler())
+    graphs = compiled_graphs(caplog)
 
     def model(x, y):
         return y @ x
@@ -35,18 +35,18 @@ def test_shared_shapevar_varies_sizes_without_recompile():
         x, y = torch.randn(size, size), torch.randn(3, size)
         torch.testing.assert_close(compiled(x, y), model(x, y))
     assert counter.count == 1
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 16)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 16)]
     with pytest.raises((ValueError, RuntimeError, AssertionError)):
         compiled(torch.randn(4, 5), torch.randn(3, 4))
     with pytest.raises((ValueError, RuntimeError, AssertionError)):
         compiled(torch.randn(17, 17), torch.randn(3, 17))
 
 
-def test_same_name_shapevars_are_independent():
+def test_same_name_shapevars_are_independent(caplog):
     a = ShapeVar("s", min=2, max=12, optimization_hint=3)
     b = ShapeVar("s", min=2, max=12, optimization_hint=5)
-    compiler = Compiler()
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler())
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(
         lambda x: x.sin(),
         backend=counter,
@@ -57,13 +57,13 @@ def test_same_name_shapevars_are_independent():
         x = torch.randn(shape)
         torch.testing.assert_close(compiled(x), x.sin())
     assert counter.count == 1
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 12), (2, 12)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 12), (2, 12)]
 
 
-def test_default_uses_pytorch_bounds_above_old_limit():
+def test_default_uses_pytorch_bounds_above_old_limit(caplog):
     s = ShapeVar("large", min=2, max=6000, optimization_hint=8)
-    compiler = Compiler()
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler())
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(
         lambda x: x.sin(),
         backend=counter,
@@ -74,21 +74,23 @@ def test_default_uses_pytorch_bounds_above_old_limit():
         x = torch.randn(size)
         torch.testing.assert_close(compiled(x), x.sin())
     assert counter.count == 1
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 6000)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 6000)]
 
 
-def test_mark_dynamic_bounds_are_preserved():
+def test_mark_dynamic_bounds_are_preserved(caplog):
     compiler = Compiler()
+    graphs = compiled_graphs(caplog)
     x = torch.randn(4, 3)
     torch._dynamo.mark_dynamic(x, 0, min=2, max=20)
     compiled = torch.compile(lambda x: x.sin(), backend=compiler, fullgraph=True)
     torch.testing.assert_close(compiled(x), x.sin())
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 20)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 20)]
 
 
-def test_backward_preserves_shapevar_bounds():
+def test_backward_preserves_shapevar_bounds(caplog):
     s = ShapeVar("s", min=2, max=12, optimization_hint=4)
     compiler = Compiler()
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(
         lambda x: x.square().sum(),
         backend=compiler,
@@ -99,8 +101,8 @@ def test_backward_preserves_shapevar_bounds():
         x = torch.randn(size, requires_grad=True)
         compiled(x).backward()
         torch.testing.assert_close(x.grad, 2 * x.detach())
-    assert {g.phase for g in compiler.graphs} == {"forward", "backward"}
-    assert all(list(r.bounds.values()) == [(2, 12)] for r in compiler.graphs)
+    assert {g["phase"] for g in graphs} == {"forward", "backward"}
+    assert all(list(g["dimensions"].values()) == [(2, 12)] for g in graphs)
 
 
 def test_whisper_shapespec_mask():
@@ -159,15 +161,15 @@ def test_derived_shapevar_preserves_root_bounds():
     assert counter.count == 1
 
 
-def test_application_dispatches_independently_bounded_callables():
+def test_application_dispatches_independently_bounded_callables(caplog):
     def model(x):
         return x.sin() + x
 
+    graphs = compiled_graphs(caplog)
     entries = []
     for lo, hi, hint, budget in [(2, 4, 3, 1024), (8, 12, 9, 2048)]:
         size = ShapeVar("s", min=lo, max=hi, optimization_hint=hint)
-        compiler = Compiler(memory_budget_bytes=budget)
-        counter = CompileCounter(compiler)
+        counter = CompileCounter(Compiler(memory_budget_bytes=budget))
         compiled = torch.compile(
             model,
             backend=counter,
@@ -175,10 +177,10 @@ def test_application_dispatches_independently_bounded_callables():
             isolate_recompiles=True,
             dynamic_shapes=ShapesSpec(params={"x": TensorSpec([size])}),
         )
-        entries.append((lo, hi, compiler, counter, compiled))
+        entries.append((lo, hi, counter, compiled))
 
     def dispatch(x):
-        for lo, hi, _, _, compiled in entries:
+        for lo, hi, _, compiled in entries:
             if lo <= x.numel() <= hi:
                 return compiled(x)
         raise ValueError("no application bucket covers input")
@@ -186,17 +188,19 @@ def test_application_dispatches_independently_bounded_callables():
     for n in (3, 9, 2, 12, 4, 8, 3):
         x = torch.randn(n)
         torch.testing.assert_close(dispatch(x), model(x))
-    for lo, hi, compiler, counter, _ in entries:
+    # Each callable compiled its one graph on its first dispatch, in the
+    # order of ``entries``.
+    for (lo, hi, counter, _), graph in zip(entries, graphs, strict=True):
         assert counter.count == 1
-        assert list(compiler.graphs[0].bounds.values()) == [(lo, hi)]
+        assert list(graph["dimensions"].values()) == [(lo, hi)]
     with pytest.raises(ValueError, match="no application bucket"):
         dispatch(torch.ones(6))
 
 
-def test_broad_domain_uses_small_profile_and_checks_live_budget():
+def test_broad_domain_uses_small_profile_and_checks_live_budget(caplog):
     size = ShapeVar("s", min=2, max=100000000, optimization_hint=2)
-    compiler = Compiler(memory_budget_bytes=1024)
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler(memory_budget_bytes=1024))
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(
         lambda x: x.sin(),
         backend=counter,
@@ -205,7 +209,7 @@ def test_broad_domain_uses_small_profile_and_checks_live_budget():
     )
     x = torch.ones(2)
     torch.testing.assert_close(compiled(x), x.sin())
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 100000000)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 100000000)]
     with pytest.raises(RuntimeError, match="budget"):
         compiled(torch.ones(400))
     assert counter.count == 1

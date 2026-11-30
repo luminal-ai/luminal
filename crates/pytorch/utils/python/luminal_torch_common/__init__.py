@@ -10,6 +10,8 @@ about any runtime:
 - ``graph_prep``: the decomposition table AOTAutograd applies while it
   traces, and the small graph cleanups applied before lowering.
 - ``dimensions``: symbol ranges and profiling values.
+- ``logs``: Luminal's ``TORCH_LOGS`` names and artifacts, registered with
+  torch through the ``torch.backends`` entry point.
 
 A backend supplies its own native extension, its own compiled-model class,
 and its own ``OutputCode`` (how a compiled graph is called, saved and

@@ -1,7 +1,7 @@
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import CompileCounter
+from backend_test_utils import CompileCounter, compiled_graphs
 from luminal_torch_cuda_lite_compiler import Compiler
 
 from reference.tests.models.test_llama3 import _assert_bf16_logits_match
@@ -11,7 +11,7 @@ from reference.tests.models.test_llama3 import _assert_bf16_logits_match
     not torch.cuda.is_available(),
     reason="CUDA graph in-place update test — requires CUDA",
 )
-def test_dynamic_dim_reuse_no_recompile(device: torch.device):
+def test_dynamic_dim_reuse_no_recompile(device: torch.device, caplog):
     """Compile once over a declared sequence domain, execute at varying lengths.
 
     Validates that the luminal runtime correctly handles dynamic dimension
@@ -39,8 +39,8 @@ def test_dynamic_dim_reuse_no_recompile(device: torch.device):
     # One compile over the whole declared domain: the sequence axis is a
     # ShapeVar, so every length in [2, 16] runs the same program.
     seq = ShapeVar("seq", min=2, max=16, optimization_hint=4)
-    compiler = Compiler(search_iterations=5)
-    counter = CompileCounter(compiler)
+    counter = CompileCounter(Compiler(search_iterations=5))
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(
         model,
         backend=counter,
@@ -60,7 +60,7 @@ def test_dynamic_dim_reuse_no_recompile(device: torch.device):
             f"seq_len={seq_len}: max_diff={torch.max(torch.abs(out - ref)).item():.2e}"
         )
     assert counter.count == 1, "a new sequence length recompiled the program"
-    assert list(compiler.graphs[0].bounds.values()) == [(2, 16)]
+    assert list(graphs[0]["dimensions"].values()) == [(2, 16)]
     torch._dynamo.reset()
 
 
@@ -69,7 +69,7 @@ def test_dynamic_dim_reuse_no_recompile(device: torch.device):
     not torch.cuda.is_available(),
     reason="Full Llama-3.1-8B dynamic-shape regression requires CUDA",
 )
-def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device):
+def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, caplog):
     """Explicitly marking the token sequence dim dynamic should be honored end to end.
 
     This exercises the real user path:
@@ -81,6 +81,7 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device):
     from transformers import AutoConfig, LlamaForCausalLM
 
     compiler = Compiler()
+    graphs = compiled_graphs(caplog)
     backend_invocations = []
     first_trace_axes = []
 
@@ -144,9 +145,9 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device):
         )
         # The compiled program carries that one dimension over its
         # declared range.
-        assert list(compiler.graphs[0].bounds.values()) == [(2, 16)], (
+        assert list(graphs[0]["dimensions"].values()) == [(2, 16)], (
             f"expected one dynamic dimension over [2, 16], got "
-            f"{compiler.graphs[0].bounds}"
+            f"{graphs[0]['dimensions']}"
         )
 
         _assert_bf16_logits_match(

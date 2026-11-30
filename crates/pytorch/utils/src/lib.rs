@@ -12,6 +12,7 @@ pub mod declared_dtype;
 pub mod dim_range;
 pub mod dtype;
 pub mod leaves;
+pub mod logs;
 pub mod pt2_parser;
 pub mod pt2_schema;
 pub mod torch_device;
@@ -33,6 +34,27 @@ pub use translate::{
     translate_with_cpu_gelu_semantics,
 };
 
+/// The maximum stated for a dimension torch gave no upper bound: the top of
+/// PyTorch's signed shape range.
+pub const NO_UPPER_BOUND: usize = (i64::MAX - 1) as usize;
+
+/// Each translated dimension's range by symbol name, in name order:
+/// `(min, max)`, with no `max` for a dimension torch gave no upper bound.
+pub fn declared_bounds(
+    translation: &Translation,
+    bounds: &luminal::shape::SymbolBounds,
+) -> std::collections::BTreeMap<String, (usize, Option<usize>)> {
+    translation
+        .symbols
+        .iter()
+        .map(|(name, symbol)| {
+            let range = bounds.get(symbol).expect("translated dimension bounds");
+            let max = (range.max() < NO_UPPER_BOUND).then_some(range.max());
+            (name.clone(), (range.min(), max))
+        })
+        .collect()
+}
+
 /// Preserve the exported domain for every translated dimension. Missing finite
 /// endpoints retain PyTorch's signed shape range; profiling hints never narrow it.
 pub fn symbol_bounds(
@@ -47,7 +69,9 @@ pub fn symbol_bounds(
             .map(|(name, symbol)| {
                 let range = parsed.program.range_constraints.get(name);
                 let lo = range.and_then(|r| r.min_val).unwrap_or(0).max(0);
-                let hi = range.and_then(|r| r.max_val).unwrap_or(i64::MAX - 1);
+                let hi = range
+                    .and_then(|r| r.max_val)
+                    .unwrap_or(NO_UPPER_BOUND as i64);
                 ensure!(
                     hi >= lo,
                     "invalid exported dimension range for {name}: [{lo}, {hi}]"

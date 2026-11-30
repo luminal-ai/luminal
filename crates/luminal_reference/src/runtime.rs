@@ -359,6 +359,12 @@ impl ReferenceRuntime {
         &self.bounds
     }
 
+    /// The selected plan: what `search` chose, or what was loaded. For
+    /// inspection and rendering.
+    pub fn plan(&self) -> Option<&BufferIrGraph<DecodedLayout>> {
+        self.plan.as_ref()
+    }
+
     /// Serialize one selected program in declaration-order boundary slots.
     pub fn serialize_compiled(
         &self,
@@ -590,6 +596,9 @@ impl ReferenceRuntime {
         )?;
         outcome.timings.saturation_nanos = saturation_nanos;
         outcome.timings.serialize_nanos = serialize_nanos;
+        if options.keep_egraph {
+            outcome.egraph = Some(serialized);
+        }
         self.stage_bindings(&program.inputs, &program.outputs);
         self.load_plan(outcome.best_plan.clone(), bounds.clone());
         self.dims = profile_dims.clone();

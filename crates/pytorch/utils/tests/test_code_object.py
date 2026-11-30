@@ -67,8 +67,9 @@ def test_a_saved_program_runs_in_a_process_that_cannot_import_the_compiler(
     device, tmp_path
 ):
     """A code object is all a saved program needs. A fresh process that
-    refuses to import the compiler and the shared frontend loads it and runs
-    it, with nothing of ours loaded but the runtime package."""
+    refuses to import the compiler and the shared frontend, and so has none
+    of their entry points, loads it and runs it, with nothing of ours loaded
+    but the runtime package."""
 
     def affine(x, w, b):
         return torch.relu(x @ w + b)
@@ -85,7 +86,7 @@ def test_a_saved_program_runs_in_a_process_that_cannot_import_the_compiler(
     )
     script = textwrap.dedent(
         """
-        import importlib.abc, pickle, sys
+        import importlib.abc, importlib.metadata as metadata, pickle, sys
 
         program_path, call_path, device, runtime, *blocked = sys.argv[1:]
 
@@ -95,6 +96,19 @@ def test_a_saved_program_runs_in_a_process_that_cannot_import_the_compiler(
                     raise ImportError(f"{name} is not installed in this process")
 
         sys.meta_path.insert(0, Refuse())
+
+        # A package that is not installed has no entry points either, such
+        # as the one `import torch` calls to register Luminal's log names.
+        installed_entry_points = metadata.entry_points
+
+        def entry_points(**params):
+            return metadata.EntryPoints(
+                entry
+                for entry in installed_entry_points(**params)
+                if entry.module.split(".")[0] not in blocked
+            )
+
+        metadata.entry_points = entry_points
 
         import torch
 

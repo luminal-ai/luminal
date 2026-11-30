@@ -448,7 +448,8 @@ def main() -> None:
         seq = ShapeVar("seq", min=lo, max=hi, optimization_hint=hint)
         decoder = torch.compile(
             model.decoder,
-            backend=Compiler(search_iterations=10, log=True),
+            # Search progress: run with TORCH_LOGS=luminal.
+            backend=Compiler(search_iterations=10),
             fullgraph=True,
             isolate_recompiles=True,
             dynamic_shapes=ShapesSpec(

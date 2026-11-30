@@ -10,13 +10,12 @@ class Compiler:
     """Pass an instance as ``torch.compile(..., backend=compiler)``.
 
     Compiles through AOTAutograd with options fixed at construction. Memory
-    limits are bytes; None selects the CUDA runtime's device budget. Logging
-    is off by default. ``graphs`` retains one record per compiled AOT graph.
-    One compiler can compile multiple graphs.
+    limits are bytes; None selects the CUDA runtime's device budget. Each
+    compiled AOT graph logs one line, and the search its progress, under
+    ``TORCH_LOGS=luminal``. One compiler can compile multiple graphs.
     """
 
     search_iterations: int = 1
-    search_log: bool = False
     device_budget_bytes: int | None = None
     max_intermediate_bytes: int | None = None
 
@@ -32,16 +31,10 @@ class Compiler:
             "_backend",
             CudaAOTBackend(
                 search_iterations=self.search_iterations,
-                search_log=self.search_log,
                 device_budget_bytes=self.device_budget_bytes,
                 max_intermediate_bytes=self.max_intermediate_bytes,
             ),
         )
-
-    @property
-    def graphs(self):
-        """Compilation diagnostics, one ``GraphRecord`` per AOT graph."""
-        return self._backend.graphs
 
     def __call__(self, gm, example_inputs):
         return self._backend(gm, example_inputs)

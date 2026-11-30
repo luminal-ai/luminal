@@ -3,6 +3,12 @@ name = "luminal_pytorch_utils"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = []
+# Forward Rust `tracing` events to Python `logging` (`logs::install`). The
+# pyo3 compiler crates turn it on; without it this crate links no Python.
+python = ["dep:pyo3"]
+
 [dependencies]
 luminal = { path = "../../.." }
 luminal_torch_slots = { path = "../slots" }
@@ -11,7 +17,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 rustc-hash = "2.1.1"
+
+[dependencies.pyo3]
+version = "0.28.0"
+features = ["abi3-py38"]
+optional = true
 
 [dev-dependencies]
 luminal_reference = { path = "../../luminal_reference" }

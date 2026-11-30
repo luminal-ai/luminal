@@ -6,6 +6,11 @@ requires-python = ">=3.10"
 # packaging: `_torch_version` compares the installed torch against the minimum.
 dependencies = ["torch>=2.14.0", "packaging>=23"]
 
+# Torch calls this inside `import torch`, before it reads TORCH_LOGS, so
+# TORCH_LOGS takes Luminal's log and artifact names (see `logs.py`).
+[project.entry-points."torch.backends"]
+luminal = "luminal_torch_common.logs:register"
+
 # PyTorch 2.14 wheels require the CUDA 13.0 index; cu128 stops before 2.14.
 [[tool.uv.index]]
 name = "pytorch-cu130"

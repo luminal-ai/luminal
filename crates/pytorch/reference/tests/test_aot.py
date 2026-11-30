@@ -3,12 +3,14 @@
 import luminal_torch_reference_compiler
 import pytest
 import torch
+from backend_test_utils import compiled_graphs
 from luminal_torch_reference_compiler import Compiler
 
 
-def test_forward_backward_and_optimizer_update():
+def test_forward_backward_and_optimizer_update(caplog):
     torch.manual_seed(71)
     backend = Compiler()
+    graphs = compiled_graphs(caplog)
 
     def model(x, w):
         return (x @ w).square().sum()
@@ -37,7 +39,7 @@ def test_forward_backward_and_optimizer_update():
         optimizer.zero_grad()
         expected_optimizer.zero_grad()
 
-    assert {r.phase for r in backend.graphs} == {"forward", "backward"}
+    assert {g["phase"] for g in graphs} == {"forward", "backward"}
 
 
 def test_output_structure_and_missing_gradient():
@@ -56,8 +58,9 @@ def test_output_structure_and_missing_gradient():
     assert unused.grad is None
 
 
-def test_inference_preserves_forwarded_input_identity():
+def test_inference_preserves_forwarded_input_identity(caplog):
     backend = Compiler()
+    graphs = compiled_graphs(caplog)
 
     def model(x):
         return {"input": x, "computed": (x + 1, x * 2), "empty": None}
@@ -69,11 +72,12 @@ def test_inference_preserves_forwarded_input_identity():
     assert actual["input"] is x
     assert actual["empty"] is None
     torch.testing.assert_close(actual["computed"], expected["computed"])
-    assert {r.phase for r in backend.graphs} == {"inference"}
+    assert {g["phase"] for g in graphs} == {"inference"}
 
 
-def test_dynamic_forward_backward_reuses_graphs():
+def test_dynamic_forward_backward_reuses_graphs(caplog):
     backend = Compiler()
+    graphs = compiled_graphs(caplog)
 
     def model(x):
         # Backward must retain symbolic dimensions even though this sum's
@@ -87,8 +91,8 @@ def test_dynamic_forward_backward_reuses_graphs():
         torch.testing.assert_close(actual, x.sum())
         actual.backward()
         torch.testing.assert_close(x.grad, torch.ones_like(x))
-    assert len(backend.graphs) == 2
-    assert {g.phase for g in backend.graphs} == {"forward", "backward"}
+    assert len(graphs) == 2
+    assert {g["phase"] for g in graphs} == {"forward", "backward"}
 
 
 def test_compiler_trains_with_dynamic_shapes():
@@ -142,8 +146,9 @@ def test_dynamic_scalar_shape_output():
         assert count == rows // 2
 
 
-def test_literal_constant_in_graph():
+def test_literal_constant_in_graph(caplog):
     backend = Compiler()
+    graphs = compiled_graphs(caplog)
 
     def model(x):
         # A literal created in the traced frame reaches the backend as a graph
@@ -154,7 +159,7 @@ def test_literal_constant_in_graph():
     compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
     x = torch.randn(3, 4)
     torch.testing.assert_close(compiled(x), model(x))
-    assert len(backend.graphs) == 1
+    assert len(graphs) == 1
 
 
 def test_collective_graphs_are_refused(tmp_path):
@@ -182,7 +187,7 @@ def test_collective_graphs_are_refused(tmp_path):
         dist.destroy_process_group()
 
 
-def test_in_graph_input_mutations_compile_through_the_shared_adapter():
+def test_in_graph_input_mutations_compile_through_the_shared_adapter(caplog):
     """An input mutation stays in the graph as AOTAutograd's trailing
     ``copy_``; the shared adapter turns it into a mutation output the runtime
     writes in place, and a graph whose only work is such a writeback still
@@ -199,14 +204,15 @@ def test_in_graph_input_mutations_compile_through_the_shared_adapter():
     for fn in (returns_input_twice, mutates_then_clones):
         torch._dynamo.reset()
         backend = Compiler()
+        graphs = compiled_graphs(caplog)
         eager_x = torch.arange(6.0).reshape(2, 3)
         x = torch.arange(6.0).reshape(2, 3)
         want = fn(eager_x)
         got = torch.compile(fn, backend=backend)(x)
         torch.testing.assert_close(got, want)
         torch.testing.assert_close(x, eager_x, msg="the mutation landed in the input")
-        # Targets are recorded only for a graph the native runtime computes.
-        assert "aten.copy_.default" in backend.graphs[0].targets
+        # Ops are logged only for a graph the native runtime computes.
+        assert "aten.copy_.default" in graphs[0]["ops"]
         if fn is returns_input_twice:
             assert got[0] is x and got[1] is x
 
@@ -283,7 +289,7 @@ def test_every_placeholder_and_output_leaf_has_a_slot():
         assert saved.symbol is None, "its value is an expression, not a binding"
 
 
-def test_a_saved_symbolic_bool_is_read_as_its_expression():
+def test_a_saved_symbolic_bool_is_read_as_its_expression(caplog):
     """A bool computed from a size and saved for the backward graph reaches
     that graph as an argument. The program reads the expression torch
     recorded for it, over the size the integer argument defines, so the
@@ -295,6 +301,7 @@ def test_a_saved_symbolic_bool_is_read_as_its_expression():
         return torch.where(torch.tensor(keep), t, -t).sum() * keep
 
     backend = Compiler()
+    graphs = compiled_graphs(caplog)
     size = ShapeVar("n", min=2, max=8, optimization_hint=4)
     compiled = torch.compile(
         fn,
@@ -309,8 +316,8 @@ def test_a_saved_symbolic_bool_is_read_as_its_expression():
         (grad,) = torch.autograd.grad(out, t)
         (reference,) = torch.autograd.grad(want, t)
         torch.testing.assert_close(grad, reference)
-    assert {record.phase for record in backend.graphs} == {"forward", "backward"}
-    assert len(backend.graphs) == 2, "every size ran on the one pair of graphs"
+    assert {g["phase"] for g in graphs} == {"forward", "backward"}
+    assert len(graphs) == 2, "every size ran on the one pair of graphs"
 
 
 def test_a_symbolic_float_is_refused_where_a_tensor_op_reads_it():

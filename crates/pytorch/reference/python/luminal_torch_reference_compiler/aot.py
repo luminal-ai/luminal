@@ -15,11 +15,8 @@ import json
 from functools import partial
 
 import torch
-from luminal_torch_common.aot_graph import (
-    GraphRecord,
-    prepare_local_graph,
-    refuse_collectives,
-)
+from luminal_torch_common import logs
+from luminal_torch_common.aot_graph import prepare_local_graph, refuse_collectives
 from luminal_torch_common.dimensions import profile_value
 from luminal_torch_common.graph_prep import _aot_decomposition_table
 from luminal_torch_reference_runtime import Code
@@ -28,7 +25,7 @@ from torch._dynamo.backends.common import aot_autograd
 from . import _luminal
 from .backend import _compile_local_graph
 
-__all__ = ["Code", "GraphRecord", "ReferenceAOTBackend"]
+__all__ = ["Code", "ReferenceAOTBackend"]
 
 
 def _stand_in(value: torch.Tensor) -> torch.Tensor:
@@ -56,9 +53,8 @@ def _stand_in(value: torch.Tensor) -> torch.Tensor:
 def _compile_graph(
     gm,
     inputs,
-    record,
+    phase,
     search_iterations,
-    search_log=False,
     max_intermediate_bytes=None,
     memory_budget_bytes=None,
 ):
@@ -70,9 +66,7 @@ def _compile_graph(
     # output from.
     leaves = local.leaf_rows()
     if local.computes:
-        record.targets = tuple(
-            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
-        )
+        ops = tuple(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
         # The reference runtime stages input bytes, so compile against real
         # CPU tensors at the profiling shapes, isolated from the surrounding
         # AOT FakeTensor mode.
@@ -91,22 +85,23 @@ def _compile_graph(
                 else None
                 for slot, v in zip(local.input_slots, local.example_inputs)
             ]
-            code, graph = _compile_local_graph(
+            code, graph, seconds = _compile_local_graph(
                 local.program,
                 examples,
                 leaves,
                 search_iterations=search_iterations,
-                search_log=search_log,
                 max_intermediate_bytes=max_intermediate_bytes,
                 memory_budget_bytes=memory_budget_bytes,
             )
-            record.bounds = graph.dim_bounds
+        logs.compiled_graph("reference", phase, ops, graph.dim_bounds, seconds)
+        logs.searched_graph(graph)
     else:
         # Nothing is computed: the graph forwards arguments, sizes and
         # constants, and its code object has no plan.
         code = bytes(
             _luminal.forwarding_code(local.program.program_json(), json.dumps(leaves))
         )
+        logs.compiled_graph("reference", phase, (), {}, None)
 
     # From here on a call needs only the code object. The lowered graph, the
     # translation and the search state are the compiler's, and the code
@@ -115,11 +110,12 @@ def _compile_graph(
 
 
 class ReferenceAOTBackend:
-    """Callable torch.compile backend; inspect ``graphs``.
+    """Callable torch.compile backend.
 
     The same compiler handles static/dynamic forward, backward, and
     inference. No local computation falls back to eager PyTorch, and a graph
-    that contains collective operations is refused.
+    that contains collective operations is refused. Each compiled graph
+    logs one line under ``TORCH_LOGS=luminal`` (``logs.compiled_graph``).
     """
 
     # The decomposition table AOTAutograd applies while it traces: the
@@ -131,16 +127,12 @@ class ReferenceAOTBackend:
         self,
         *,
         search_iterations=1,
-        log=False,
         max_intermediate_bytes=None,
         memory_budget_bytes=None,
     ):
-        self.graphs: list[GraphRecord] = []
         self.search_iterations = search_iterations
-        self.search_log = log
         self.compile_options = {
             "search_iterations": search_iterations,
-            "search_log": log,
             "max_intermediate_bytes": max_intermediate_bytes,
             "memory_budget_bytes": memory_budget_bytes,
         }
@@ -170,6 +162,4 @@ class ReferenceAOTBackend:
 
     def _compile(self, gm, example_inputs, *, phase):
         refuse_collectives(gm, phase, "luminal_torch_reference_compiler")
-        record = GraphRecord(phase)
-        self.graphs.append(record)
-        return _compile_graph(gm, example_inputs, record, **self.compile_options)
+        return _compile_graph(gm, example_inputs, phase, **self.compile_options)

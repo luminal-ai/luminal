@@ -1,6 +1,7 @@
 """Explicit runtime selection for translator and shared model parity tests."""
 
 import importlib
+import logging
 import os
 
 import pytest
@@ -46,6 +47,32 @@ class CompileCounter:
     def __call__(self, gm, example_inputs):
         self.count += 1
         return self.backend(gm, example_inputs)
+
+
+def compiled_graphs(caplog) -> list[dict]:
+    """The facts of every AOT graph a Luminal compiler compiles from here on
+    to the end of the test, one dict per graph in the order they compiled.
+
+    Each dict is the ``luminal_graph`` a compiled graph's log line carries
+    (``luminal_torch_common.logs.compiled_graph``): its ``backend``, its
+    ``phase``, its ``ops`` and its ``dimensions``. The list fills as graphs
+    compile, so a test reads it after the calls that compile.
+
+    The line is logged at INFO on a ``luminal_torch_common`` logger, which
+    is switched to INFO for the rest of the test, and captured by
+    ``caplog``'s handler.
+    """
+    graphs: list[dict] = []
+
+    def collect(record: logging.LogRecord) -> bool:
+        graph = getattr(record, "luminal_graph", None)
+        if graph is not None:
+            graphs.append(graph)
+        return True
+
+    caplog.set_level(logging.INFO, logger="luminal_torch_common")
+    caplog.handler.addFilter(collect)
+    return graphs
 
 
 def keeping_code(compiler_class=None):

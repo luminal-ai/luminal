@@ -19,11 +19,8 @@ import json
 from functools import partial
 
 import torch
-from luminal_torch_common.aot_graph import (
-    GraphRecord,
-    prepare_local_graph,
-    refuse_collectives,
-)
+from luminal_torch_common import logs
+from luminal_torch_common.aot_graph import prepare_local_graph, refuse_collectives
 from luminal_torch_common.graph_prep import _aot_decomposition_table, private_graph_copy
 from luminal_torch_cuda_lite_runtime import Code
 from torch._dynamo.backends.common import aot_autograd
@@ -32,7 +29,7 @@ from . import _luminal
 from .backend import _compile_local_graph
 from .boundary import layout_from_spec
 
-__all__ = ["Code", "CudaAOTBackend", "GraphRecord"]
+__all__ = ["Code", "CudaAOTBackend"]
 
 
 def _saved_activation_outputs(local, phase):
@@ -133,9 +130,7 @@ def _rebase_saved_activations(gm, inputs, phase):
 def _compile_graph(
     gm,
     inputs,
-    record,
     search_iterations,
-    search_log=False,
     device_budget_bytes=None,
     max_intermediate_bytes=None,
     phase="inference",
@@ -150,9 +145,7 @@ def _compile_graph(
     leaves = local.leaf_rows()
     if local.computes:
         dense = _saved_activation_outputs(local, phase)
-        record.targets = tuple(
-            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
-        )
+        ops = tuple(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
         # The boundary reads dtypes, extents and strides off AOTAutograd's
         # fake inputs and addresses nothing until a call, so they are the
         # example inputs as they are. Compile outside the surrounding AOT
@@ -162,24 +155,25 @@ def _compile_graph(
         from torch._subclasses.fake_tensor import unset_fake_temporarily
 
         with unset_fake_temporarily(), tracing(None):
-            code, graph = _compile_local_graph(
+            code, graph, seconds = _compile_local_graph(
                 local.program,
                 local.example_inputs,
                 leaves,
                 search_iterations=search_iterations,
-                search_log=search_log,
                 device_budget_bytes=device_budget_bytes,
                 max_intermediate_bytes=max_intermediate_bytes,
                 dense_outputs=dense,
             )
         _report_output_strides(local, graph)
-        record.bounds = graph.dim_bounds
+        logs.compiled_graph("cuda_lite", phase, ops, graph.dim_bounds, seconds)
+        logs.searched_graph(graph)
     else:
         # Nothing is computed: the graph forwards arguments, sizes and
         # constants, and its code object has no program.
         code = bytes(
             _luminal.forwarding_code(local.program.program_json(), json.dumps(leaves))
         )
+        logs.compiled_graph("cuda_lite", phase, (), {}, None)
 
     # From here on a call needs only the code object. The lowered graph, the
     # translation and the search state are the compiler's, and the code
@@ -188,11 +182,12 @@ def _compile_graph(
 
 
 class CudaAOTBackend:
-    """Callable torch.compile backend; inspect ``graphs``.
+    """Callable torch.compile backend.
 
     The same compiler handles static/dynamic forward, backward, and
     inference. No local computation falls back to eager PyTorch, and a graph
-    that contains collective operations is refused.
+    that contains collective operations is refused. Each compiled graph
+    logs one line under ``TORCH_LOGS=luminal`` (``logs.compiled_graph``).
     """
 
     # The decomposition table AOTAutograd applies while it traces: the
@@ -204,14 +199,11 @@ class CudaAOTBackend:
         self,
         *,
         search_iterations=1,
-        search_log=False,
         device_budget_bytes=None,
         max_intermediate_bytes=None,
     ):
-        self.graphs: list[GraphRecord] = []
         self.compile_options = {
             "search_iterations": search_iterations,
-            "search_log": search_log,
             "device_budget_bytes": device_budget_bytes,
             "max_intermediate_bytes": max_intermediate_bytes,
         }
@@ -230,8 +222,4 @@ class CudaAOTBackend:
 
     def _compile(self, gm, example_inputs, *, phase):
         refuse_collectives(gm, phase, "luminal_torch_cuda_lite_compiler")
-        record = GraphRecord(phase)
-        self.graphs.append(record)
-        return _compile_graph(
-            gm, example_inputs, record, phase=phase, **self.compile_options
-        )
+        return _compile_graph(gm, example_inputs, phase=phase, **self.compile_options)

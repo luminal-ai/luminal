@@ -13,6 +13,7 @@ luminal_torch_cuda_lite_compiler = pytest.importorskip(
     "luminal_torch_cuda_lite_compiler"
 )
 
+from backend_test_utils import compiled_graphs  # noqa: E402
 from torch.fx.experimental.dynamic_spec import (  # noqa: E402
     ShapesSpec,
     ShapeVar,
@@ -497,7 +498,7 @@ def test_a_parameter_whose_storage_moved_is_read_at_its_new_address():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_training_round_trip_through_saved_activation_views():
+def test_training_round_trip_through_saved_activation_views(caplog):
     """AOTAutograd saves activations for the backward graph as the views
     eager made of them: here a half of a split (a padded row stride at an
     offset) and a transposed tensor. The forward allocates every saved
@@ -522,6 +523,7 @@ def test_training_round_trip_through_saved_activation_views():
     eager = SplitGate().cuda()
     model = copy.deepcopy(eager)
     compiler = luminal_torch_cuda_lite_compiler.Compiler()
+    graphs = compiled_graphs(caplog)
     compiled = torch.compile(model, backend=compiler)
     for _ in range(2):
         x = torch.randn(2, 64, 16, device="cuda")
@@ -536,7 +538,7 @@ def test_training_round_trip_through_saved_activation_views():
             torch.testing.assert_close(
                 actual.grad, expected.grad, atol=1e-3, rtol=1e-3, msg=f"grad of {name}"
             )
-    assert [record.phase for record in compiler.graphs] == ["forward", "backward"]
+    assert [graph["phase"] for graph in graphs] == ["forward", "backward"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")

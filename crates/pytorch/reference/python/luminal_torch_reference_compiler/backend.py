@@ -10,10 +10,12 @@ package, which imports none of it.
 """
 
 import json
+import time
 from collections.abc import Sequence
 from typing import Any
 
 import torch
+from luminal_torch_common import logs
 from luminal_torch_common.aot_graph import LoweredGraph, integer_argument
 from luminal_torch_common.dimensions import profile_value
 
@@ -31,13 +33,13 @@ def _compile_local_graph(
     example_inputs: Sequence[Any],
     leaves: list,
     search_iterations: int | None = None,
-    search_log: bool = False,
     max_intermediate_bytes: int | None = None,
     memory_budget_bytes: int | None = None,
-) -> tuple[bytes, Any]:
+) -> tuple[bytes, Any, float]:
     """Compile one lowered AOTAutograd graph with the native runtime, and
     return its code object's bytes beside the searched graph they were made
-    from. The graph is the compiler's: nothing a call needs is left in it.
+    from and the search's wall time in seconds. The graph is the
+    compiler's: nothing a call needs is left in it.
 
     ``example_inputs`` holds one example value per argument slot: the data
     the search executes candidates on. ``leaves`` is the graph's output leaf
@@ -78,10 +80,13 @@ def _compile_local_graph(
         if kind == "int" and symbol is not None:
             graph.bind_int(name, integer_argument(name, profile_value(value)))
 
+    start = time.perf_counter()
     graph.search(
         search_iterations,
-        search_log=search_log,
         max_intermediate_bytes=max_intermediate_bytes,
         memory_budget_bytes=memory_budget_bytes,
+        # Kept only when an artifact writes it: it can be large.
+        keep_egraph=logs.wanted("luminal_egraph"),
     )
-    return bytes(graph.code(json.dumps(leaves))), graph
+    seconds = time.perf_counter() - start
+    return bytes(graph.code(json.dumps(leaves))), graph, seconds

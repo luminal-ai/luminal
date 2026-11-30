@@ -36,8 +36,15 @@ pub struct CompileOptions {
     /// Print live search progress to stderr (`Start` / `Faster` /
     /// `Slower x{n}`). ON by default, matching main's
     /// `CompileOptions::search_log`; overridden by `SEARCH_LOG=0`/`1`
-    /// or `LUMINAL_LOG=1`.
+    /// or `LUMINAL_LOG=1`. The same progress is reported as `tracing`
+    /// events on `luminal::search` whatever this says
+    /// ([`luminal::search_support::SearchProgress`]).
     pub search_log: bool,
+    /// Keep the e-graph the search explored (serialized, after the
+    /// serialized-graph post-passes) on [`SearchOutcome::egraph`], to
+    /// render it after search. OFF by default: a saturated e-graph can
+    /// be large, and is otherwise dropped when the search returns.
+    pub keep_egraph: bool,
     /// PER-CANDIDATE BUDGET FOR THE TIMED RUN — and for nothing else
     /// (ruling, 2026-09-03: *"timeout should just cover run"*). The
     /// clock starts at the first TIMED trial, after the candidate has
@@ -81,6 +88,7 @@ impl Default for CompileOptions {
             trials: 3,
             seed: 0,
             search_log: true,
+            keep_egraph: false,
             candidate_timeout: None,
             keep_finalists: 4,
             device_budget_bytes: None,
@@ -137,6 +145,13 @@ pub struct SearchOutcome {
     pub finalist_rejections: usize,
     /// Rank of the finalized program in the measured candidate ordering.
     pub finalist_rank: usize,
+    /// The e-graph the search explored, serialized and after the
+    /// serialized-graph post-passes: `Some` only when
+    /// [`CompileOptions::keep_egraph`] asked for it. The runtime's
+    /// `search`, which owns the e-graph, moves it here;
+    /// [`search_implementations`] borrows its caller's e-graph and leaves
+    /// this `None`.
+    pub egraph: Option<egraph_serialize::EGraph>,
 }
 
 /// Borrowed device and input data for one compilation.
@@ -732,13 +747,12 @@ pub fn search_implementations(
     // choice.
     let mut ranked: Vec<(u128, Genome)> = Vec::new();
     let mut best: Option<Best> = None;
-    let mut memory_guide: Option<MemoryGuide> = None;
-    // Live progress (#391), on stderr (via the capture-aware adapter, so
-    // test output stays clean) and never on a caller's stdout.
-    // `None` = the option (or `SEARCH_LOG`) says quiet.
-    let mut progress = options
-        .search_log_enabled()
-        .then(|| SearchProgress::new(CaptureAwareStderr));
+    // Live progress: `tracing` events on `luminal::search`, always; and
+    // the terminal display (#391) on stderr (via the capture-aware
+    // adapter, so test output stays clean, and never on a caller's
+    // stdout) only when the option (or `SEARCH_LOG`) asks for it.
+    let mut progress =
+        SearchProgress::with_display(options.search_log_enabled().then_some(CaptureAwareStderr));
 
     for generation in 0..options.generations {
         // A generation contains feasible PHENOTYPES, not merely proposed
@@ -950,13 +964,9 @@ pub fn search_implementations(
             let improved = best
                 .as_ref()
                 .is_none_or(|incumbent| nanos < incumbent.nanos);
-            if let Some(progress) = progress.as_mut() {
-                if plans_profiled == 1 {
-                    progress.start(nanos);
-                } else {
-                    progress.report(improved, nanos);
-                }
-            }
+            // The first profiled plan is the baseline; every later one
+            // is reported against the best.
+            progress.candidate(improved, nanos);
             if improved {
                 best = Some(Best {
                     nanos,
@@ -972,9 +982,7 @@ pub fn search_implementations(
         }
     }
 
-    if let Some(progress) = progress.as_mut() {
-        progress.finish();
-    }
+    progress.finish();
     let best = best.ok_or_else(|| {
         anyhow!("no candidate genome produced an executable plan; refusals: {refusals:#?}")
     })?;
@@ -994,6 +1002,7 @@ pub fn search_implementations(
         // Final validation has not run yet; the runtime fills these fields.
         finalist_rejections: 0,
         finalist_rank: 1,
+        egraph: None,
     })
 }
 

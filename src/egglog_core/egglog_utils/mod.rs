@@ -39,50 +39,53 @@ impl SerializedEGraph {
             include_temporary_functions: false,
             max_calls_per_function: None,
         });
-        // Convert to SerializedEGraph
+        Self::from_serialized(&s.egraph)
+    }
+
+    /// The same snapshot of an e-graph that is already serialized: for
+    /// instance the one an implementation search explored, after its
+    /// serialized-graph post-passes. Subsumed and `[...]` e-nodes are
+    /// dropped as in [`Self::new`], and so is an e-node with a child the
+    /// serialized graph no longer holds.
+    pub fn from_serialized(egraph: &egraph_serialize::EGraph) -> Self {
         let mut classes = FxHashMap::default();
-        for (node_id, node) in s.egraph.nodes.iter().filter(|(_, node)| !node.subsumed) {
+        for (node_id, node) in egraph.nodes.iter().filter(|(_, node)| !node.subsumed) {
             classes
                 .entry(node.eclass.clone())
                 .or_insert(vec![])
                 .push(node_id.clone())
         }
         let mut s_egraph = SerializedEGraph {
-            roots: s.egraph.root_eclasses,
-            node_to_class: s
-                .egraph
+            roots: egraph.root_eclasses.clone(),
+            node_to_class: egraph
                 .nodes
                 .iter()
                 .filter(|(_, enode)| !enode.subsumed)
                 .map(|(n, enode)| (n.clone(), enode.eclass.clone()))
                 .collect(),
-            enodes: s
-                .egraph
+            enodes: egraph
                 .nodes
                 .iter()
                 .filter(|(_, enode)| !enode.subsumed)
-                .map(|(n, enode)| {
-                    (
-                        n.clone(),
-                        (
-                            enode.op.clone(),
-                            enode
-                                .children
-                                .iter()
-                                .map(|n| s.egraph.nodes[n].eclass.clone())
-                                .collect(),
-                        ),
-                    )
+                .filter_map(|(n, enode)| {
+                    let children = enode
+                        .children
+                        .iter()
+                        .map(|child| egraph.nodes.get(child).map(|node| node.eclass.clone()))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((n.clone(), (enode.op.clone(), children)))
                 })
                 .collect(),
-            eclasses: s
-                .egraph
+            eclasses: egraph
                 .class_data
                 .iter()
                 .filter_map(|(c, eclass)| {
-                    classes
-                        .get(c)
-                        .map(|nodes| (c.clone(), (eclass.typ.clone().unwrap(), nodes.clone())))
+                    classes.get(c).map(|nodes| {
+                        (
+                            c.clone(),
+                            (eclass.typ.clone().unwrap_or_default(), nodes.clone()),
+                        )
+                    })
                 })
                 .collect(),
         };

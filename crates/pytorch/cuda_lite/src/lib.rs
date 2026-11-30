@@ -24,11 +24,13 @@
 //! writes the boundary tables beside them. The searched plan, the
 //! translation and this crate stay behind.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use luminal::egglog_utils::SerializedEGraph;
 use luminal::layout_ir::{Access, FreedBy};
-use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
+use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol, egraph_serialize};
+use luminal::visualization::ToDot;
 
 use luminal::shape::SymbolBounds;
 use luminal_cuda_lite::bindings::{BoundaryLayout, CudaBindings};
@@ -75,10 +77,6 @@ fn torch_code(dtype: DType) -> Result<u32> {
         .code())
 }
 
-/// What the frontend states as the maximum of a dimension torch gave no
-/// upper bound.
-const NO_UPPER_BOUND: usize = (i64::MAX - 1) as usize;
-
 /// One tensor constant the program holds, as the frontend states it: its
 /// graph name, shape, element strides, and the bytes its strides reach from
 /// its first element.
@@ -117,6 +115,9 @@ pub struct CompiledGraph {
     /// The layout each translation output was bound at, by output index,
     /// parsed.
     output_declared: Vec<BoundaryLayout>,
+    /// The e-graph search explored, when `search(keep_egraph=True)` kept
+    /// it for `render_egraph`.
+    egraph: Option<egraph_serialize::EGraph>,
 }
 
 /// Resolve a symbolic recorder shape to concrete extents. Literals and
@@ -213,20 +214,11 @@ impl CompiledGraph {
             .collect()
     }
 
-    /// The declared bounds of every named dimension, keyed by symbol name.
+    /// Each dimension's declared range by symbol name, in name order:
+    /// `(min, max)`, with `max` `None` when torch gave no upper bound.
     #[getter]
-    fn dim_bounds(&self) -> HashMap<String, (usize, usize)> {
-        self.translation
-            .symbols
-            .iter()
-            .map(|(name, symbol)| {
-                let range = self
-                    .bounds
-                    .get(symbol)
-                    .expect("translated dimension bounds");
-                (name.clone(), (range.min(), range.max()))
-            })
-            .collect()
+    fn dim_bounds(&self) -> BTreeMap<String, (usize, Option<usize>)> {
+        luminal_pytorch_utils::declared_bounds(&self.translation, &self.bounds)
     }
 
     #[getter]
@@ -380,23 +372,58 @@ impl CompiledGraph {
     }
 
     /// Saturate and search.
-    #[pyo3(signature = (generations = None, *, search_log = false, device_budget_bytes = None, intermediate_budget_bytes = None, max_intermediate_bytes = None))]
+    ///
+    /// Search progress is logged on `luminal.search` (`TORCH_LOGS=luminal`).
+    /// `keep_egraph` keeps the e-graph search explored, for
+    /// `render_egraph`.
+    #[pyo3(signature = (generations = None, *, device_budget_bytes = None, max_intermediate_bytes = None, keep_egraph = false))]
     fn search(
         &mut self,
         generations: Option<usize>,
-        search_log: bool,
         device_budget_bytes: Option<usize>,
         intermediate_budget_bytes: Option<usize>,
         max_intermediate_bytes: Option<usize>,
+        keep_egraph: bool,
     ) -> PyResult<()> {
         self.run_search(
             generations,
-            search_log,
             device_budget_bytes,
             intermediate_budget_bytes,
             max_intermediate_bytes,
+            keep_egraph,
         )
         .map_err(to_py)
+    }
+
+    /// The HLIR graph the ATen graph was translated to, as Graphviz DOT:
+    /// the `luminal_hlir` artifact. Available as soon as the graph is
+    /// compiled, before or after `search`.
+    fn render_hlir(&self) -> PyResult<String> {
+        ToDot::to_dot(&self.translation.graph.logical).map_err(to_py)
+    }
+
+    /// The e-graph search explored, as Graphviz DOT: the `luminal_egraph`
+    /// artifact. Only after `search(keep_egraph=True)`.
+    fn render_egraph(&self) -> PyResult<String> {
+        let egraph = self.egraph.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "no e-graph was kept: render_egraph() needs search(keep_egraph=True)",
+            )
+        })?;
+        ToDot::to_dot(&SerializedEGraph::from_serialized(egraph)).map_err(to_py)
+    }
+
+    /// The LLIR graph search chose, as Graphviz DOT: the `luminal_llir`
+    /// artifact. This is the selected plan, bufferized: the finalist that
+    /// passed validation, which the code object lowers. Only after
+    /// `search`.
+    fn render_llir(&self) -> PyResult<String> {
+        let plan = self
+            .runtime
+            .plan()
+            .filter(|_| self.searched)
+            .ok_or_else(|| PyRuntimeError::new_err("render_llir() needs search() first"))?;
+        ToDot::to_dot(plan).map_err(to_py)
     }
 }
 
@@ -551,10 +578,10 @@ impl CompiledGraph {
     fn run_search(
         &mut self,
         generations: Option<usize>,
-        search_log: bool,
         device_budget_bytes: Option<usize>,
         intermediate_budget_bytes: Option<usize>,
         max_intermediate_bytes: Option<usize>,
+        keep_egraph: bool,
     ) -> Result<()> {
         self.refuse_unbounded_sizes()?;
         // Profiling allocates synthetic boundary storage. Actual executions use
@@ -564,12 +591,14 @@ impl CompiledGraph {
         if let Some(generations) = generations {
             options.generations = generations;
         }
-        options.search_log = search_log;
         options.device_budget_bytes = device_budget_bytes;
         options.intermediate_budget_bytes = intermediate_budget_bytes;
         options.max_intermediate_bytes = max_intermediate_bytes;
-        self.runtime
+        options.keep_egraph = keep_egraph;
+        let outcome = self
+            .runtime
             .search(&self.bounds, &self.dims, &data, &options)?;
+        self.egraph = outcome.egraph;
         self.searched = true;
         Ok(())
     }
@@ -608,7 +637,7 @@ impl CompiledGraph {
                     && self
                         .bounds
                         .get(symbol)
-                        .is_some_and(|range| range.max() >= NO_UPPER_BOUND)
+                        .is_some_and(|range| range.max() >= luminal_pytorch_utils::NO_UPPER_BOUND)
             })
             .map(|(name, _)| name.as_str())
             .collect();
@@ -1081,6 +1110,7 @@ fn load(
         dims,
         bounds,
         output_declared: boundary.output_declared,
+        egraph: None,
     })
 }
 
@@ -1102,6 +1132,11 @@ fn forwarding_code(program: &[u8], leaves: &str) -> PyResult<Vec<u8>> {
 
 #[pymodule]
 fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Rust `tracing` events (search progress on `luminal::search`) go to
+    // Python `logging`, on the logger named after the target. This
+    // extension links its own `tracing`, so it installs its own
+    // subscriber; one already set is left in place.
+    luminal_pytorch_utils::logs::install();
     m.add_class::<CompiledGraph>()?;
     m.add_function(wrap_pyfunction!(compile_graph, m)?)?;
     m.add_function(wrap_pyfunction!(boundary_plan, m)?)?;
@@ -1294,6 +1329,7 @@ mod tests {
             bounds: SymbolBounds::exact(&dims).unwrap(),
             dims,
             output_declared: boundary.output_declared,
+            egraph: None,
         }
     }
 
@@ -1750,7 +1786,7 @@ mod tests {
         )]
         .into();
         let err = compiled_with(translation, &layouts)
-            .run_search(Some(1), false, None, None, None)
+            .run_search(Some(1), None, None, false)
             .expect_err("no kernel writes a left-major destination");
         let text = format!("{err:#}");
         assert!(text.contains(&format!("v{out_value}")), "{text}");

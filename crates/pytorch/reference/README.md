@@ -16,7 +16,6 @@ from luminal_torch_reference_compiler import Compiler
 
 compiler = Compiler(
     search_iterations=10,
-    log=True,
     max_intermediate_bytes=2 * 1024**3,
     memory_budget_bytes=8 * 1024**3,
 )
@@ -25,15 +24,12 @@ with torch.no_grad():
     output = compiled(inputs)
 ```
 
-`log` defaults to `False`. When enabled, actual searches print `Start`,
-`Faster`, and `Slower` to stderr. `Start` appears after the first candidate finishes
-profiling, not when compilation begins. Cached graphs do not rerun search or print
-search progress. The existing core `SEARCH_LOG`/`LUMINAL_LOG` environment settings
-still take precedence when set.
-
-The compiler exposes `graphs`: one record per compiled AOT graph with its phase,
-ATen targets, and dimension bounds. A record holds no compiled graph: PyTorch
-owns each one, and the compiler keeps no reference to it.
+`TORCH_LOGS=luminal` logs one line per compiled AOT graph, with its phase, op
+count, dimension bounds and search time, for example
+`reference compiled the forward graph: 12 ops, s0 in [2, 16], searched in 0.41 s`,
+and the search's progress. Cached graphs do not rerun search or log it. See
+[Logs](../README.md#logs) for every name and artifact. The compiler keeps no
+reference to a compiled graph: PyTorch owns each one.
 
 AOTAutograd traces each graph once with a fixed decomposition table: the core
 ATen decompositions, minus the composites the translator lowers directly (for
@@ -44,16 +40,16 @@ One compiler instance can compile multiple graphs. `Compiler` is the only public
 compilation entry point; pass it to `torch.compile`.
 
 CUDA users import `Compiler` from `luminal_torch_cuda_lite_compiler`. It accepts `search_iterations`,
-`search_log`, `device_budget_bytes`, and `max_intermediate_bytes`, and compiles
-through the same AOTAutograd adapter; `graphs` holds its records.
+`device_budget_bytes`, and `max_intermediate_bytes`, compiles
+through the same AOTAutograd adapter, and logs the same line per compiled graph.
 
 ## Named dimensions and application bucketing
 
 Each local program compiles over its PyTorch-declared bounds. Reuse `ShapeVar`
 objects to tie input axes together; the name is only diagnostic. Profiling uses
 the tracing or optimization hint, or a small valid size if neither exists.
-There is no implicit 4096 limit. `compiler.graphs[i].bounds` reports the local
-symbol intervals. Data-dependent sizes remain unsupported.
+There is no implicit 4096 limit. Each graph's line under `TORCH_LOGS=luminal`
+reports its local symbol intervals. Data-dependent sizes remain unsupported.
 
 Applications can compile separate domains with isolated Dynamo caches and
 choose which callable to invoke:

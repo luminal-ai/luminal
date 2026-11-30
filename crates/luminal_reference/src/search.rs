@@ -119,8 +119,15 @@ pub struct CompileOptions {
     /// Print live search progress to stderr (`Start` / `Faster` /
     /// `Slower x{n}`). ON by default, matching main's
     /// `CompileOptions::search_log`; overridden by `SEARCH_LOG=0`/`1`
-    /// or `LUMINAL_LOG=1`.
+    /// or `LUMINAL_LOG=1`. The same progress is reported as `tracing`
+    /// events on `luminal::search` whatever this says
+    /// ([`luminal::search_support::SearchProgress`]).
     pub search_log: bool,
+    /// Keep the e-graph the search explored (serialized, after the
+    /// serialized-graph post-passes) on [`SearchOutcome::egraph`], to
+    /// render it after search. OFF by default: a saturated e-graph can
+    /// be large, and is otherwise dropped when the search returns.
+    pub keep_egraph: bool,
 }
 
 impl Default for CompileOptions {
@@ -134,6 +141,7 @@ impl Default for CompileOptions {
             trials: 3,
             seed: 0,
             search_log: true,
+            keep_egraph: false,
         }
     }
 }
@@ -167,6 +175,13 @@ pub struct SearchOutcome {
     /// What rejected genomes were rejected FOR (diagnosis ruling
     /// 2026-08-07: understand the breakdown, no auto-repair).
     pub refusal_breakdown: RefusalBreakdown,
+    /// The e-graph the search explored, serialized and after the
+    /// serialized-graph post-passes: `Some` only when
+    /// [`CompileOptions::keep_egraph`] asked for it. The runtime's
+    /// `search`, which owns the e-graph, moves it here;
+    /// [`search_implementations_with_ops`] borrows its caller's e-graph
+    /// and leaves this `None`.
+    pub egraph: Option<egraph_serialize::EGraph>,
 }
 
 /// THE REFERENCE EVALUATOR — the search's price for one candidate plan:
@@ -346,12 +361,12 @@ pub fn search_implementations_with_ops(
     let mut refusals: Vec<String> = Vec::new();
     let mut breakdown = RefusalBreakdown::default();
     let mut best: Option<(u128, Genome, BufferIrGraph<luminal::layouts::DecodedLayout>)> = None;
-    // Live progress (#391), on stderr (via the capture-aware adapter, so
-    // test output stays clean) and never on a caller's stdout.
-    // `None` = the option (or `SEARCH_LOG`) says quiet.
-    let mut progress = options
-        .search_log_enabled()
-        .then(|| SearchProgress::new(CaptureAwareStderr));
+    // Live progress: `tracing` events on `luminal::search`, always; and
+    // the terminal display (#391) on stderr (via the capture-aware
+    // adapter, so test output stays clean, and never on a caller's
+    // stdout) only when the option (or `SEARCH_LOG`) asks for it.
+    let mut progress =
+        SearchProgress::with_display(options.search_log_enabled().then_some(CaptureAwareStderr));
 
     for generation in 0..options.generations {
         check_interrupt()?;
@@ -498,16 +513,10 @@ pub fn search_implementations_with_ops(
                     let improved = best
                         .as_ref()
                         .is_none_or(|(best_nanos, _, _)| nanos < *best_nanos);
-                    if let Some(progress) = progress.as_mut() {
-                        // The FIRST profiled plan IS the baseline, so it
-                        // reports as `Start`, never as an improvement on
-                        // itself; everything after it is Faster/Slower.
-                        if plans_profiled == 1 {
-                            progress.start(nanos);
-                        } else {
-                            progress.report(improved, nanos);
-                        }
-                    }
+                    // The FIRST profiled plan IS the baseline, so it
+                    // reports as `Start`, never as an improvement on
+                    // itself; everything after it is Faster/Slower.
+                    progress.candidate(improved, nanos);
                     if improved {
                         best = Some((nanos, genome.clone(), plan));
                     }
@@ -544,9 +553,7 @@ pub fn search_implementations_with_ops(
         }
     }
 
-    if let Some(progress) = progress.as_mut() {
-        progress.finish();
-    }
+    progress.finish();
     let (best_nanos, best_genome, best_plan) = best.ok_or_else(|| {
         anyhow!(
             "no candidate genome produced an executable plan after memory pruning \
@@ -567,6 +574,7 @@ pub fn search_implementations_with_ops(
         fingerprint_hits,
         timings,
         refusal_breakdown: breakdown,
+        egraph: None,
     })
 }
 
@@ -599,6 +607,7 @@ pub fn harness_search_options() -> CompileOptions {
         trials: 1,
         seed: 0,
         search_log: false,
+        keep_egraph: false,
     }
 }
 

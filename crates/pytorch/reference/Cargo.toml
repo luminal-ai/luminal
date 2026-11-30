@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 luminal = { path = "../../.." }
 luminal_reference = { path = "../../luminal_reference" }
-luminal_pytorch_utils = { path = "../utils" }
+luminal_pytorch_utils = { path = "../utils", features = ["python"] }
 luminal_torch_slots = { path = "../slots", features = ["python"] }
 luminal_torch_reference_runtime = { path = "../reference_runtime" }
 serde = { version = "1", features = ["derive"] }
