@@ -203,7 +203,18 @@ impl Translator<'_> {
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("view has no output metadata"))?;
             let meta = self.tensor_meta(&name)?.clone();
-            self.boundary_shape(&meta, &name)?
+            let inferred = self.boundary_shape(&meta, &name)?;
+            target
+                .iter()
+                .zip(inferred)
+                .map(|(given, solved)| {
+                    if *given == IntExpr::from(-1i32) {
+                        solved
+                    } else {
+                        *given
+                    }
+                })
+                .collect()
         } else {
             target
         };
@@ -250,18 +261,35 @@ impl Translator<'_> {
                 let expr = self
                     .resolve_arg_as_expression(&input.arg)
                     .ok_or_else(|| anyhow::anyhow!("slice end is not an expression"))?;
-                match expr.as_num() {
-                    Some(v) if v < 0 => {
-                        util::normalize_slice_bound(IntExpr::from(-1i32), x.dims()[dim]) + 1
-                    }
-                    _ => util::normalize_slice_bound(expr, x.dims()[dim]),
-                }
+                // Negative ATen endpoints are relative to the axis extent;
+                // -1 excludes the final element, it is not an open-end sentinel.
+                util::normalize_slice_bound(expr, x.dims()[dim])
             }
             _ => x.dims()[dim],
         };
-        let step = node.inputs.get(4).and_then(|i| i.arg.as_int()).unwrap_or(1);
-        anyhow::ensure!(step > 0, "slice step must be positive, got {step}");
-        if step != 1 {
+        let ranges = super::sympy::sym_char_ranges(&crate::pt2_parser::SymDimMap {
+            sym_to_symbol: self.symbols.clone(),
+            ranges: self.ranges.clone(),
+        });
+        let start =
+            super::sympy::simplify_expr_with_ranges(start.max(0).min(x.dims()[dim]), &ranges);
+        let end = super::sympy::simplify_expr_with_ranges(
+            end.max(0).min(x.dims()[dim]).max(start),
+            &ranges,
+        );
+        let step = match node.inputs.get(4) {
+            Some(input) => self
+                .resolve_arg_as_expression(&input.arg)
+                .ok_or_else(|| anyhow::anyhow!("slice step is not an integer expression"))?,
+            None => 1.into(),
+        };
+        anyhow::ensure!(
+            super::sympy::bounds_of_expr(step, &ranges)
+                .min
+                .is_some_and(|v| v > 0),
+            "slice step must be provably positive, got {step}"
+        );
+        if step != IntExpr::from(1) {
             let name = Self::tensor_output_names(node)
                 .into_iter()
                 .next()
@@ -272,7 +300,7 @@ impl Translator<'_> {
                 .map(|axis| {
                     self.cx.iota(shape.clone(), |c| {
                         if axis == dim {
-                            start + c[axis] * IntExpr::from(step)
+                            start + c[axis] * step
                         } else {
                             c[axis]
                         }
@@ -281,27 +309,45 @@ impl Translator<'_> {
                 .collect::<Vec<_>>();
             return Ok(x.gather(&coords));
         }
+        // Export has already solved the correlated endpoint constraints. Use
+        // its symbolic extent rather than interval-bounding max(p+1,p)-p as
+        // independent occurrences of p (which can invent negative lengths).
+        // The offset remains the original runtime expression.
+        let extent = Self::tensor_output_names(node)
+            .first()
+            .and_then(|name| self.tensor_meta(name).ok())
+            .map(|meta| self.tensor_meta_to_shape(meta))
+            .transpose()?
+            .map(|shape| shape[dim])
+            .unwrap_or_else(|| {
+                super::sympy::simplify_expr_with_ranges((end - start).max(0), &ranges)
+            });
+        // Even a constant crop of a symbolic source needs the exported
+        // extent. The generic view would clamp it again (e.g. min(n, 64)),
+        // forgetting the constraints that already proved the result is 64.
+        if !x.dims()[dim].to_symbols().is_empty()
+            || !start.to_symbols().is_empty()
+            || !extent.to_symbols().is_empty()
+        {
+            return Ok(util::axis_slice(x, dim, start, extent));
+        }
         let mut ranges: Vec<(IntExpr, IntExpr)> = x.dims().iter().map(|d| (0.into(), *d)).collect();
-        ranges[dim] = (start, end);
+        ranges[dim] = (start, start + extent);
         Ok(x.slice(ranges))
     }
 
     pub(super) fn translate_select(&mut self, node: &Node) -> Result<GraphTensor> {
         let x = self.operand(&node.inputs[0])?;
         let dim = normalize_dim(self.get_int_arg(node, 1)?, x.rank());
-        let index = self.get_int_arg(node, 2)?;
-        // Only a NEGATIVE index needs the axis extent to wrap; a
-        // non-negative select on a dynamic axis is fine.
-        let index = if index < 0 {
-            let extent = x.dims()[dim].to_usize().ok_or_else(|| {
-                anyhow::anyhow!("select with a negative index on a dynamic axis is not ported")
-            })?;
-            index + extent as i64
-        } else {
-            index
-        };
+        let index = self
+            .resolve_arg_as_expression(&node.inputs[2].arg)
+            .ok_or_else(|| anyhow::anyhow!("select index is not an integer expression"))?;
+        let index = util::normalize_slice_bound(index, x.dims()[dim]);
+        if !index.to_symbols().is_empty() {
+            return Ok(util::axis_slice(x, dim, index, 1.into()).squeeze(dim));
+        }
         let mut ranges: Vec<(IntExpr, IntExpr)> = x.dims().iter().map(|d| (0.into(), *d)).collect();
-        ranges[dim] = (IntExpr::from(index), IntExpr::from(index + 1));
+        ranges[dim] = (index, index + 1);
         Ok(x.slice(ranges).squeeze(dim))
     }
 

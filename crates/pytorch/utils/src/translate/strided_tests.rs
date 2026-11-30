@@ -1,6 +1,10 @@
 use super::test_support::*;
 use crate::{
-    pt2_schema::{DimInt, DimSize},
+    pt2_parser::ParsedPT2,
+    pt2_schema::{
+        Argument, DimInt, DimSize, NodeInput, RangeConstraint, SymIntArg, SymIntValue, TensorName,
+        TensorsArg,
+    },
     translate::Translation,
 };
 use luminal_reference::{ReferenceRuntime, TypedBuffer, harness_search_options};
@@ -36,6 +40,120 @@ fn geometry(p: &mut crate::pt2_parser::ParsedPT2, name: &str, strides: &[i64], o
         .unwrap();
     m.strides = Some(sizes(strides));
     m.storage_offset = Some(DimSize::Int(DimInt { as_int: offset }));
+}
+
+#[test]
+fn dynamic_source_constant_crop_keeps_exported_extent_for_broadcast() {
+    dynamic_source_crop(false);
+}
+
+#[test]
+fn dynamic_source_tail_crop_keeps_correlated_exported_extent() {
+    dynamic_source_crop(true);
+}
+
+fn dynamic_source_crop(tail: bool) {
+    use crate::pt2_schema::{DimExpr, ExprValue, RangeConstraint};
+    let mut p = parsed_nodes(
+        vec![
+            node(
+                "torch.ops.aten.slice.Tensor",
+                vec![
+                    tensor_input("self", "x"),
+                    scalar_int("dim", 0),
+                    scalar_int("start", if tail { 128 } else { 0 }),
+                    scalar_int("end", if tail { i64::MAX } else { 64 }),
+                    scalar_int("step", 1),
+                ],
+                &["crop"],
+            ),
+            node(
+                "torch.ops.aten.masked_fill.Scalar",
+                vec![
+                    tensor_input("self", "crop"),
+                    tensor_input("mask", "mask"),
+                    scalar_float("value", -999.),
+                ],
+                &["y"],
+            ),
+        ],
+        &[
+            ("x", FLOAT, &[134]),
+            ("crop", FLOAT, &[64]),
+            ("mask", BOOL, &[64]),
+            ("y", FLOAT, &[64]),
+        ],
+        &["x", "mask"],
+        &["y"],
+    );
+    p.program.graph_module.graph.tensor_values.get_mut("x").unwrap().sizes[0] =
+        DimSize::Expr(DimExpr { as_expr: ExprValue {
+            expr_str: "FloorDiv(Add(Symbol('position', integer=True, nonnegative=True), Integer(257)), Integer(2))".into(),
+            hint: Some(Box::new(crate::pt2_schema::Argument::Int(crate::pt2_schema::IntArg { as_int: 134 }))),
+        }});
+    p.program.range_constraints.insert(
+        "position".into(),
+        RangeConstraint {
+            min_val: Some(0),
+            max_val: Some(32),
+        },
+    );
+    if tail {
+        for name in ["crop", "mask", "y"] {
+            p.program.graph_module.graph.tensor_values.get_mut(name).unwrap().sizes[0] =
+                DimSize::Expr(DimExpr { as_expr: ExprValue {
+                    expr_str: "FloorDiv(Add(Symbol('position', integer=True, nonnegative=True), Integer(1)), Integer(2))".into(),
+                    hint: Some(Box::new(crate::pt2_schema::Argument::Int(crate::pt2_schema::IntArg { as_int: 6 }))),
+                }});
+        }
+    }
+    let t = super::translate(&p).unwrap();
+    assert_eq!(
+        t.graph.logical.value_dims(t.outputs[0].tensor),
+        t.outputs[0].shape.as_slice()
+    );
+    let symbol = t.symbols["position"];
+    let bounds = crate::symbol_bounds(&t, &p).unwrap();
+    let dims = [(symbol, 11)].into_iter().collect();
+    let output_len = |position: usize| if tail { position.div_ceil(2) } else { 64 };
+    let values = |position: usize| -> FxHashMap<_, _> {
+        [
+            (
+                t.inputs[0].tensor,
+                TypedBuffer::F32((0..(position + 257) / 2).map(|v| v as f32).collect()),
+            ),
+            (
+                t.inputs[1].tensor,
+                TypedBuffer::Bool8(
+                    (0..output_len(position))
+                        .map(|v| u8::from(v % 3 == 0))
+                        .collect(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let mut rt = ReferenceRuntime::load(&t.graph).unwrap();
+    rt.search(&bounds, &dims, &values(11), &harness_search_options())
+        .unwrap();
+    for position in [0, 11, 32] {
+        rt.set_dim(symbol, position);
+        for (id, value) in values(position) {
+            rt.set_data(id, value);
+        }
+        rt.execute().unwrap();
+        let expected: Vec<_> = (0..output_len(position))
+            .map(|v| {
+                if v % 3 == 0 {
+                    -999.
+                } else {
+                    (v + if tail { 128 } else { 0 }) as f32
+                }
+            })
+            .collect();
+        assert_eq!(rt.get_f32(t.outputs[0].tensor).unwrap(), &expected);
+    }
 }
 
 #[test]
@@ -434,4 +552,317 @@ fn scatter_alias_defaults_use_native_offset_despite_stale_fake_metadata() {
         ],
     );
     assert_eq!(rt.get_i64(t.outputs[0].tensor).unwrap(), &[2, 3]);
+}
+
+/// ATen slice endpoints: a negative start or end is relative to the axis
+/// extent (`-1` excludes the final element), an open end is `i64::MAX`, and
+/// both are clamped into the axis.
+#[test]
+fn slice_endpoints_follow_aten_normalization_and_clamping() {
+    let source: Vec<f32> = (0..6).map(|v| v as f32).collect();
+    for (start, end, expected) in [
+        (0, -1, &[0., 1., 2., 3., 4.][..]),
+        (1, -1, &[1., 2., 3., 4.][..]),
+        (-3, -1, &[3., 4.][..]),
+        (2, i64::MAX, &[2., 3., 4., 5.][..]),
+        (-10, 2, &[0., 1.][..]),
+        (4, 100, &[4., 5.][..]),
+    ] {
+        let t = translate_one(
+            node(
+                "torch.ops.aten.slice.Tensor",
+                vec![
+                    tensor_input("self", "x"),
+                    scalar_int("dim", 0),
+                    scalar_int("start", start),
+                    scalar_int("end", end),
+                    scalar_int("step", 1),
+                ],
+                &["y"],
+            ),
+            &[("x", FLOAT, &[6]), ("y", FLOAT, &[expected.len() as i64])],
+            &["x"],
+            &["y"],
+        );
+        let rt = run(&t, &[TypedBuffer::F32(source.clone())]);
+        assert_eq!(
+            rt.get_f32(t.outputs[0].tensor).unwrap(),
+            expected,
+            "x[{start}:{end}]"
+        );
+    }
+}
+
+#[test]
+fn slice_negative_end_on_an_inner_axis_excludes_the_last_column() {
+    let t = translate_one(
+        node(
+            "torch.ops.aten.slice.Tensor",
+            vec![
+                tensor_input("self", "x"),
+                scalar_int("dim", 1),
+                scalar_int("start", 0),
+                scalar_int("end", -1),
+                scalar_int("step", 1),
+            ],
+            &["y"],
+        ),
+        &[("x", FLOAT, &[2, 3]), ("y", FLOAT, &[2, 2])],
+        &["x"],
+        &["y"],
+    );
+    let rt = run(&t, &[TypedBuffer::F32(vec![0., 1., 2., 3., 4., 5.])]);
+    assert_eq!(rt.get_f32(t.outputs[0].tensor).unwrap(), &[0., 1., 3., 4.]);
+}
+
+// ---- a dynamic axis `s0` in `[2, 64]`, traced at 4 ----
+
+const S0: &str = "Symbol('s0', positive=True, integer=True)";
+
+fn sym_int(name: &str, value: &str) -> NodeInput {
+    input(
+        name,
+        Argument::SymInt(SymIntArg {
+            as_sym_int: SymIntValue {
+                as_name: value.to_string(),
+            },
+        }),
+    )
+}
+
+fn recorded(expr: &str, hint: i64) -> serde_json::Value {
+    serde_json::json!({ "as_expr": { "expr_str": expr, "hint": { "as_int": hint } } })
+}
+
+/// Give the named tensors a recorded leading extent, declare the symbolic
+/// integers `last = s0 - 1` and `half = s0 // 2`, and state the range of `s0`.
+fn over_a_dynamic_axis(p: &mut ParsedPT2, leading: &[(&str, &str, i64)]) {
+    let graph = &mut p.program.graph_module.graph;
+    for (name, expr, hint) in leading {
+        graph.tensor_values.get_mut(*name).unwrap().sizes[0] =
+            serde_json::from_value(recorded(expr, *hint)).unwrap();
+    }
+    graph.sym_int_values.insert(
+        "last".to_string(),
+        recorded(&format!("Add({S0}, Integer(-1))"), 3),
+    );
+    graph.sym_int_values.insert(
+        "half".to_string(),
+        recorded(&format!("FloorDiv({S0}, Integer(2))"), 2),
+    );
+    p.program.range_constraints.insert(
+        "s0".to_string(),
+        RangeConstraint {
+            min_val: Some(2),
+            max_val: Some(64),
+        },
+    );
+}
+
+/// Search once at the traced extent, then run each extent in `extents` and
+/// hand its first output to `check`.
+fn run_over_extents(
+    p: &ParsedPT2,
+    extents: &[usize],
+    values: impl Fn(&Translation, usize) -> Vec<TypedBuffer>,
+    check: impl Fn(usize, &[f32]),
+) {
+    let t = super::translate(p).unwrap();
+    assert_eq!(
+        t.graph.logical.value_dims(t.outputs[0].tensor),
+        t.outputs[0].shape.as_slice(),
+        "the recorded value has the declared shape"
+    );
+    let symbol = t.symbols["s0"];
+    let bounds = crate::symbol_bounds(&t, p).unwrap();
+    let bind = |n: usize| -> FxHashMap<_, _> {
+        t.inputs
+            .iter()
+            .zip(values(&t, n))
+            .map(|(input, value)| (input.tensor, value))
+            .collect()
+    };
+    let mut rt = ReferenceRuntime::load(&t.graph).unwrap();
+    rt.search(
+        &bounds,
+        &[(symbol, 4)].into_iter().collect(),
+        &bind(4),
+        &harness_search_options(),
+    )
+    .unwrap();
+    for &n in extents {
+        rt.set_dim(symbol, n);
+        for (id, value) in bind(n) {
+            rt.set_data(id, value);
+        }
+        rt.execute().unwrap();
+        check(n, rt.get_f32(t.outputs[0].tensor).unwrap());
+    }
+}
+
+/// `select` along a dynamic axis: a literal index, an index counted from the
+/// end, and an index that is itself a symbolic integer.
+#[test]
+fn select_on_a_dynamic_axis_takes_negative_and_symbolic_indices() {
+    type Picked = fn(usize) -> usize;
+    let cases: [(NodeInput, Picked); 4] = [
+        (scalar_int("index", 1), |_| 1),
+        (scalar_int("index", -1), |n| n - 1),
+        (sym_int("index", "last"), |n| n - 1),
+        (sym_int("index", "half"), |n| n / 2),
+    ];
+    for (index, picked) in cases {
+        let mut p = parsed_nodes(
+            vec![node(
+                "torch.ops.aten.select.int",
+                vec![tensor_input("self", "x"), scalar_int("dim", 0), index],
+                &["y"],
+            )],
+            &[("x", FLOAT, &[4, 3]), ("y", FLOAT, &[3])],
+            &["x"],
+            &["y"],
+        );
+        over_a_dynamic_axis(&mut p, &[("x", S0, 4)]);
+        run_over_extents(
+            &p,
+            &[2, 4, 7],
+            |_, n| vec![TypedBuffer::F32((0..n * 3).map(|v| v as f32).collect())],
+            |n, got| {
+                let row = picked(n);
+                let expected: Vec<f32> = (0..3).map(|c| (row * 3 + c) as f32).collect();
+                assert_eq!(got, &expected, "row {row} of {n}");
+            },
+        );
+    }
+}
+
+/// A slice whose step is a symbolic integer proved positive by its range:
+/// `x[::s0 - 1]` is the first and the last row.
+#[test]
+fn slice_takes_a_symbolic_step() {
+    let mut p = parsed_nodes(
+        vec![node(
+            "torch.ops.aten.slice.Tensor",
+            vec![
+                tensor_input("self", "x"),
+                scalar_int("dim", 0),
+                scalar_int("start", 0),
+                scalar_int("end", i64::MAX),
+                sym_int("step", "last"),
+            ],
+            &["y"],
+        )],
+        &[("x", FLOAT, &[4, 3]), ("y", FLOAT, &[2, 3])],
+        &["x"],
+        &["y"],
+    );
+    over_a_dynamic_axis(&mut p, &[("x", S0, 4)]);
+    run_over_extents(
+        &p,
+        &[3, 4, 7],
+        |_, n| vec![TypedBuffer::F32((0..n * 3).map(|v| v as f32).collect())],
+        |n, got| {
+            let expected: Vec<f32> = [0, n - 1]
+                .iter()
+                .flat_map(|row| (0..3).map(move |c| (row * 3 + c) as f32))
+                .collect();
+            assert_eq!(got, &expected, "rows 0 and {} of {n}", n - 1);
+        },
+    );
+}
+
+/// Two complementary windows of a dynamic axis, joined, are the whole axis
+/// again. Their extents are `s0 - s0 // 2` and `s0 // 2`; the result is
+/// declared `s0`, and a mask of extent `s0` must line up with it.
+#[test]
+fn complementary_windows_of_a_dynamic_axis_rejoin_to_the_axis() {
+    let slice = |start: NodeInput, end: NodeInput, name: &'static str| {
+        node(
+            "torch.ops.aten.slice.Tensor",
+            vec![
+                tensor_input("self", "x"),
+                scalar_int("dim", 0),
+                start,
+                end,
+                scalar_int("step", 1),
+            ],
+            &[name],
+        )
+    };
+    let joined = input(
+        "tensors",
+        Argument::Tensors(TensorsArg {
+            as_tensors: ["tail", "head"]
+                .iter()
+                .map(|name| TensorName {
+                    name: name.to_string(),
+                })
+                .collect(),
+        }),
+    );
+    let mut p = parsed_nodes(
+        vec![
+            slice(
+                sym_int("start", "half"),
+                scalar_int("end", i64::MAX),
+                "tail",
+            ),
+            slice(scalar_int("start", 0), sym_int("end", "half"), "head"),
+            node(
+                "torch.ops.aten.cat.default",
+                vec![joined, scalar_int("dim", 0)],
+                &["joined"],
+            ),
+            node(
+                "torch.ops.aten.masked_fill.Scalar",
+                vec![
+                    tensor_input("self", "joined"),
+                    tensor_input("mask", "mask"),
+                    scalar_float("value", -999.),
+                ],
+                &["y"],
+            ),
+        ],
+        &[
+            ("x", FLOAT, &[4]),
+            ("tail", FLOAT, &[2]),
+            ("head", FLOAT, &[2]),
+            ("joined", FLOAT, &[4]),
+            ("mask", BOOL, &[4]),
+            ("y", FLOAT, &[4]),
+        ],
+        &["x", "mask"],
+        &["y"],
+    );
+    let half = format!("FloorDiv({S0}, Integer(2))");
+    let rest = format!("Add({S0}, Mul(Integer(-1), {half}))");
+    over_a_dynamic_axis(
+        &mut p,
+        &[
+            ("x", S0, 4),
+            ("tail", &rest, 2),
+            ("head", &half, 2),
+            ("joined", S0, 4),
+            ("mask", S0, 4),
+            ("y", S0, 4),
+        ],
+    );
+    run_over_extents(
+        &p,
+        &[2, 4, 7],
+        |_, n| {
+            vec![
+                TypedBuffer::F32((0..n).map(|v| v as f32).collect()),
+                TypedBuffer::Bool8((0..n).map(|v| u8::from(v % 3 == 0)).collect()),
+            ]
+        },
+        |n, got| {
+            let expected: Vec<f32> = (n / 2..n)
+                .chain(0..n / 2)
+                .enumerate()
+                .map(|(i, v)| if i % 3 == 0 { -999. } else { v as f32 })
+                .collect();
+            assert_eq!(got, &expected, "extent {n}");
+        },
+    );
 }

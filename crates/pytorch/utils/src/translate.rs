@@ -1800,7 +1800,8 @@ impl Translator<'_> {
                             .ok_or_else(|| anyhow!("cat: unknown tensor {}", t.name))?,
                     );
                 }
-                cat::concatenate(values, raw_axis, self.first_output_dtype(node)?)?
+                let result = cat::concatenate(values, raw_axis, self.first_output_dtype(node)?)?;
+                cat::exported_shape(result, &self.output_meta_shape(node)?)?
             }
             // ---- index / scatter (batch 5) ----
             "index.Tensor" => self.translate_index_tensor(node)?,

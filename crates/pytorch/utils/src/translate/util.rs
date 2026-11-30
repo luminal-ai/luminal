@@ -59,6 +59,71 @@ pub(super) fn same_dim(lhs: IntExpr, rhs: IntExpr) -> bool {
     lhs == rhs || lhs.simplify() == rhs.simplify() || lhs.egglog_equal(rhs)
 }
 
+/// Prove a sum of complementary extents constant without using tracing hints.
+/// Treat nonlinear subexpressions (e.g. a remainder) as independent atoms and
+/// cancel only identical atoms. Checked coefficients make overflow fail closed.
+pub(super) fn additive_constant(expr: IntExpr) -> Option<i64> {
+    use luminal::shape::Term;
+    fn collect(
+        terms: &[Term],
+        scale: i64,
+        constant: &mut i64,
+        atoms: &mut Vec<(IntExpr, i64)>,
+    ) -> Option<()> {
+        if let [Term::Num(value)] = terms {
+            *constant = constant.checked_add(scale.checked_mul(*value)?)?;
+            return Some(());
+        }
+        if matches!(terms.last(), Some(Term::Add | Term::Sub | Term::Mul)) {
+            let mut needed = 1;
+            let split = (0..terms.len() - 1).rev().find(|&index| {
+                needed += if matches!(terms[index], Term::Num(_) | Term::Var(_) | Term::Coord(_)) {
+                    -1
+                } else {
+                    1
+                };
+                needed == 0
+            })?;
+            // IntExpr stores the right operand first; the first stack pop is
+            // the left operand (relevant to subtraction).
+            let (left, right) = (&terms[split..terms.len() - 1], &terms[..split]);
+            match terms.last()? {
+                Term::Add | Term::Sub => {
+                    collect(left, scale, constant, atoms)?;
+                    let scale = if matches!(terms.last(), Some(Term::Sub)) {
+                        scale.checked_neg()?
+                    } else {
+                        scale
+                    };
+                    return collect(right, scale, constant, atoms);
+                }
+                Term::Mul => {
+                    if let [Term::Num(value)] = left {
+                        return collect(right, scale.checked_mul(*value)?, constant, atoms);
+                    }
+                    if let [Term::Num(value)] = right {
+                        return collect(left, scale.checked_mul(*value)?, constant, atoms);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let atom = IntExpr::new(terms.to_vec());
+        if let Some((_, coefficient)) = atoms.iter_mut().find(|(other, _)| *other == atom) {
+            *coefficient = coefficient.checked_add(scale)?;
+        } else {
+            atoms.push((atom, scale));
+        }
+        Some(())
+    }
+    let (mut constant, mut atoms) = (0, Vec::new());
+    collect(&expr.terms.read(), 1, &mut constant, &mut atoms)?;
+    atoms
+        .iter()
+        .all(|(_, coefficient)| *coefficient == 0)
+        .then_some(constant)
+}
+
 /// Normalize a potentially negative dimension index.
 pub(super) fn normalize_dim(dim: i64, ndim: usize) -> usize {
     if dim < 0 {
@@ -71,9 +136,45 @@ pub(super) fn normalize_dim(dim: i64, ndim: usize) -> usize {
 /// Normalize a possibly-negative slice bound against the axis extent.
 pub(super) fn normalize_slice_bound(bound: IntExpr, dim_size: IntExpr) -> IntExpr {
     match bound.as_num() {
-        Some(n) if n < 0 => (dim_size + IntExpr::from(n as i32)).simplify(),
-        _ => bound,
+        Some(n) if n < 0 => (dim_size + IntExpr::from(n)).simplify(),
+        Some(_) => bound,
+        None => (bound + bound.lt(0) * dim_size).simplify(),
     }
+}
+
+/// Record a view with an extent already proved by the exported graph. The
+/// generic slice frontend clamps endpoints again, losing correlations between
+/// a symbolic start and end even when their difference is a known constant.
+pub(super) fn axis_slice(
+    x: GraphTensor,
+    axis: usize,
+    start: IntExpr,
+    extent: IntExpr,
+) -> GraphTensor {
+    use luminal::graph::MapEntry;
+    let mut shape = x.dims();
+    shape[axis] = extent;
+    let rank = shape.len();
+    let entries: Vec<_> = shape
+        .iter()
+        .enumerate()
+        .map(|(i, size)| {
+            let coord = MapEntry::Coord {
+                from_end: rank - 1 - i,
+                extent: *size,
+            };
+            if i == axis && start != IntExpr::from(0) {
+                MapEntry::Add(Box::new(coord), Box::new(MapEntry::Lit(start)))
+            } else {
+                coord
+            }
+        })
+        .collect();
+    let id = x
+        .graph()
+        .logical
+        .view_op(&(x.id, x.dims()), &entries, shape.clone(), x.dtype);
+    GraphTensor::from_id(id, shape, x.graph_ref, x.dtype)
 }
 
 /// Right-align two tensors and expand size-1 axes (NumPy/torch broadcast).
@@ -214,6 +315,41 @@ pub(super) fn reshape_tensor(t: GraphTensor, target: &[IntExpr]) -> GraphTensor 
     }
     if target.is_empty() {
         return t.flatten().squeeze(0);
+    }
+    if target
+        .iter()
+        .chain(t.dims().iter())
+        .any(|dim| dim.to_usize().is_none())
+    {
+        let flat = t.flatten();
+        // Export's shape guards establish the reshape's element count. Record
+        // its logical row-major map directly: split_dims requires a narrower
+        // algebraic divisibility proof and rejects valid expressions such as
+        // (n + PythonMod(-n, 2)) / 2. No tracing value is used here.
+        use luminal::graph::MapEntry;
+        let mut address = MapEntry::Lit(0.into());
+        let mut stride = IntExpr::from(1);
+        for (from_end, dim) in target.iter().rev().enumerate() {
+            let coord = MapEntry::Coord {
+                from_end,
+                extent: *dim,
+            };
+            let term = if stride == IntExpr::from(1) {
+                coord
+            } else {
+                MapEntry::Mul(Box::new(coord), stride)
+            };
+            address = MapEntry::Add(Box::new(address), Box::new(term));
+            stride = super::dim_arith::product_of_dims([stride, *dim]);
+        }
+        let shape = target.to_vec();
+        let id = flat.graph().logical.view_op(
+            &(flat.id, flat.dims()),
+            &[address],
+            shape.clone(),
+            flat.dtype,
+        );
+        return GraphTensor::from_id(id, shape, flat.graph_ref, flat.dtype);
     }
     // Preserve the unchanged prefix. Flattening it and splitting it back
     // invents quotient/remainder expressions for axes that never moved,
