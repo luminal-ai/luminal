@@ -1,0 +1,234 @@
+"""A backend returns each graph Dynamo hands it as torch's
+``SerializableCallable``: the runtime's ``Compiled``. Its bytes are the whole
+program, and they load and run where the compiler cannot be imported, by the
+runtime's class (``Compiled.deserialize_compile_artifacts``) or through
+torch's ``aot_compile`` files. These run against whichever backend is
+selected.
+
+A graph is also compiled the way a host that traces programs itself does
+(vLLM, for one): the backend is called directly, outside Dynamo, on a graph
+Dynamo traced and on the fake tensors its placeholders carry.
+"""
+
+import importlib
+import subprocess
+import sys
+import textwrap
+
+import torch
+from backend_test_utils import luminal_backend, selected_backend
+from torch._dynamo.aot_compile_types import SerializableCallable
+from torch.fx.experimental.dynamic_spec import STATIC, ShapesSpec, ShapeVar, TensorSpec
+
+COMPILER = f"luminal_torch_{selected_backend()}_compiler"
+RUNTIME = f"luminal_torch_{selected_backend()}_runtime"
+FRONTEND = "luminal_torch_common"
+
+_TOLERANCE = {"atol": 1e-4, "rtol": 1e-4}
+_ROWS = (4, 24, 64)
+
+
+def _block(x, w1, b1, w2, b2):
+    hidden = torch.relu(torch.nn.functional.linear(x, w1, b1))
+    return torch.nn.functional.linear(hidden, w2, b2) + x
+
+
+def _weights(device):
+    gen = torch.Generator().manual_seed(0)
+    return [
+        (torch.randn(shape, generator=gen, device="cpu") / 4).to(device)
+        for shape in ((32, 16), (32,), (16, 32), (16,))
+    ]
+
+
+def _x(rows, device):
+    return torch.randn(
+        rows, 16, generator=torch.Generator().manual_seed(rows), device="cpu"
+    ).to(device)
+
+
+def _rows_spec():
+    rows = ShapeVar("rows", min=4, max=64, optimization_hint=24)
+    return ShapesSpec({"x": TensorSpec([rows, STATIC])})
+
+
+def _traced(device):
+    """A graph Dynamo traced, and the fakes its placeholders carry: what a
+    host that traces programs itself hands a compiler."""
+    traced = {}
+
+    def keep(gm, example_inputs):
+        traced["gm"] = gm
+        traced["fakes"] = [
+            node.meta["example_value"]
+            for node in gm.graph.nodes
+            if node.op == "placeholder"
+        ]
+        return gm.forward
+
+    fn = torch.compile(
+        _block, backend=keep, dynamic_shapes=_rows_spec(), fullgraph=True
+    )
+    with torch.no_grad():
+        fn(_x(24, device), *_weights(device))
+    return traced["gm"], traced["fakes"]
+
+
+def _arguments(fakes, rows, device):
+    """The real arguments of the traced graph at ``rows``: the size for its
+    symbolic integer placeholder, then the tensors in the order traced."""
+    tensors = iter([_x(rows, device), *_weights(device)])
+    return [rows if isinstance(f, torch.SymInt) else next(tensors) for f in fakes]
+
+
+def _run_without_compiler(tmp_path, data, calls, load):
+    """Load ``data`` in a process where the compiler and the shared frontend
+    cannot be imported, and check each call in ``calls`` against its
+    expected output. ``load`` is ``compiled`` (the runtime's class) or
+    ``aot`` (``torch.compiler.load_compiled_function``)."""
+    program = tmp_path / "program.bin"
+    program.write_bytes(data)
+    torch.save(calls, tmp_path / "calls.pt")
+    script = textwrap.dedent(
+        """
+        import importlib, importlib.abc, importlib.metadata as metadata, sys
+
+        program_path, calls_path, device, runtime, load, *blocked = sys.argv[1:]
+
+        class Refuse(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name.split(".")[0] in blocked:
+                    raise ImportError(f"{name} is not installed in this process")
+
+        sys.meta_path.insert(0, Refuse())
+        installed_entry_points = metadata.entry_points
+
+        def entry_points(**params):
+            return metadata.EntryPoints(
+                entry
+                for entry in installed_entry_points(**params)
+                if entry.module.split(".")[0] not in blocked
+            )
+
+        metadata.entry_points = entry_points
+
+        import torch
+
+        torch.set_float32_matmul_precision("highest")
+        with open(program_path, "rb") as file:
+            if load == "compiled":
+                compiled = importlib.import_module(runtime).Compiled
+                program = compiled.deserialize_compile_artifacts(file.read())
+                assert type(program) is compiled, type(program)
+            else:
+                program = torch.compiler.load_compiled_function(
+                    file, f_globals={"torch": torch}
+                )
+        # The tests compile inside the fixture's ``torch.device`` mode, and an
+        # aot_compile'd function guards on the function modes it compiled
+        # under: it is called under the same one.
+        with torch.no_grad(), torch.device(device):
+            for args, expected in torch.load(calls_path):
+                args = [a.to(device) if torch.is_tensor(a) else a for a in args]
+                out = program(*args)
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                torch.testing.assert_close(out.cpu(), expected, atol=1e-4, rtol=1e-4)
+        loaded = sorted(name for name in sys.modules if name.startswith("luminal"))
+        assert all(name.startswith(runtime) for name in loaded), loaded
+        print("ran", len(torch.load(calls_path)), "calls")
+        """
+    )
+    device = "cuda" if selected_backend() == "cuda_lite" else "cpu"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(program),
+            str(tmp_path / "calls.pt"),
+            device,
+            RUNTIME,
+            load,
+            COMPILER,
+            FRONTEND,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert f"ran {len(calls)} calls" in result.stdout, result.stdout
+
+
+def test_torch_compile_returns_a_serializable_callable(device):
+    """What a backend returns to Dynamo is a ``SerializableCallable`` of the
+    runtime's class, and calls through ``torch.compile`` run it."""
+    returned = []
+
+    def backend(gm, example_inputs):
+        returned.append(luminal_backend(gm, example_inputs))
+        return returned[-1]
+
+    fn = torch.compile(
+        _block, backend=backend, dynamic_shapes=_rows_spec(), fullgraph=True
+    )
+    with torch.no_grad():
+        for rows in _ROWS:
+            args = (_x(rows, device), *_weights(device))
+            torch.testing.assert_close(fn(*args), _block(*args), **_TOLERANCE)
+    (compiled,) = returned
+    assert isinstance(compiled, SerializableCallable)
+    assert type(compiled) is importlib.import_module(RUNTIME).Compiled
+
+
+def test_a_graph_traced_elsewhere_compiles_from_its_fakes(device):
+    """A host that traces programs itself calls the backend directly, outside
+    Dynamo, on the traced graph and the fakes its placeholders carry. The
+    dimension keeps the range the trace gave it."""
+    gm, fakes = _traced(device)
+    compiled = importlib.import_module(COMPILER).Compiler()(gm, fakes)
+    with torch.no_grad():
+        for rows in _ROWS:
+            out = compiled(*_arguments(fakes, rows, device))
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            expected = _block(_x(rows, device), *_weights(device))
+            torch.testing.assert_close(out, expected, **_TOLERANCE)
+
+
+def test_its_bytes_run_where_the_compiler_cannot_be_imported(device, tmp_path):
+    gm, fakes = _traced(device)
+    compiled = importlib.import_module(COMPILER).Compiler()(gm, fakes)
+    data = type(compiled).serialize_compile_artifacts(compiled)
+    calls = [
+        (
+            [
+                a.cpu() if torch.is_tensor(a) else a
+                for a in _arguments(fakes, rows, device)
+            ],
+            _block(_x(rows, device), *_weights(device)).cpu(),
+        )
+        for rows in _ROWS
+    ]
+    _run_without_compiler(tmp_path, data, calls, "compiled")
+
+
+def test_an_aot_compiled_file_runs_where_the_compiler_cannot_be_imported(
+    device, tmp_path
+):
+    """``aot_compile`` saves the backend's result by its own class, so the
+    saved file needs the runtime and nothing else."""
+    compiled = torch.compile(_block, backend=luminal_backend, fullgraph=True)
+    example = _x(24, device)
+    torch._dynamo.mark_dynamic(example, 0, min=4, max=64)
+    with torch.no_grad():
+        aot = compiled.aot_compile(((example, *_weights(device)), {}))
+    path = tmp_path / "aot.pt"
+    aot.save_compiled_function(str(path))
+    calls = [
+        (
+            [_x(rows, "cpu"), *(w.cpu() for w in _weights(device))],
+            _block(_x(rows, device), *_weights(device)).cpu(),
+        )
+        for rows in _ROWS
+    ]
+    _run_without_compiler(tmp_path, path.read_bytes(), calls, "aot")

@@ -16,16 +16,20 @@ from functools import partial
 
 import torch
 from luminal_torch_common import logs
-from luminal_torch_common.aot_graph import prepare_local_graph, refuse_collectives
+from luminal_torch_common.aot_graph import (
+    compiling_serializable,
+    prepare_local_graph,
+    refuse_collectives,
+)
 from luminal_torch_common.dimensions import profile_value
 from luminal_torch_common.graph_prep import _aot_decomposition_table
-from luminal_torch_reference_runtime import Code
+from luminal_torch_reference_runtime import Code, Compiled
 from torch._dynamo.backends.common import aot_autograd
 
 from . import _luminal
 from .backend import _compile_local_graph
 
-__all__ = ["Code", "ReferenceAOTBackend"]
+__all__ = ["Code", "Compiled", "ReferenceAOTBackend"]
 
 
 def _stand_in(value: torch.Tensor) -> torch.Tensor:
@@ -116,6 +120,10 @@ class ReferenceAOTBackend:
     inference. No local computation falls back to eager PyTorch, and a graph
     that contains collective operations is refused. Each compiled graph
     logs one line under ``TORCH_LOGS=luminal`` (``logs.compiled_graph``).
+
+    Each Dynamo graph comes back as the runtime's ``Compiled``, torch's
+    ``SerializableCallable``: its bytes load wherever the runtime package
+    imports, without this compiler.
     """
 
     # The decomposition table AOTAutograd applies while it traces: the
@@ -158,7 +166,10 @@ class ReferenceAOTBackend:
         )
 
     def __call__(self, gm, example_inputs):
-        return self._backend(gm, example_inputs)
+        # Compiled as torch's ``aot_compile`` compiles, so that every graph
+        # this backend returns can be saved; see ``Compiled``.
+        with compiling_serializable():
+            return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):
         refuse_collectives(gm, phase, "luminal_torch_reference_compiler")

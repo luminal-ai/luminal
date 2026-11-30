@@ -24,6 +24,46 @@ loading native extensions.
 
 For AOTAutograd details, see [reference/README.md](reference/README.md).
 
+## Dynamic dimensions
+
+A dimension's range, and the size search profiles it at, are stated with
+PyTorch's own API. `torch.compile` takes a `ShapesSpec`:
+
+```python
+from torch.fx.experimental.dynamic_spec import STATIC, ShapesSpec, ShapeVar, TensorSpec
+
+tokens = ShapeVar("tokens", min=1, max=4096, optimization_hint=512)
+compiled = torch.compile(
+    model, backend=Compiler(), fullgraph=True,
+    dynamic_shapes=ShapesSpec({"x": TensorSpec([tokens, STATIC])}),
+)
+```
+
+`torch._dynamo.mark_dynamic(x, 0, min=1, max=4096, hint_override=512)` states
+the same on an example input; `aot_compile` takes only this form (in PyTorch
+2.14 it ignores `dynamic_shapes`). The compiled graph runs at any size in the
+range and refuses a size outside it. Search times its candidates at the hint
+(PyTorch's `optimization_hint`), else at the traced size, else at the smallest
+size in the range from 2 up, so the hint should be the size the program
+mostly runs at.
+
+## Saving a compiled graph
+
+The `Compiler` returns each graph Dynamo hands it as PyTorch's
+`SerializableCallable`, the runtime package's `Compiled`:
+`Compiled.serialize_compile_artifacts(compiled)` is its bytes, and
+`Compiled.deserialize_compile_artifacts(data)` loads them where only the
+runtime package (`luminal_torch_reference_runtime` or
+`luminal_torch_cuda_lite_runtime`) is installed. `aot_compile` and
+`save_compiled_function` save the same way. A host that traces programs
+itself can call the `Compiler` directly on a traced graph and the fake tensors
+its placeholders carry.
+
+Each compile runs under the settings PyTorch's `aot_compile` uses, with
+PyTorch's compile cache key tag made unique to that compile: PyTorch's on-disk
+AOTAutograd cache keys a graph without naming the compiler, its build or its
+options, so it never serves a Luminal compile a program another compile made.
+
 ## Logs
 
 Luminal logs through PyTorch's own switch, `TORCH_LOGS`, and every backend

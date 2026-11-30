@@ -1,53 +1,32 @@
-"""PyTorch dimension bounds and profiling values."""
-
-import sys
+"""The size a compile profiles each symbolic dimension at."""
 
 import torch
+from torch.fx.experimental.symbolic_shapes import optimization_hint
 
-
-def _safe_int_bound(value):
-    """Coerce a sympy/symbolic-shape range bound to a finite int, or None.
-
-    Range bounds returned by ShapeEnv can be sympy `Infinity` / `-Infinity`
-    (as well as the internal `int_oo` sentinel), which both raise on `int(...)`.
-    Treat anything non-finite — and anything that simply doesn't coerce — as
-    "no bound."
-    """
-    if value is None:
-        return None
-    # Stringify is robust against the various sentinel types: sympy.Infinity,
-    # torch.utils._sympy.numbers.IntInfinity, etc. all stringify to "oo"/"-oo".
-    s = str(value)
-    if "oo" in s or "inf" in s.lower():
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError, AttributeError):
-        return None
-
-
-def bounds(env, symbol):
-    vr = env.var_to_range[symbol]
-    lo, hi = _safe_int_bound(vr.lower), _safe_int_bound(vr.upper)
-    return max(0, lo or 0), min(
-        sys.maxsize - 1, hi
-    ) if hi is not None else sys.maxsize - 1
+# The size of a dimension that has no hint, before torch clamps it into the
+# dimension's range: the smallest size torch does not specialize.
+_NO_HINT = 2
 
 
 def profile_value(value):
-    """Choose concrete profiling storage without specializing symbolic metadata."""
+    """The concrete size search profiles ``value`` at: torch's optimization
+    hint for it.
+
+    That is the size the user stated for the dimension, through
+    ``ShapeVar(..., optimization_hint=)`` or ``torch._dynamo.mark_dynamic(...,
+    hint_override=)``, or else the size the traced example had. A dimension
+    with neither is profiled at the smallest size in its range from 2 up.
+    Search times its candidate plans at this size, so a stated hint should
+    be the size the program mostly runs at.
+
+    A size computed from tensor data (an unbacked symbol that is not an
+    input) has no size to profile at, and is refused. Symbolic metadata is
+    never specialized: only the profiling storage is concrete.
+    """
     if not isinstance(value, torch.SymInt):
         return value
-    if value.node.hint is not None:
-        return value.node.hint
     env = value.node.shape_env
-    substitutions = {}
     for symbol in value.node.expr.free_symbols:
-        # Only input-backed unbacked symbols from ShapesSpec are supported.
         if symbol not in env.unbacked_inputs and symbol not in env.backed_var_to_val:
             raise TypeError(f"data-dependent dimension {symbol} has no profiling input")
-        lo, hi = bounds(env, symbol)
-        substitutions[symbol] = env.var_to_hint_override.get(
-            symbol, env.backed_var_to_val.get(symbol, min(hi, max(lo, 2)))
-        )
-    return int(value.node.expr.subs(substitutions))
+    return optimization_hint(value, fallback=_NO_HINT)

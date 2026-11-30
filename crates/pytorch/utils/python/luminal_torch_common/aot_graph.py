@@ -28,7 +28,9 @@ Collective operations are refused by name: a program that communicates must be
 split by the application so that each compiled graph is collective-free.
 """
 
+import contextlib
 import json
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,6 +43,49 @@ from .graph_prep import (
     _lower_sym_sum,
     private_graph_copy,
 )
+
+
+@contextlib.contextmanager
+def compiling_serializable():
+    """The settings a backend compiles a Dynamo graph under, so that what
+    AOTAutograd builds can be saved and is this compile's own.
+
+    The AOTAutograd settings are those torch's ``aot_compile`` sets around
+    its backend call. AOTAutograd then takes its cache path for a backend
+    that is not Inductor (``force_autograd_cache``), bundles the compiled
+    graphs into the cache entry (``bundled_autograd_cache``), compiles the
+    backward together with the forward (``force_non_lazy_backward_lowering``),
+    keys a graph it cannot key by a random key
+    (``bypass_autograd_cache_key``), and raises rather than build a graph it
+    cannot save (``strict_autograd_cache``). The result has the
+    ``serialize`` method torch's ``BundledAOTAutogradSerializableCallable``
+    saves through.
+
+    That cache path also looks the graph up in torch's on-disk compile
+    cache, and stores the entry there, under a key made of the graph, its
+    inputs and torch's own settings: nothing in it names the compiler, its
+    build, its options or the device it compiled for. So the cache key tag
+    (``torch.compiler.config.cache_key_tag``, which every torch compile
+    cache key includes) is made unique to this compile. A lookup then never
+    finds a program another compile made, with another Luminal build, other
+    options or another backend, and nothing this compile stores is found by
+    any other. The entry is still written to torch's cache directory, as
+    torch's own serializable compiles write theirs."""
+    tag = torch.compiler.config.cache_key_tag
+    own = f"luminal-compile-{uuid.uuid4().hex}"
+    with (
+        torch._functorch.config.patch(
+            {
+                "strict_autograd_cache": True,
+                "bypass_autograd_cache_key": True,
+                "bundled_autograd_cache": True,
+                "force_non_lazy_backward_lowering": True,
+                "force_autograd_cache": True,
+            }
+        ),
+        torch.compiler.config.patch(cache_key_tag=f"{tag}|{own}" if tag else own),
+    ):
+        yield
 
 
 def _collective(node):
