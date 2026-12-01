@@ -51,15 +51,19 @@ def compiling_serializable():
     AOTAutograd builds can be saved and is this compile's own.
 
     The AOTAutograd settings are those torch's ``aot_compile`` sets around
-    its backend call. AOTAutograd then takes its cache path for a backend
-    that is not Inductor (``force_autograd_cache``), bundles the compiled
-    graphs into the cache entry (``bundled_autograd_cache``), compiles the
-    backward together with the forward (``force_non_lazy_backward_lowering``),
-    keys a graph it cannot key by a random key
-    (``bypass_autograd_cache_key``), and raises rather than build a graph it
-    cannot save (``strict_autograd_cache``). The result has the
-    ``serialize`` method torch's ``BundledAOTAutogradSerializableCallable``
-    saves through.
+    its backend call, but one. AOTAutograd takes its cache path for a
+    backend that is not Inductor (``force_autograd_cache``), bundles the
+    compiled graphs into the cache entry (``bundled_autograd_cache``), keys
+    a graph it cannot key by a random key (``bypass_autograd_cache_key``),
+    and raises rather than build a graph it cannot save
+    (``strict_autograd_cache``). The result has the ``serialize`` method
+    torch's ``BundledAOTAutogradSerializableCallable`` saves through.
+
+    The one left out compiles a training graph's backward with its forward
+    (``force_non_lazy_backward_lowering``): a forward-only call would then
+    compile a backward it never runs, and fail on any operation whose
+    backward does not translate. ``aot_compile`` sets it itself, so a
+    training graph saves through ``aot_compile`` and not otherwise.
 
     That cache path also looks the graph up in torch's on-disk compile
     cache, and stores the entry there, under a key made of the graph, its
@@ -79,7 +83,6 @@ def compiling_serializable():
                 "strict_autograd_cache": True,
                 "bypass_autograd_cache_key": True,
                 "bundled_autograd_cache": True,
-                "force_non_lazy_backward_lowering": True,
                 "force_autograd_cache": True,
             }
         ),

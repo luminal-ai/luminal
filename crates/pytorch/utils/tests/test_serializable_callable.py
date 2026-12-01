@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 import torch
 from backend_test_utils import luminal_backend, selected_backend
 from torch._dynamo.aot_compile_types import SerializableCallable
@@ -232,3 +233,25 @@ def test_an_aot_compiled_file_runs_where_the_compiler_cannot_be_imported(
         for rows in _ROWS
     ]
     _run_without_compiler(tmp_path, path.read_bytes(), calls, "aot")
+
+
+def test_a_training_graph_from_torch_compile_refuses_to_save(device):
+    """``torch.compile`` compiles a training graph's backward when it first
+    runs, and AOTAutograd saves a graph only with both, so saving one is
+    refused by name. ``aot_compile`` compiles the backward with the forward
+    and saves it (``test_aot_compile``'s training round trip)."""
+    returned = []
+
+    def backend(gm, example_inputs):
+        returned.append(luminal_backend(gm, example_inputs))
+        return returned[-1]
+
+    w = torch.randn(16, 8, device=device, requires_grad=True)
+    fn = torch.compile(
+        lambda x: torch.relu(x @ w).sum(), backend=backend, fullgraph=True
+    )
+    fn(torch.randn(4, 16, device=device)).backward()
+    assert w.grad is not None
+    (compiled,) = returned
+    with pytest.raises(RuntimeError, match="no saved form"):
+        type(compiled).serialize_compile_artifacts(compiled)

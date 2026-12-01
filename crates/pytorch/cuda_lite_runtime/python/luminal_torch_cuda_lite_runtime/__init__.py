@@ -41,6 +41,22 @@ class Compiled(BundledAOTAutogradSerializableCallable):
     # is that callable, and a saved program keeps this class.
     serialize = None
 
+    @classmethod
+    def serialize_compile_artifacts(cls, fn: "Compiled") -> bytes:
+        """The bytes of ``fn``: AOTAutograd's saved form of the graph.
+
+        A training graph ``torch.compile`` compiled has none: AOTAutograd
+        compiles its backward when the backward first runs, and saves a
+        graph only with both. ``aot_compile`` compiles the backward with the
+        forward, and saves it."""
+        if getattr(fn.compiled_fn, "serialize", None) is None:
+            raise RuntimeError(
+                "this compiled graph has no saved form: a training graph's backward "
+                "is compiled when it first runs, and torch.compile does not save it; "
+                "aot_compile compiles it with the forward and saves it"
+            )
+        return super().serialize_compile_artifacts(fn)
+
 
 # Raised for a tensor the backend cannot bind in place: one that does not
 # start at its storage's base, or two that share storage while one is

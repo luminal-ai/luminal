@@ -57,7 +57,9 @@ runtime package (`luminal_torch_reference_runtime` or
 `luminal_torch_cuda_lite_runtime`) is installed. `aot_compile` and
 `save_compiled_function` save the same way. A host that traces programs
 itself can call the `Compiler` directly on a traced graph and the fake tensors
-its placeholders carry.
+its placeholders carry. A training graph saves only through `aot_compile`:
+`torch.compile` compiles its backward when the backward first runs, and
+`Compiled` refuses to save it.
 
 Each compile runs under the settings PyTorch's `aot_compile` uses, with
 PyTorch's compile cache key tag made unique to that compile: PyTorch's on-disk
