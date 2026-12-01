@@ -49,6 +49,33 @@ def test_a_scatter_by_an_index_argument_aot_compiles(device):
     _check(aot, device)
 
 
+def test_a_scatter_by_an_index_argument_profiles_at_the_traced_size(device):
+    """A stated hint other than the traced size does not change what the
+    search runs on: the call's own indices, at the call's own size."""
+    from torch.fx.experimental.dynamic_spec import (
+        STATIC,
+        ShapesSpec,
+        ShapeVar,
+        TensorSpec,
+    )
+
+    tokens = ShapeVar("tokens", min=2, max=8, optimization_hint=5)
+    spec = ShapesSpec(
+        {
+            "x": TensorSpec([tokens, STATIC]),
+            "slots": TensorSpec([tokens]),
+            "cache": TensorSpec([STATIC, STATIC]),
+            "w": TensorSpec([STATIC, STATIC]),
+        }
+    )
+    _check(
+        torch.compile(
+            _write_rows, backend=luminal_backend, dynamic_shapes=spec, fullgraph=True
+        ),
+        device,
+    )
+
+
 @pytest.mark.skipif(
     selected_backend() != "reference",
     reason="the reference compiler profiles on stand-in data; CUDA's search binds shapes only",

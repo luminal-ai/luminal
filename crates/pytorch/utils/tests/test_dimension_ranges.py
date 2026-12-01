@@ -8,7 +8,7 @@ dimension table is that range, and a call outside it is refused.
 import pytest
 import torch
 from backend_test_utils import compiled_graphs, luminal_backend
-from luminal_torch_common.dimensions import profile_value
+from luminal_torch_common.dimensions import profile_value, traced_sizes
 from torch._dynamo.source import LocalSource
 from torch.fx.experimental.dynamic_spec import STATIC, ShapesSpec, ShapeVar, TensorSpec
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -104,3 +104,14 @@ def test_a_size_computed_from_data_has_no_profiling_size():
     env = ShapeEnv()
     with pytest.raises(TypeError, match="data-dependent dimension"):
         profile_value(env.create_unbacked_symint())
+
+
+def test_a_traced_call_is_the_profiling_size_whatever_the_hint():
+    """Search runs on the call the graph was traced with, at its sizes; a
+    stated hint is the profiling size only for a graph compiled without a
+    call."""
+    rows = _spec_symbol(min=8, max=32, optimization_hint=20)
+    with traced_sizes({rows.node.expr: 12}):
+        assert profile_value(rows) == 12
+        assert profile_value(rows * 2 + 1) == 25
+    assert profile_value(rows) == 20

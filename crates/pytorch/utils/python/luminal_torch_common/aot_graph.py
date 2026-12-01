@@ -39,6 +39,7 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from .dimensions import sizes_of_call, traced_sizes
 from .graph_prep import (
     _drop_dead_data_dependent_ops,
     _lower_sym_sum,
@@ -99,16 +100,18 @@ _CALL_VALUES: contextvars.ContextVar = contextvars.ContextVar(
 
 
 @contextlib.contextmanager
-def compiling_call(example_inputs):
-    """Keep the values Dynamo hands a backend for the length of its compile,
-    for ``call_values``.
+def compiling_call(gm, example_inputs):
+    """Compile Dynamo's graph ``gm`` against the call it was traced with:
+    its values (``call_values``) and the size of each dimension in it
+    (``dimensions.profile_value``), for the length of the compile.
 
     Dynamo calls a backend with the real values it traced the graph with
     (in ``torch.compile`` and ``aot_compile`` alike); AOTAutograd then hands
     each AOT graph fakes. Nothing is kept past the compile."""
     token = _CALL_VALUES.set(list(example_inputs))
     try:
-        yield
+        with traced_sizes(sizes_of_call(gm, example_inputs)):
+            yield
     finally:
         _CALL_VALUES.reset(token)
 

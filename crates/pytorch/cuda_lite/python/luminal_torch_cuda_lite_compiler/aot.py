@@ -21,6 +21,7 @@ from functools import partial
 import torch
 from luminal_torch_common import logs
 from luminal_torch_common.aot_graph import (
+    compiling_call,
     compiling_serializable,
     prepare_local_graph,
     refuse_collectives,
@@ -228,7 +229,8 @@ class CudaAOTBackend:
     def __call__(self, gm, example_inputs):
         # Compiled as torch's ``aot_compile`` compiles, so that every graph
         # this backend returns can be saved; see ``Compiled``.
-        with compiling_serializable():
+        # Search profiles at the sizes the call was traced with.
+        with compiling_serializable(), compiling_call(gm, example_inputs):
             return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):

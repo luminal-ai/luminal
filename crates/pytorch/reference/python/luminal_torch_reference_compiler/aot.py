@@ -224,7 +224,7 @@ class ReferenceAOTBackend:
         # this backend returns can be saved; see ``Compiled``.
         # The call's own values are the data the search runs candidates on
         # (``_stand_in``).
-        with compiling_serializable(), compiling_call(example_inputs):
+        with compiling_serializable(), compiling_call(gm, example_inputs):
             return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):

@@ -42,10 +42,14 @@ compiled = torch.compile(
 `torch._dynamo.mark_dynamic(x, 0, min=1, max=4096, hint_override=512)` states
 the same on an example input; `aot_compile` takes only this form (in PyTorch
 2.14 it ignores `dynamic_shapes`). The compiled graph runs at any size in the
-range and refuses a size outside it. Search times its candidates at the hint
-(PyTorch's `optimization_hint`), else at the traced size, else at the smallest
-size in the range from 2 up, so the hint should be the size the program
-mostly runs at.
+range and refuses a size outside it.
+
+Search runs every candidate plan on the call the graph was traced with: at
+its sizes, on its values. A stated hint (`optimization_hint`,
+`hint_override`; PyTorch's `optimization_hint`) is the profiling size only
+for a graph compiled without a call, from fake tensors; there the reference
+compiler also makes the data up (zeros for integers), which a program that
+scatters by an index argument refuses.
 
 ## Saving a compiled graph
 
