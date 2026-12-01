@@ -52,8 +52,10 @@ class Compiled(BundledAOTAutogradSerializableCallable):
         if getattr(fn.compiled_fn, "serialize", None) is None:
             raise RuntimeError(
                 "this compiled graph has no saved form: a training graph's backward "
-                "is compiled when it first runs, and torch.compile does not save it; "
-                "aot_compile compiles it with the forward and saves it"
+                "is compiled when it first runs, and torch.compile does not save it "
+                "(aot_compile compiles it with the forward and saves it); and torch "
+                "cannot save a graph called with tensor subclasses (DTensor), whose "
+                "metadata does not pickle"
             )
         return super().serialize_compile_artifacts(fn)
 

@@ -20,6 +20,66 @@ use pyo3::types::PyList;
 use crate::buffers;
 use crate::code::Code;
 
+use std::sync::Arc;
+
+use luminal::collective::{AllGatherSpec, AllGatherTransport, TensorSignature};
+use pyo3::types::PyBytes;
+
+/// One of the caller's process groups as the transport of a program's
+/// AllGathers: each exchange is PyTorch's own collective on that group
+/// (`luminal_torch_reference_runtime._collectives`).
+struct TorchGroup {
+    name: String,
+    size: usize,
+}
+
+impl TorchGroup {
+    fn new(py: Python<'_>, name: &str) -> PyResult<Self> {
+        let size = py
+            .import("luminal_torch_reference_runtime._collectives")?
+            .call_method1("size", (name,))?
+            .extract()?;
+        Ok(Self {
+            name: name.to_string(),
+            size,
+        })
+    }
+}
+
+impl AllGatherTransport for TorchGroup {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn all_gather(
+        &self,
+        _spec: &AllGatherSpec,
+        _signature: &TensorSignature,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        Python::attach(|py| -> PyResult<Vec<u8>> {
+            let gathered = py
+                .import("luminal_torch_reference_runtime._collectives")?
+                .call_method1(
+                    "all_gather",
+                    (&self.name, PyBytes::new(py, input), self.size),
+                )?;
+            Ok(gathered.cast::<PyBytes>()?.as_bytes().to_vec())
+        })
+        .map_err(|error| anyhow!("all_gather on process group {:?}: {error}", self.name))
+    }
+}
+
+/// Run `run` with each group of `groups` bound to its transport.
+fn bound<R>(groups: &[(String, Arc<dyn AllGatherTransport>)], run: impl FnOnce() -> R) -> R {
+    match groups.split_first() {
+        None => run(),
+        Some(((name, transport), rest)) => {
+            luminal::collective::with_group(name.clone(), transport.clone(), || bound(rest, run))
+        }
+    }
+}
+
 /// One code object, ready to be called. It is handed between threads, and
 /// one call uses it at a time.
 pub struct Executable {
@@ -146,11 +206,22 @@ impl Executable {
             // releases it around its own kernels and Inductor around its
             // compiled code: other Python threads run meanwhile. This call
             // still holds the executable, so a second call to it waits.
+            // Each process group the program's collectives name is the
+            // caller's own, bound for the length of the run.
+            let groups = code
+                .collective_groups
+                .iter()
+                .map(|name| -> PyResult<(String, Arc<dyn AllGatherTransport>)> {
+                    Ok((name.clone(), Arc::new(TorchGroup::new(py, name)?)))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
             py.detach(|| {
-                luminal_reference::search::with_interrupt_check(
-                    || Python::attach(|py| py.check_signals().map_err(anyhow::Error::from)),
-                    || runtime.execute(),
-                )
+                bound(&groups, || {
+                    luminal_reference::search::with_interrupt_check(
+                        || Python::attach(|py| py.check_signals().map_err(anyhow::Error::from)),
+                        || runtime.execute(),
+                    )
+                })
             })
             .map_err(to_py)?;
             for (row, dtype) in code.rows.iter().zip(row_dtypes.iter()) {

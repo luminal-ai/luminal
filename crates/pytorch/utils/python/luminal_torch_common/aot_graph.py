@@ -24,8 +24,10 @@ through the same two steps here before its native runtime sees it.
    and where each output leaf comes from are all read off the serialized
    graph in Rust; nothing is classified here.
 
-Collective operations are refused by name: a program that communicates must be
-split by the application so that each compiled graph is collective-free.
+A graph's collectives (``torch.ops._c10d_functional``) are part of its
+program: the translator lowers them, and each process group they name is
+resolved here into its size and this rank's index in it
+(``collective_groups``).
 """
 
 import contextlib
@@ -49,10 +51,27 @@ from .graph_prep import (
 )
 
 
+def saveable(example_inputs) -> bool:
+    """Whether torch can save a Dynamo graph called with ``example_inputs``.
+
+    AOTAutograd's saved entry holds what it learned of each input. For a
+    tensor subclass (DTensor, for one) that includes the subclass's own
+    metadata (a DTensor's device mesh), which does not pickle, so a graph
+    called with one cannot be saved."""
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    return not any(
+        isinstance(value, torch.Tensor) and is_traceable_wrapper_subclass(value)
+        for value in example_inputs
+    )
+
+
 @contextlib.contextmanager
-def compiling_serializable():
+def compiling_serializable(saveable: bool = True):
     """The settings a backend compiles a Dynamo graph under, so that what
-    AOTAutograd builds can be saved and is this compile's own.
+    AOTAutograd builds can be saved and is this compile's own. A graph torch
+    cannot save (``saveable``) compiles under torch's own settings, and
+    asking to save it is refused by name.
 
     The AOTAutograd settings are those torch's ``aot_compile`` sets around
     its backend call, but one. AOTAutograd takes its cache path for a
@@ -96,6 +115,9 @@ def compiling_serializable():
     # another draws the same key, and the cache then hands a compile the
     # program another one saved (LUM-1855). The compile draws from fresh
     # entropy; the caller's generator is left as it was.
+    if not saveable:
+        yield
+        return
     caller_random = random.getstate()
     random.seed(os.urandom(32))
     with (
@@ -206,13 +228,41 @@ def _collective(node):
     return node.op == "call_function" and "c10d" in str(node.target)
 
 
+def collective_groups(gm) -> dict:
+    """Each process group a collective of ``gm`` names, by the name torch
+    gives it (the collective's ``group_name``): this rank's index in the
+    group and the group's size. The program communicates on these groups,
+    and the translator reads them to lower each collective."""
+    import torch.distributed as dist
+
+    groups = {}
+    for node in gm.graph.nodes:
+        if not _collective(node):
+            continue
+        schema = getattr(node.target, "_schema", None)
+        names = [argument.name for argument in schema.arguments] if schema else []
+        arguments = dict(zip(names, node.args))
+        arguments.update(node.kwargs)
+        name = arguments.get("group_name")
+        if not isinstance(name, str) or name in groups:
+            continue
+        from torch.distributed.distributed_c10d import _resolve_process_group
+
+        group = _resolve_process_group(name)
+        groups[name] = {
+            "rank": dist.get_rank(group),
+            "size": dist.get_world_size(group),
+        }
+    return groups
+
+
 def refuse_collectives(gm, phase, backend):
     found = sorted({str(n.target) for n in gm.graph.nodes if _collective(n)})
     if found:
         raise RuntimeError(
-            f"{backend} does not compile collective operations; the "
-            f"{phase} graph contains {', '.join(found)}. Split the program at "
-            "its collectives so that each compiled graph is collective-free."
+            f"{backend} does not run collective operations yet (LUM-902); the "
+            f"{phase} graph contains {', '.join(found)}. The reference backend "
+            "runs them."
         )
 
 
@@ -497,6 +547,7 @@ def _placeholder_argument(node: torch.fx.Node, value: Any) -> Any:
     """
     from torch.export.graph_signature import (
         ConstantArgument,
+        CustomObjArgument,
         SymBoolArgument,
         SymFloatArgument,
         SymIntArgument,
@@ -511,7 +562,19 @@ def _placeholder_argument(node: torch.fx.Node, value: Any) -> Any:
         return SymFloatArgument(name=node.name)
     if isinstance(value, torch.SymBool):
         return SymBoolArgument(name=node.name)
-    if node.users:
+    if _is_script_object(value):
+        # A script object (a DTensor program's process group, for one) is
+        # named, so an output that returns it forwards it.
+        if any(user.op != "output" for user in node.users):
+            raise TypeError(
+                f"AOT graph input {node.name!r} is a script object the graph reads; "
+                "opaque values may only pass through"
+            )
+        return CustomObjArgument(name=node.name, class_fqn=_script_class(value))
+    # Returning the object is passing it through (a DTensor program's AOT
+    # forward saves its process-group objects for the backward); any other
+    # use reads it.
+    if any(user.op != "output" for user in node.users):
         raise TypeError(
             f"AOT graph input {node.name!r} is a {type(value).__name__} that the "
             "graph reads; AOT compilation requires tensor inputs, and opaque "
@@ -564,10 +627,24 @@ def _box_plain_scalar_leaves(gm, placeholders) -> tuple:
     return tuple(boxed)
 
 
+def _is_script_object(value: Any) -> bool:
+    """Whether ``value`` is a TorchScript object or AOTAutograd's fake of one."""
+    from torch._library.fake_class_registry import FakeScriptObject
+
+    return isinstance(value, (FakeScriptObject, torch.ScriptObject))
+
+
+def _script_class(value: Any) -> str:
+    return getattr(value, "script_class_name", None) or str(
+        value._type().qualified_name()
+    )
+
+
 def _symbol_argument(leaf: Any) -> Any:
     """The graph-signature argument describing one placeholder or output leaf."""
     from torch.export.graph_signature import (
         ConstantArgument,
+        CustomObjArgument,
         SymBoolArgument,
         SymFloatArgument,
         SymIntArgument,
@@ -577,6 +654,8 @@ def _symbol_argument(leaf: Any) -> Any:
     if not isinstance(leaf, torch.fx.Node):
         return ConstantArgument(name="", value=leaf)
     value = _value(leaf)
+    if _is_script_object(value):
+        return CustomObjArgument(name=leaf.name, class_fqn=_script_class(value))
     if isinstance(value, torch.SymInt):
         return SymIntArgument(name=leaf.name)
     if isinstance(value, torch.SymFloat):
@@ -590,6 +669,7 @@ def _argument_json(arg: Any) -> dict:
     """One signature argument in the PT2 spelling."""
     from torch.export.graph_signature import (
         ConstantArgument,
+        CustomObjArgument,
         SymBoolArgument,
         SymFloatArgument,
         SymIntArgument,
@@ -604,6 +684,8 @@ def _argument_json(arg: Any) -> dict:
         return {"as_sym_float": {"as_name": arg.name}}
     if isinstance(arg, SymBoolArgument):
         return {"as_sym_bool": {"as_name": arg.name}}
+    if isinstance(arg, CustomObjArgument):
+        return {"as_custom_obj": {"name": arg.name, "class_fqn": arg.class_fqn}}
     if isinstance(arg, ConstantArgument):
         value = arg.value
         if value is None:
@@ -684,6 +766,16 @@ def _graph_json(gm: torch.fx.GraphModule, signature: Any) -> dict:
                         )
                     )
                 )
+            elif node.op == "placeholder" and _is_script_object(value):
+                # A script object passed through (a DTensor program's
+                # process group): named, as torch writes a custom object.
+                state.inputs.append(
+                    serde.Argument.create(
+                        as_custom_obj=serde.CustomObjArgument(
+                            name=node.name, class_fqn=_script_class(value)
+                        )
+                    )
+                )
             elif node.op == "placeholder" and isinstance(value, torch.SymBool):
                 state.inputs.append(
                     serde.Argument.create(
@@ -727,6 +819,9 @@ class LoweredGraph:
     graph_signature: Any
     constants: dict
     range_constraints: dict
+    # Each process group a collective names: ``{"rank": ..., "size": ...}``
+    # by ``group_name`` (``collective_groups``).
+    collective_groups: dict = field(default_factory=dict)
     _json: bytes | None = field(default=None, repr=False)
 
     def program_json(self) -> bytes:
@@ -748,6 +843,7 @@ class LoweredGraph:
             "range_constraints": serde._dataclass_to_dict(
                 serde.serialize_range_constraints(self.range_constraints)
             ),
+            "collective_groups": self.collective_groups,
         }
         return json.dumps(program, cls=serde.EnumEncoder, allow_nan=False).encode()
 
@@ -941,6 +1037,7 @@ def lower_local_graph(gm, example_inputs) -> tuple:
         graph_signature=signature,
         constants=constants,
         range_constraints=range_constraints,
+        collective_groups=collective_groups(gm),
     )
     # Serializer gap workaround; must run before the graph is written. See
     # _lower_sym_sum.

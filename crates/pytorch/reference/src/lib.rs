@@ -343,6 +343,18 @@ impl CompiledGraph {
         }
         options.keep_egraph = keep_egraph;
         self.memory_budget_bytes = options.memory_budget_bytes;
+        // A program that communicates is compiled, not searched: profiling
+        // runs candidates rank by rank, and ranks that ran different
+        // candidates, or stopped at different ones, would issue unmatched
+        // collectives. Compiling selects a plan deterministically, so every
+        // rank of a group selects the same one.
+        if !self.translation.collective_groups.is_empty() {
+            self.runtime
+                .compile(&self.bounds, &self.dims)
+                .map_err(to_py)?;
+            self.searched = true;
+            return Ok(());
+        }
         let search = || -> PyResult<Option<egraph_serialize::EGraph>> {
             let outcome = self
                 .runtime
@@ -364,6 +376,13 @@ impl CompiledGraph {
     /// compiled, before or after `search`.
     fn render_hlir(&self) -> PyResult<String> {
         ToDot::to_dot(&self.translation.graph.logical).map_err(to_py)
+    }
+
+    /// Whether an e-graph was kept to render: a search asked to keep it
+    /// did. A graph that communicates is compiled without one.
+    #[getter]
+    fn has_egraph(&self) -> bool {
+        self.egraph.is_some()
     }
 
     /// The e-graph search explored, as Graphviz DOT: the `luminal_egraph`
@@ -485,6 +504,7 @@ impl CompiledGraph {
             rows,
             memory_budget_bytes: self.memory_budget_bytes,
             plan: Some(serde_json::from_slice(&saved).context("nesting the saved plan")?),
+            collective_groups: translation.collective_groups.clone(),
         })
     }
 }
@@ -501,6 +521,7 @@ fn forwarding_code(program: &[u8], leaves: &str) -> PyResult<Vec<u8>> {
         rows: Vec::new(),
         memory_budget_bytes: luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
         plan: None,
+        collective_groups: Vec::new(),
     }
     .to_bytes()
     .map_err(to_py)
@@ -678,6 +699,11 @@ fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Solve a declared extent `a * symbol + b = value` exactly, to bind an
 /// example input's shape during search. Never bind every symbol to the
 /// whole extent: the size of `3*s` is not `s`.
+///
+/// An extent that is not affine in one symbol (`s // 3`, `s * s`, `s * t`)
+/// does not determine it, and binds nothing: another argument states the
+/// symbol (a backward graph receives the size it divides as an integer), and
+/// a symbol no argument states is refused where the boundary is checked.
 fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> {
     use luminal::shape::Term;
     let mut symbols = expr.to_symbols();
@@ -690,10 +716,9 @@ fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> 
         );
         return Ok(None);
     }
-    ensure!(
-        symbols.len() == 1,
-        "cannot bind multivariate input extent {expr:?}"
-    );
+    if symbols.len() != 1 {
+        return Ok(None);
+    }
     let mut stack: Vec<(i128, i128)> = Vec::new();
     for term in expr.terms.read().iter() {
         match term {
@@ -711,10 +736,10 @@ fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> 
                         Some((a / d, b / d))
                     }
                     _ => None,
-                }
-                .ok_or_else(|| {
-                    anyhow!("input extent {expr:?} is not a supported affine dimension")
-                })?;
+                };
+                let Some(pair) = pair else {
+                    return Ok(None);
+                };
                 stack.push(pair);
             }
         }
@@ -741,7 +766,10 @@ mod dimension_tests {
         assert_eq!(bind_extent(&(3 * s - 3), 18).unwrap(), Some((symbol, 7)));
         assert_eq!(bind_extent(&(2 * s + 1), 9).unwrap(), Some((symbol, 4)));
         assert!(bind_extent(&(3 * s), 19).is_err());
-        assert!(bind_extent(&(s * s), 9).is_err());
         assert!(bind_extent(&IntExpr::from(4), 5).is_err());
+        // Not affine in one symbol: binds nothing, refuses nothing.
+        assert_eq!(bind_extent(&(s * s), 9).unwrap(), None);
+        assert_eq!(bind_extent(&(s / 3), 2).unwrap(), None);
+        assert_eq!(bind_extent(&(s * IntExpr::from('t')), 6).unwrap(), None);
     }
 }

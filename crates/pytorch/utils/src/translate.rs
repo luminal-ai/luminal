@@ -31,6 +31,7 @@ mod attention;
 mod cat;
 #[cfg(test)]
 mod clamp_tests;
+mod collectives;
 mod complex;
 mod conv;
 mod dim_arith;
@@ -132,6 +133,9 @@ pub struct TranslatedOutput {
 /// A translated program: the recorder graph plus its boundary tables.
 pub struct Translation {
     pub graph: Graph,
+    /// The process groups the program's collectives run on, by name: the
+    /// runtime binds each to a transport while the program runs.
+    pub collective_groups: Vec<String>,
     /// The tensors the program reads, each with storage: the arguments it
     /// reads and every tensor constant it holds.
     pub inputs: Vec<TranslatedInput>,
@@ -266,6 +270,11 @@ struct Translator<'a> {
     widened: HashMap<(NodeIndex, Discriminant<DType>), GraphTensor>,
     /// The runtime checks torch asserts in the graph, as read so far.
     checks: Vec<RuntimeCheck>,
+    /// The process groups the program's collectives name.
+    collective_groups: std::collections::BTreeSet<String>,
+    /// How many AllGathers of each group the program has recorded so far:
+    /// the next one's sequence.
+    collective_sequence: HashMap<String, usize>,
 }
 
 /// Read one dimension expression a caller stated in sympy's `srepr`
@@ -386,6 +395,8 @@ fn translate_graph(
         storage_geometries: HashMap::new(),
         widened: HashMap::new(),
         checks: Vec::new(),
+        collective_groups: Default::default(),
+        collective_sequence: HashMap::new(),
     };
 
     // What torch guarantees of each dimension on every call: its range.
@@ -598,6 +609,7 @@ fn translate_graph(
     boundary.checks = std::mem::take(&mut t.checks);
 
     Ok(Translation {
+        collective_groups: t.collective_groups.into_iter().collect(),
         graph: t.cx,
         inputs,
         outputs,
@@ -1370,6 +1382,9 @@ impl Translator<'_> {
                     "AllGather needs a named, nonempty group"
                 );
                 input.all_gather(group, width, sequence)
+            }
+            collective if collective.starts_with("_c10d_functional.") => {
+                self.translate_collective(node, collective)?
             }
             "_operator.add" => self.python_scalar_binary(node, |a, b| a + b)?,
             "_operator.sub" => self.python_scalar_binary(node, |a, b| a - b)?,
@@ -2531,6 +2546,7 @@ mod dim_expr_tests {
     fn translation(symbols: &[&str]) -> Translation {
         Translation {
             graph: Graph::new(),
+            collective_groups: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             boundary: Default::default(),

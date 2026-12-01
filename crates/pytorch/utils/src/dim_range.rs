@@ -340,6 +340,7 @@ mod tests {
         range_constraints.insert("s0".to_string(), constraint(Some(3), Some(64)));
         range_constraints.insert("4*s0".to_string(), constraint(Some(12), Some(256)));
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: crate::pt2_schema::Graph {
                     inputs: vec![tensor_ref("a")],

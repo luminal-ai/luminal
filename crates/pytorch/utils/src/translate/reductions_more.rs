@@ -365,6 +365,7 @@ mod tests {
 
     fn tensor_ref(name: &str) -> TensorRef {
         TensorRef {
+            as_custom_obj: None,
             as_tensor: Some(TensorName {
                 name: name.to_string(),
             }),
@@ -443,6 +444,7 @@ mod tests {
             );
         }
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: Graph {
                     inputs: inputs.iter().map(|name| tensor_ref(name)).collect(),
@@ -758,6 +760,8 @@ mod scalar_precision_tests {
             storage_geometries: HashMap::new(),
             widened: HashMap::new(),
             checks: Vec::new(),
+            collective_groups: Default::default(),
+            collective_sequence: HashMap::new(),
         };
         let x = translator.cx.tensor(vec![1], DType::I64);
         let alpha = (1i64 << 54) + 3;

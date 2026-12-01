@@ -9,6 +9,7 @@ use crate::pt2_schema::{Argument, ScalarName, SymIntArg, SymIntValue, TensorRef}
 
 fn int_ref(name: &str) -> TensorRef {
     TensorRef {
+        as_custom_obj: None,
         as_tensor: None,
         as_tensors: None,
         as_sym_int: Some(ScalarName {
@@ -133,6 +134,7 @@ fn scalar_ref(name: &str, kind: SlotKind) -> TensorRef {
         as_name: name.to_string(),
     });
     TensorRef {
+        as_custom_obj: None,
         as_tensor: None,
         as_tensors: None,
         as_sym_int: None,

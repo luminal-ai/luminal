@@ -526,6 +526,7 @@ mod output_slot_tests {
         match out {
             Out::Tensor(name) => tensor_ref(name),
             Out::None => TensorRef {
+                as_custom_obj: None,
                 as_tensor: None,
                 as_tensors: None,
                 as_sym_int: None,
@@ -533,6 +534,7 @@ mod output_slot_tests {
                 as_sym_bool: None,
             },
             Out::SymInt(name) => TensorRef {
+                as_custom_obj: None,
                 as_tensor: None,
                 as_tensors: None,
                 as_sym_int: Some(ScalarName {

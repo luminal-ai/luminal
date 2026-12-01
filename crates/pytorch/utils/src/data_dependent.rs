@@ -230,6 +230,7 @@ mod tests {
             &[],
         );
         item.outputs = vec![TensorRef {
+            as_custom_obj: None,
             as_tensor: None,
             as_tensors: None,
             as_sym_int: Some(ScalarName {

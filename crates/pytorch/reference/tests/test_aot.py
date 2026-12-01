@@ -162,7 +162,9 @@ def test_literal_constant_in_graph(caplog):
     assert len(graphs) == 1
 
 
-def test_collective_graphs_are_refused(tmp_path):
+def test_a_collective_compiles_into_the_program(tmp_path, caplog):
+    """A graph's collectives are part of its program: compiled with it, and
+    run on the caller's process group while the program runs."""
     import torch.distributed as dist
 
     dist.init_process_group(
@@ -176,13 +178,16 @@ def test_collective_graphs_are_refused(tmp_path):
         ops = torch.ops._c10d_functional
 
         def model(x):
-            return ops.wait_tensor(ops.all_reduce(x + 1, "sum", group))
+            return ops.wait_tensor(ops.all_reduce(x + 1, "sum", group)) * 2
 
+        graphs = compiled_graphs(caplog)
         compiled = torch.compile(
             model, backend=Compiler(), fullgraph=True, dynamic=False
         )
-        with pytest.raises(RuntimeError, match="collective operations.*all_reduce"):
-            compiled(torch.ones(2))
+        x = torch.arange(4, dtype=torch.float32)
+        torch.testing.assert_close(compiled(x), model(x))
+        ops_compiled = [op for g in graphs for op in g["ops"]]
+        assert any("all_reduce" in op for op in ops_compiled), graphs
     finally:
         dist.destroy_process_group()
 

@@ -12,6 +12,18 @@ pub struct ExportedProgram {
     pub graph_module: GraphModule,
     #[serde(default)]
     pub range_constraints: HashMap<String, RangeConstraint>,
+    /// The process groups the program's collectives name (their
+    /// `group_name`), as the compiling process resolved each.
+    #[serde(default)]
+    pub collective_groups: HashMap<String, CollectiveGroup>,
+}
+
+/// One process group a collective runs on: its size, and this rank's index
+/// in it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CollectiveGroup {
+    pub rank: usize,
+    pub size: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +74,10 @@ pub struct TensorRef {
     pub as_sym_float: Option<ScalarName>,
     #[serde(default)]
     pub as_sym_bool: Option<ScalarName>,
+    /// A script object passed through the graph (a DTensor program's
+    /// process group): named, never read.
+    #[serde(default)]
+    pub as_custom_obj: Option<TensorName>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +108,7 @@ impl TensorRef {
                     .as_ref()
                     .map(|value| value.as_name.as_str())
             })
+            .or_else(|| self.as_custom_obj.as_ref().map(|value| value.name.as_str()))
     }
 }
 

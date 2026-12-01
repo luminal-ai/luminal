@@ -205,6 +205,7 @@ mod tests {
         }
         ParsedPT2 {
             program: ExportedProgram {
+                collective_groups: Default::default(),
                 graph_module: GraphModule {
                     graph: crate::pt2_schema::Graph {
                         inputs: vec![tensor_ref("a"), tensor_ref("b")],

@@ -87,16 +87,40 @@ program also checks its live memory budget at execution.
 The [Whisper example](examples/whisper.py) uses separate decoder callables for
 short and long token sequences and dispatches at the application layer.
 
-## Collectives
+## Collectives and SPMD
 
-Collective operations are not compiled. A forward, backward, or inference
-graph that contains a `c10d` functional collective (for example `all_reduce`
-or `wait_tensor`) is refused with an error naming the operations. Programs
-that communicate must be split by the application so that each
-`torch.compile` region is collective-free; PyTorch then executes the
-collectives between compiled regions. Unsupported local operations also fail
-compilation; there is no eager compute fallback. The same rules apply to the
-CUDA backend, which shares this adapter (`luminal_torch_common.aot_graph`).
+A graph's collectives compile with it. PyTorch's functional collectives
+(`torch.ops._c10d_functional`: `all_reduce`, `all_gather_into_tensor`,
+`reduce_scatter_tensor`, `broadcast`, `all_to_all_single` with equal splits,
+and `wait_tensor`) are lowered onto Luminal's AllGather and local operations,
+so the compiled program communicates itself. A DTensor program works the same
+way: its AOT graphs are local computation with these collectives between, and
+DTensor's opaque process-group objects only pass through.
+
+- When the graph is compiled, each process group a collective names is
+  resolved into its size and this rank's index in it.
+- A graph with collectives is compiled without profiling: profiling runs
+  candidates rank by rank, which could issue unmatched collectives. The plan
+  is selected deterministically, so every rank of a group runs the same plan
+  and computes the same values where DTensor replicates them.
+- While a call runs, each group the program names is bound to the caller's
+  own process group: every exchange is PyTorch's `all_gather` on that group,
+  over whatever backend it was created with (Gloo, for CPU tensors).
+- A graph called with DTensor arguments cannot be saved: torch's AOTAutograd
+  cache cannot pickle DTensor's metadata. Saving it is refused by name.
+- Uneven `all_to_all_single` splits are refused by name for now.
+
+The CUDA backend does not run collectives yet (LUM-902) and refuses a graph
+that contains one.
+
+[`examples/spmd.py`](examples/spmd.py) runs a sharded matrix multiply on two
+CPU ranks with Gloo and checks it against dense PyTorch:
+
+```sh
+cd crates/pytorch/reference
+uv run --group dev maturin develop
+uv run python examples/spmd.py
+```
 
 Compilation uses synthetic tensors derived from local FakeTensor metadata and
 never reads fake storage. The search executes candidates on them, so they are

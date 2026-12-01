@@ -126,6 +126,7 @@ mod tests {
             },
         );
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: crate::pt2_schema::Graph {
                     inputs: vec![tensor_ref("a")],

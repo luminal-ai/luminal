@@ -7,8 +7,10 @@ eager fallback for local computation. Symbolic CPU shapes are retained through
 compilation and bound at execution: from the call's tensor shapes, and from a
 symbolic integer argument by its value.
 
-Collective operations are refused by name. A program that communicates must be
-split by the application so that each compiled graph is collective-free.
+A graph that communicates (an SPMD program; a DTensor program's AOT graphs hold
+PyTorch's functional collectives) compiles with its collectives: they are part
+of the program, which runs them on the caller's process groups. Such a graph
+is compiled without profiling, so that every rank selects the same plan.
 """
 
 import json
@@ -20,8 +22,8 @@ from luminal_torch_common.aot_graph import (
     call_values,
     compiling_call,
     compiling_serializable,
+    saveable,
     prepare_local_graph,
-    refuse_collectives,
 )
 from luminal_torch_common.dimensions import profile_value
 from luminal_torch_common.graph_prep import _aot_decomposition_table
@@ -171,8 +173,9 @@ class ReferenceAOTBackend:
     """Callable torch.compile backend.
 
     The same compiler handles static/dynamic forward, backward, and
-    inference. No local computation falls back to eager PyTorch, and a graph
-    that contains collective operations is refused. Each compiled graph
+    inference. No local computation falls back to eager PyTorch, and a
+    graph's collectives run in the program, on the caller's process groups.
+    Each compiled graph
     logs one line under ``TORCH_LOGS=luminal`` (``logs.compiled_graph``).
 
     Each Dynamo graph comes back as the runtime's ``Compiled``, torch's
@@ -224,9 +227,11 @@ class ReferenceAOTBackend:
         # this backend returns can be saved; see ``Compiled``.
         # The call's own values are the data the search runs candidates on
         # (``_stand_in``).
-        with compiling_serializable(), compiling_call(gm, example_inputs):
+        with (
+            compiling_serializable(saveable(example_inputs)),
+            compiling_call(gm, example_inputs),
+        ):
             return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):
-        refuse_collectives(gm, phase, "luminal_torch_reference_compiler")
         return _compile_graph(gm, example_inputs, phase, **self.compile_options)

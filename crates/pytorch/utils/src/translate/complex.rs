@@ -2916,14 +2916,13 @@ mod tests {
                 .all(|node| !matches!(node.op, luminal::graph::LogicalOp::Gather)),
             "splitting interleaved complex inputs into components must remain a view"
         );
-        // Complex outputs and view_as_real expose their physical trailing
-        // component axis to runtimes; real/imag component outputs do not.
+        // A complex output keeps its logical shape: the boundary repacks it
+        // into interleaved storage. view_as_real's result is a real tensor
+        // with its trailing component axis.
         assert_eq!(t.outputs.len(), 5);
         for output in &t.outputs {
             match output.graph_name.as_str() {
-                "z" | "zr" | "zc" => {
-                    assert_eq!(output.shape, vec![2, 3, 2], "{}", output.graph_name)
-                }
+                "zr" => assert_eq!(output.shape, vec![2, 3, 2], "{}", output.graph_name),
                 _ => assert_eq!(output.shape, vec![2, 3], "{}", output.graph_name),
             }
             assert_eq!(output.dtype, luminal::prelude::DType::F32);
@@ -2944,7 +2943,8 @@ mod tests {
             .iter()
             .map(|output| (output.graph_name.as_str(), output.shape.as_slice()))
             .collect();
-        assert_eq!(shapes["selected"], [5, 2]);
-        assert_eq!(shapes["sliced"], [5, 2, 2]);
+        // Complex outputs keep their logical shape at the boundary.
+        assert_eq!(shapes["selected"], [5]);
+        assert_eq!(shapes["sliced"], [5, 2]);
     }
 }

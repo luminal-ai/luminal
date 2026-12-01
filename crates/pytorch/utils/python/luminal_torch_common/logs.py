@@ -107,9 +107,12 @@ def searched_graph(graph) -> None:
     """Write the artifacts of a graph a compiler has searched. ``graph`` is
     the backend's compile-side graph, searched with
     ``keep_egraph=wanted("luminal_egraph")`` so that the e-graph is kept
-    exactly when it is written. Every backend writes them through here."""
+    exactly when it is written. Every backend writes them through here. A
+    graph compiled without a search (one that communicates) has no e-graph
+    (``has_egraph``), and writes none."""
     artifact("luminal_hlir", graph.render_hlir)
-    artifact("luminal_egraph", graph.render_egraph)
+    if getattr(graph, "has_egraph", True):
+        artifact("luminal_egraph", graph.render_egraph)
     artifact("luminal_llir", graph.render_llir)
 
 

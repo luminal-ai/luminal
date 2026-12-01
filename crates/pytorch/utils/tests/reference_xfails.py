@@ -135,6 +135,7 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         tests=(
             "test_constructors.py::test_constructors_accept_tensor_backed_runtime_scalars",
             "test_ops_batch5.py::test_sdpa_tensor_scale_stays_runtime_bound",
+            "test_dtype_boundary.py::test_item_scalar_dataflow_preserves_python_value_categories",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bfloat16]",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bool]",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[float16]",

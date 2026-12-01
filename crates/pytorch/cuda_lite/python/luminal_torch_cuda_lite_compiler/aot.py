@@ -11,8 +11,8 @@ trailing ``copy_`` AOTAutograd emits per mutated input becomes a mutation
 output bound on that input's own device storage, so a KV-cache update or a
 buffer increment is one in-place write rather than a result copied back.
 
-Collective operations are refused by name. A program that communicates must be
-split by the application so that each compiled graph is collective-free.
+Collective operations are not run on CUDA yet (LUM-902): a graph that contains
+one is refused by name. The reference backend runs them.
 """
 
 import json
@@ -23,6 +23,7 @@ from luminal_torch_common import logs
 from luminal_torch_common.aot_graph import (
     compiling_call,
     compiling_serializable,
+    saveable,
     prepare_local_graph,
     refuse_collectives,
 )
@@ -230,7 +231,10 @@ class CudaAOTBackend:
         # Compiled as torch's ``aot_compile`` compiles, so that every graph
         # this backend returns can be saved; see ``Compiled``.
         # Search profiles at the sizes the call was traced with.
-        with compiling_serializable(), compiling_call(gm, example_inputs):
+        with (
+            compiling_serializable(saveable(example_inputs)),
+            compiling_call(gm, example_inputs),
+        ):
             return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):

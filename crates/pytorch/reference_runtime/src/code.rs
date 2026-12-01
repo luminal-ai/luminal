@@ -30,6 +30,11 @@ pub struct Code {
     /// for a graph that computes nothing: it forwards arguments, sizes and
     /// constants only.
     pub plan: Option<serde_json::Value>,
+    /// The process groups the program's collectives run on, by the name
+    /// torch gives each. A call binds each to the caller's process group
+    /// while the plan runs.
+    #[serde(default)]
+    pub collective_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +169,7 @@ mod tests {
             }],
             memory_budget_bytes: 1 << 20,
             plan: None,
+            collective_groups: Vec::new(),
         }
     }
 

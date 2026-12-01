@@ -1429,6 +1429,7 @@ mod tests {
 
     fn tensor_ref(name: &str) -> TensorRef {
         TensorRef {
+            as_custom_obj: None,
             as_tensor: Some(TensorName {
                 name: name.to_string(),
             }),
@@ -1530,6 +1531,7 @@ mod tests {
             );
         }
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: Graph {
                     inputs: inputs.iter().map(|name| tensor_ref(name)).collect(),
