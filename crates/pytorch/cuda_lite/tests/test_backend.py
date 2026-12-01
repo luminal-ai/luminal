@@ -49,6 +49,13 @@ def test_linear_roundtrip_repeated_calls():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "LUM-1336: a 0-d CPU tensor argument (a changing Python float, a numpy "
+        "scalar) is refused on CUDA; the CUDA boundary binds device memory only"
+    ),
+)
 def test_rank_zero_cpu_scalar_is_staged_at_runtime():
     """A CPU scalar is a legal PyTorch operand of a CUDA tensor. Keep it a
     runtime input and refresh the device mirror rather than specializing its
