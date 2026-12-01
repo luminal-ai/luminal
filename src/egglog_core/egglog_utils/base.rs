@@ -546,6 +546,7 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
     p.add_ruleset("expr");
     if use_interval_analysis {
         p.add_ruleset("interval_expr");
+        p.add_ruleset("interval_cleanup");
     }
     p.add_ruleset("dtype_prop");
     p.add_ruleset("cleanup");
@@ -1033,6 +1034,21 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             ])
             .ruleset("interval_expr"),
         );
+
+        // The bounds are analysis results, not terms. A serialized e-graph
+        // shows each one as a node in the class of its value, with the
+        // bounded expression as its child: for `s` in [0, 127] the literal
+        // 127 appears to be spellable as "the upper bound of s", which ties
+        // every literal back to the expressions it bounds. Delete them once
+        // the rewrites are done so that extraction only sees terms.
+        for bound in [interval_lower, interval_upper] {
+            p.add_rule(
+                Rule::new()
+                    .fact(peq(v("?bound"), bound(v("?e"))))
+                    .action(Action::Delete(bound(v("?e"))))
+                    .ruleset("interval_cleanup"),
+            );
+        }
     }
 
     // `div-div`, restricted to nested constant divisors only. The original

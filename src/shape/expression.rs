@@ -1150,6 +1150,13 @@ impl<E: Into<IntegerExpression>> BitOrAssign<E> for IntegerExpression {
     }
 }
 
+/// The shortest spelling of the root class, or `None` when it has no term.
+/// Every node of a class spells the same class, so one extraction covers it.
+fn extract_root(serialized: &SerializedEGraph) -> Option<IntegerExpression> {
+    let root = serialized.eclasses[serialized.roots.first()?].1.first()?;
+    extract_expr(serialized, root, &mut FxHashMap::default())
+}
+
 #[tracing::instrument(skip_all)]
 fn egglog_simplify(e: IntegerExpression) -> IntegerExpression {
     let cache = SIMPLIFY_CACHE.get_or_init(|| {
@@ -1183,12 +1190,7 @@ fn egglog_simplify(e: IntegerExpression) -> IntegerExpression {
     egraph.run_program(commands).unwrap();
     let (sort, value) = egraph.eval_expr(&var!("expr_root")).unwrap();
     let serialized = SerializedEGraph::new(&egraph, vec![(sort, value)]);
-    let simplified = serialized.eclasses[serialized.roots.first().unwrap()]
-        .1
-        .iter()
-        .map(|root| extract_expr(&serialized, root, &mut FxHashMap::default()).unwrap_or(e))
-        .min_by_key(|e| e.len())
-        .unwrap();
+    let simplified = extract_root(&serialized).unwrap_or(e);
     cache.lock().unwrap().push(e, simplified);
     simplified
 }
@@ -1228,6 +1230,7 @@ fn egglog_simplify_with_intervals(
             (repeat 5 (seq expr interval_expr))
             (saturate base_cleanup)
             (saturate cleanup)
+            (saturate interval_cleanup)
         )",
     );
     let mut egraph = egglog::EGraph::default();
@@ -1238,12 +1241,7 @@ fn egglog_simplify_with_intervals(
     egraph.run_program(commands).unwrap();
     let (sort, value) = egraph.eval_expr(&var!("expr_root")).unwrap();
     let serialized = SerializedEGraph::new(&egraph, vec![(sort, value)]);
-    let simplified = serialized.eclasses[serialized.roots.first().unwrap()]
-        .1
-        .iter()
-        .map(|root| extract_expr(&serialized, root, &mut FxHashMap::default()).unwrap_or(e))
-        .min_by_key(|e| e.len())
-        .unwrap();
+    let simplified = extract_root(&serialized).unwrap_or(e);
     cache.lock().unwrap().push(key, simplified);
     simplified
 }
@@ -1383,6 +1381,34 @@ mod tests {
 
         assert_ne!((s % 128).simplify_with_intervals(&intervals), s);
         assert_ne!(s.lt(128).simplify_with_intervals(&intervals), expr(1));
+    }
+
+    fn intervals_of(ranges: &[(char, i64, i64)]) -> DynDimIntervals {
+        ranges
+            .iter()
+            .map(|&(name, min, max)| (crate::shape::Symbol::from(name), DimInterval::new(min, max)))
+            .collect()
+    }
+
+    #[test]
+    fn test_ranges_never_cost_a_simplification() {
+        // `min(a, 0) + 0`, spelled as raw terms because the operators fold
+        // the `+ 0` themselves. Whatever range `a` has, the result is at
+        // least as simple as with no range at all.
+        let a = crate::shape::Symbol::from('a');
+        let unfolded = IntegerExpression::new(vec![
+            Term::Num(0),
+            Term::Num(0),
+            Term::Var(a),
+            Term::Min,
+            Term::Add,
+        ]);
+        let folded = expr('a').min(0);
+        assert_eq!(unfolded.simplify(), folded);
+        assert_eq!(
+            unfolded.simplify_with_intervals(&intervals_of(&[('a', -5, 100)])),
+            folded
+        );
     }
 
     #[test]
