@@ -35,6 +35,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
+#[cfg(feature = "device")]
 use crate::call;
 use crate::code::Code;
 
@@ -45,6 +46,7 @@ pyo3::create_exception!(
     "A tensor the CUDA backend cannot bind in place."
 );
 
+#[cfg(feature = "device")]
 fn refuse(error: anyhow::Error) -> PyErr {
     BoundaryRefusal::new_err(format!("{error:#}"))
 }
@@ -100,11 +102,10 @@ impl Executable {
             .map(|argument| (argument.input, argument.info))
             .collect();
 
-        // The two facts about a call's tensors that Dynamo does not guard.
-        // Both are settled before anything else is looked at.
-        for (input, info) in &tensors {
-            call::require_base(&self.code.inputs[*input].name, info).map_err(refuse)?;
-        }
+        // The fact about a call's tensors that Dynamo does not guard, settled
+        // before the program runs: whether two of them overlap while one is
+        // written. A tensor is bound where it lies, at its own first element,
+        // whatever its storage offset.
         #[cfg(feature = "device")]
         if self.program.is_some() {
             self.ensure_session(py, &tensors)?;

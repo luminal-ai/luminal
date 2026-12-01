@@ -420,11 +420,9 @@ def test_stride_only_symbol_is_refused_by_name():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_offset_input_is_refused_by_name():
-    """A binding names a buffer's BASE, and two bindings on one buffer share
-    that base: there is no way to say "same buffer, different offset". A
-    boundary tensor that starts inside its storage is refused by name rather
-    than bound alone with its aliasing left unsayable."""
+def test_an_offset_input_is_bound_where_it_lies():
+    """A tensor that starts inside its storage is bound at its own first
+    element: a binding names that address, whatever the storage offset."""
 
     def fn(x):
         return x * 2
@@ -433,8 +431,31 @@ def test_offset_input_is_refused_by_name():
     base = torch.randn(5, 8, device="cuda")
     x = base[1:]
     assert x.storage_offset() == 8
-    with pytest.raises(Exception, match="storage offset 8"):
-        torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())(x)
+    compiled = torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())
+    torch.testing.assert_close(compiled(x), fn(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_disjoint_views_of_one_storage_are_each_written_in_place():
+    """Two layers' KV caches as vLLM allocates them: disjoint views of one
+    storage, each at its own offset, each written in place."""
+
+    def write(first, second, slots, rows):
+        first.index_copy_(0, slots, rows)
+        second.index_copy_(0, slots, rows * 2)
+        return first.sum() + second.sum()
+
+    torch.manual_seed(0)
+    storage = torch.zeros(2, 16, 4, device="cuda")
+    slots = torch.tensor([3, 7, 11], device="cuda")
+    rows = torch.randn(3, 4, device="cuda")
+    expected_storage = storage.clone()
+    expected = write(expected_storage[0], expected_storage[1], slots, rows)
+    compiled = torch.compile(write, backend=luminal_torch_cuda_lite_compiler.Compiler())
+    with torch.no_grad():
+        got = compiled(storage[0], storage[1], slots, rows)
+    torch.testing.assert_close(got, expected)
+    torch.testing.assert_close(storage, expected_storage)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")

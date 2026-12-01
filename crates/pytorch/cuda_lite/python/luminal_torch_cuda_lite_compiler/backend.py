@@ -173,7 +173,9 @@ def _output_layout_rows(
     # tensor's storage, as it lies; every other output is allocated fresh,
     # so the offset eager's view had inside an intermediate is not a fact
     # about the storage the caller provides.
-    aliased = {name for name, _, _ in _output_alias_rows(program)}
+    aliased = {
+        name: (owner, offset) for name, owner, offset in _output_alias_rows(program)
+    }
     arguments = {
         spec.arg.name
         for spec in program.graph_signature.input_specs
@@ -196,10 +198,18 @@ def _output_layout_rows(
             continue
         fake = _output_fake(name, fakes)
         stated.add(name)
+        if name in aliased and aliased[name][1] != 0:
+            # The output is bound on its owner's storage, at the owner's
+            # first element: a layout has no way to start inside it yet.
+            owner, offset = aliased[name]
+            raise UnsupportedBoundary(
+                f"{name}: a returned view at storage offset {offset} inside {owner!r} "
+                "is not bound today; a view is bound at its owner's first element "
+                "(LUM-852)"
+            )
         layout = boundary_layout(
             name,
             fake,
-            allocated=name not in aliased,
             dense=name in dense_names and name not in aliased,
         )
         tag, strides = layout_spec(layout)

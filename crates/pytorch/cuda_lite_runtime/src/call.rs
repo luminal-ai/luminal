@@ -99,24 +99,12 @@ pub fn strides_at(name: &str, strides: &Strides, shape: &[i64], dims: &DynMap) -
     }
 }
 
-/// Refuse a tensor that does not start at its storage's base. A binding
-/// names a buffer's base, and two bindings on one buffer share that base, so
-/// a view at an offset has no binding. Dynamo guards a tensor's shape and
-/// strides, not where in its storage it starts.
-pub fn require_base(name: &str, info: &TensorInfo) -> Result<()> {
-    if info.storage_offset != 0 {
-        bail!(
-            "{name}: storage offset {} is not bound today; a binding names a buffer's base, and \
-             two bindings on one buffer share that base",
-            info.storage_offset
-        );
-    }
-    Ok(())
-}
-
 /// Bytes the bound buffer spans, reachable from the tensor's first element:
-/// the last element the strides reach, plus one. A bound tensor has storage
-/// offset zero, so its address is the base of that span.
+/// the last element the strides reach, plus one. A tensor is bound at its
+/// first element (`TensorInfo::data` includes its storage offset), so its
+/// address is the base of that span: a view at an offset into a larger
+/// storage, such as one layer's slice of a shared cache, binds like any
+/// other tensor.
 pub fn span_bytes(info: &TensorInfo) -> usize {
     if info.shape.contains(&0) {
         return 0;
@@ -204,15 +192,24 @@ mod tests {
         }
     }
 
-    /// Dynamo guards shapes, not storage offsets, so a program compiled on a
-    /// tensor at its storage's base can be called with one that is not.
+    /// Two views of one storage that do not overlap are bound apart, each
+    /// at its own address, even when both are written: one layer's slice of
+    /// a shared cache next to another's.
     #[test]
-    fn a_storage_offset_is_refused() {
-        let mut value = tensor(&[4, 4], &[4, 1]);
-        require_base("x", &value).unwrap();
-        value.storage_offset = 8;
-        let message = require_base("x", &value).unwrap_err().to_string();
-        assert!(message.contains("x: storage offset 8"), "{message}");
+    fn disjoint_views_of_one_storage_are_bound_apart() {
+        let a = input("a", literal(&[4, 4]), true);
+        let b = input("b", literal(&[4, 4]), true);
+        let first = tensor(&[4, 4], &[4, 1]);
+        let mut second = tensor(&[4, 4], &[4, 1]);
+        second.storage_offset = 16;
+        second.data = first.data + 16 * 4;
+        refuse_overlapping_writebacks(&[(&a, &first), (&b, &second)]).unwrap();
+        second.storage_offset = 8;
+        second.data = first.data + 8 * 4;
+        let message = refuse_overlapping_writebacks(&[(&a, &first), (&b, &second)])
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("share device storage"), "{message}");
     }
 
     /// An output is allocated at the strides it was compiled for, at the

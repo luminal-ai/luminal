@@ -63,26 +63,32 @@ def test_a_call_that_reenters_its_own_executable_is_refused(monkeypatch):
 
 
 def test_a_tensor_a_call_cannot_bind_is_refused_by_the_runtime():
-    """Dynamo guards what a tensor is, not where it starts in its storage
-    or what it shares storage with. The runtime refuses both by name, with
-    the one refusal class the compiler also raises."""
+    """Dynamo guards what a tensor is, not what it shares storage with. The
+    runtime binds a tensor where it lies, whatever its storage offset, and
+    refuses arguments that share storage while one is written back into, by
+    name, with the one refusal class the compiler also raises."""
     from luminal_torch_cuda_lite_compiler.boundary import UnsupportedBoundary
     from luminal_torch_cuda_lite_runtime import BoundaryRefusal
 
     assert UnsupportedBoundary is BoundaryRefusal
     assert issubclass(BoundaryRefusal, RuntimeError)
 
+    # Dynamo orders a graph's inputs by first use: `x` is read first, so the
+    # code object takes (x, y).
     def bump(x, y):
+        out = x * 2.0
         y.add_(1.0)
-        return x * 2.0
+        return out
 
     x, y = torch.randn(8, device="cuda"), torch.zeros(8, device="cuda")
     _, compiler = _compiled(bump, x, y)
     (code,) = compiler.code_objects
 
     storage = torch.randn(16, device="cuda")
-    with pytest.raises(BoundaryRefusal, match="storage offset 4"):
-        code([storage[4:12], torch.zeros(8, device="cuda")])
+    y = torch.zeros(8, device="cuda")
+    (out,) = code([storage[4:12], y])
+    torch.testing.assert_close(out, storage[4:12] * 2.0)
+    torch.testing.assert_close(y, torch.ones(8, device="cuda"))
     # Both arguments on one storage while one is written back into.
     with pytest.raises(BoundaryRefusal, match="share device storage"):
         code([storage[:8], storage.as_strided((8,), (1,), 0)])

@@ -132,18 +132,12 @@ def test_a_negative_stride_is_refused_by_name():
     assert "-1" in message, message
 
 
-def test_a_storage_offset_is_refused_by_name():
-    """A binding names a buffer's BASE, and two bindings on one buffer
-    share that base — there is no way to say "same buffer, different
-    offset". The whole class is refused rather than bound alone with its
-    aliasing left unsayable."""
-    with pytest.raises(boundary.UnsupportedBoundary) as refusal:
-        boundary.boundary_layout("x", _Boundary((4, 4), (4, 1), offset=8))
-    message = str(refusal.value)
-    assert "x:" in message, message
-    assert "storage offset 8" in message, message
-    # The refusal is the OFFSET, not the view: a transposed or strided view
-    # that starts at its storage's base is stated at the chain it has.
+def test_a_storage_offset_is_bound_where_it_lies():
+    """A binding names a tensor's own first element, so a tensor that starts
+    inside its storage is stated at the chain it has, like any other."""
+    assert boundary.boundary_layout("x", _Boundary((4, 4), (4, 1), offset=8)) == _chain(
+        (4, 1)
+    )
     assert boundary.boundary_layout("x", _Boundary((4, 4), (1, 8))) == _chain((1, 8))
 
 

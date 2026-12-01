@@ -89,13 +89,16 @@ def _reads_as_plain_storage(value: Any) -> bool:
     return type(value) in (torch.Tensor, torch.nn.Parameter, FakeTensor)
 
 
-def _refuse_unreadable(name: str, value: Any, *, allow_offset: bool = False) -> None:
+def _refuse_unreadable(name: str, value: Any) -> None:
     """Refuse a boundary value whose storage a binding cannot state: a
-    tensor subclass, a layout that is not dense strides, or storage whose
-    base the binding cannot name. ``allow_offset`` admits a value whose
-    traced storage offset is not zero: the layout statement of an output
-    the caller ALLOCATES, whose own storage starts where eager's view did
-    not."""
+    tensor subclass, or a layout that is not dense strides.
+
+    A tensor at a storage offset is bound where it lies: a binding names a
+    tensor's own first element, so a view into a larger storage (one
+    layer's slice of a shared cache) binds like any other tensor, and a
+    view output's offset is kept relative to the tensor it views. Two
+    bindings whose storage overlaps while one is written are refused when
+    the program is called."""
     if isinstance(value, torch.Tensor) and not _reads_as_plain_storage(value):
         raise UnsupportedBoundary(
             f"{name}: {type(value).__name__} is a tensor subclass with semantics of its "
@@ -105,12 +108,6 @@ def _refuse_unreadable(name: str, value: Any, *, allow_offset: bool = False) -> 
         raise UnsupportedBoundary(
             f"{name}: layout {value.layout} is not torch.strided; a binding states "
             "element strides over dense storage"
-        )
-    offset = _extent(value.storage_offset())
-    if offset != 0 and not allow_offset:
-        raise UnsupportedBoundary(
-            f"{name}: storage offset {offset} is not bound today; a binding names a "
-            "buffer's base, and two bindings on one buffer share that base"
         )
 
 
@@ -130,7 +127,6 @@ def boundary_layout(
     tensor: torch.Tensor,
     fake: Optional[Any] = None,
     *,
-    allocated: bool = False,
     dense: bool = False,
 ) -> Strided:
     """The element strides a boundary tensor is bound at, or a refusal.
@@ -143,19 +139,13 @@ def boundary_layout(
     classified here and nothing is reinterpreted: a tensor this boundary
     cannot state is an error naming it and the offending fact.
 
-    ``allocated`` states the layout of an output the caller allocates
-    fresh at these strides: eager's value may be a view starting inside
-    some intermediate's storage, and that offset is not reproduced, so it
-    is not refused. A value bound AS IT LIES (an input, or an output that
-    is a view of a boundary tensor) keeps the offset refusal. ``dense``
-    states row-major strides over the value's extents instead of the
-    strides eager gave it: the layout of an output nobody but this backend
-    reads, such as an activation saved for the backward graph.
+    ``dense`` states row-major strides over the value's extents instead of
+    the strides eager gave it: the layout of an output nobody but this
+    backend reads, such as an activation saved for the backward graph.
     """
-    allocated = allocated or dense
-    _refuse_unreadable(name, tensor, allow_offset=allocated)
+    _refuse_unreadable(name, tensor)
     if fake is not None:
-        _refuse_unreadable(name, fake, allow_offset=allocated)
+        _refuse_unreadable(name, fake)
     if not tensor.is_cuda:
         raise UnsupportedBoundary(
             f"{name}: expected a CUDA tensor, got device {tensor.device}"
