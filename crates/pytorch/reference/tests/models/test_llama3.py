@@ -397,11 +397,12 @@ def _run_hf_llama_bf16_error_within_fp32_floor(
 
     torch._dynamo.reset()
     with (
-        torch._dynamo.config.patch(automatic_dynamic_shapes=False, cache_size_limit=8),
+        torch._dynamo.config.patch(cache_size_limit=8),
         resetting_dynamo(),
     ):
-        # Compile ONCE with the sequence dim dynamic; reuse for every length.
-        compiled = torch.compile(model, backend=luminal_backend)
+        # Compile ONCE with the sequence dim dynamic (marked below) and
+        # everything else static; reuse for every length.
+        compiled = torch.compile(model, backend=luminal_backend, dynamic=False)
         first = torch.tensor([id_lists[0]], device=device)
         torch._dynamo.mark_dynamic(first, 1, min=min(lengths), max=max(lengths))
 

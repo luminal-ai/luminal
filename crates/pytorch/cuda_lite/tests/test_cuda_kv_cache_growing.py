@@ -102,7 +102,6 @@ def test_kv_cache_growing_r1_mla(device: torch.device, monkeypatch):
     from transformers import AutoConfig, DeepseekV3ForCausalLM
 
     monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
-    monkeypatch.setattr(torch._dynamo.config, "automatic_dynamic_shapes", False)
 
     # Release any memory accumulated by previous tests in the same pytest
     # process — full-width R1 instantiation needs ~3 GB and the test runner's
@@ -125,7 +124,8 @@ def test_kv_cache_growing_r1_mla(device: torch.device, monkeypatch):
     config.intermediate_size = 512
     config.max_position_embeddings = 128
     model = DeepseekV3ForCausalLM(config).eval().to(dtype=torch.float32, device=device)
-    compiled = torch.compile(model, backend=luminal_backend)
+    # Static: each new cache length compiles its own graph.
+    compiled = torch.compile(model, backend=luminal_backend, dynamic=False)
 
     input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
 

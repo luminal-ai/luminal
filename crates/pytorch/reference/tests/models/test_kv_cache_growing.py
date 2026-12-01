@@ -27,7 +27,6 @@ def test_kv_cache_growing(device: torch.device, monkeypatch):
     # dynamic shapes off, so each new cache length compiles afresh. Set for
     # this test only: later tests rely on torch's defaults (LUM-1855).
     monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
-    monkeypatch.setattr(torch._dynamo.config, "automatic_dynamic_shapes", False)
 
     config = LlamaConfig(
         hidden_size=64,
@@ -40,7 +39,8 @@ def test_kv_cache_growing(device: torch.device, monkeypatch):
         use_cache=True,
     )
     model = LlamaForCausalLM(config).eval().to(device)
-    compiled = torch.compile(model, backend=luminal_backend)
+    # Static: each new cache length compiles its own graph.
+    compiled = torch.compile(model, backend=luminal_backend, dynamic=False)
 
     input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
 

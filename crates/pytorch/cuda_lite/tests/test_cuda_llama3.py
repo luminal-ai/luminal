@@ -106,7 +106,7 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, c
     torch._dynamo.reset()
 
     with (
-        torch._dynamo.config.patch(automatic_dynamic_shapes=False, cache_size_limit=8),
+        torch._dynamo.config.patch(cache_size_limit=8),
         resetting_dynamo(),
     ):
         config = AutoConfig.from_pretrained("NousResearch/Meta-Llama-3.1-8B-Instruct")
@@ -121,7 +121,7 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, c
             .eval()
             .to(device)
         )
-        compiled = torch.compile(model, backend=inspector_backend)
+        compiled = torch.compile(model, backend=inspector_backend, dynamic=False)
 
         first_input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
         torch._dynamo.mark_dynamic(first_input_ids, 1, min=2, max=16)
