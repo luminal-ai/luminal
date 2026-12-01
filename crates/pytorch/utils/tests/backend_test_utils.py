@@ -283,6 +283,12 @@ def compile_for_test(model, examples, *, dynamic_shapes=None, **options):
     ``dynamic_shapes`` is written the way ``torch.export`` takes it: one
     ``{axis: Dim}`` mapping per positional input. Without one, every shape
     is static.
+
+    The compiled graph is the model's inference graph, as ``torch.export``
+    gives it: calls run without autograd, so no backward is compiled for a
+    model's parameters. AOTAutograd compiles a backward eagerly once a
+    symbolic size is saved for it, and the lowering under test is the
+    forward's.
     """
     inputs = tuple(examples) if isinstance(examples, (tuple, list)) else (examples,)
     backend = _fully_decomposed_backend(**options)
@@ -306,7 +312,8 @@ def compile_for_test(model, examples, *, dynamic_shapes=None, **options):
         )
 
     def run(*args):
-        leaves = torch.utils._pytree.tree_leaves(compiled(*args))
+        with torch.no_grad():
+            leaves = torch.utils._pytree.tree_leaves(compiled(*args))
         return tuple(leaf for leaf in leaves if leaf is not None)
 
     return run
