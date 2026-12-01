@@ -59,6 +59,26 @@ pub(super) fn parse_sympy_expr_with_ranges(
     parse_sympy_expr_inner(expr, sym_to_symbol, ranges).map(|parsed| parsed.expr)
 }
 
+/// The two sides of an equality torch states in sympy's `srepr` form,
+/// `Equality(lhs, rhs)`, each read against this translation's symbols.
+pub(super) fn parse_equality(
+    expr: &str,
+    sym_to_symbol: &HashMap<String, Symbol>,
+    ranges: &HashMap<String, RangeConstraint>,
+) -> Option<(IntExpr, IntExpr)> {
+    let (head, body) = split_head(expr.trim())?;
+    if head != "Equality" {
+        return None;
+    }
+    let [lhs, rhs] = split_top_level_args(body)[..] else {
+        return None;
+    };
+    Some((
+        parse_sympy_expr_inner(lhs, sym_to_symbol, ranges)?.expr,
+        parse_sympy_expr_inner(rhs, sym_to_symbol, ranges)?.expr,
+    ))
+}
+
 pub(super) fn sym_char_ranges(sym_map: &SymDimMap) -> FxHashMap<Symbol, ExprBounds> {
     symbol_bounds(&sym_map.sym_to_symbol, &sym_map.ranges)
 }

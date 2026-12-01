@@ -958,6 +958,34 @@ impl GraphTensor {
     /// assert_eq!(b.dims(), vec![IntExpr::from(2), IntExpr::from(9)]);
     /// ```
     pub fn slice(self, slice: impl ToSlice) -> GraphTensor {
+        self.slice_ranges(slice, true)
+    }
+
+    /// Take a slice whose every end is within its axis, as the caller has
+    /// established: each axis keeps exactly `end - start` elements.
+    ///
+    /// [`slice`](Self::slice) clamps an end past its axis to the axis, as
+    /// PyTorch does, so a symbolic end `n` on an axis of `s` elements keeps
+    /// `min(s, n)`. When `n <= s` is known (a PyTorch program recorded the
+    /// extent as `n` under its guards) the clamp is only noise, and keeps
+    /// the extent from matching the `n` of the tensors it meets. The
+    /// caller is responsible for the bound; a frontend should also check
+    /// it at run time.
+    ///
+    /// ```
+    /// # use luminal::prelude::*;
+    /// # let mut cx = Graph::new();
+    /// let a = cx.tensor(vec![IntExpr::from('s'), IntExpr::from(4)], DType::F32);
+    /// let n = IntExpr::from('n');
+    /// let b = a.slice_within(vec![(IntExpr::from(0), n)]);
+    /// assert_eq!(b.dims(), vec![n, IntExpr::from(4)]);
+    /// ```
+    pub fn slice_within(self, slice: impl ToSlice) -> GraphTensor {
+        self.slice_ranges(slice, false)
+    }
+
+    fn slice_ranges(self, slice: impl ToSlice, clamp: bool) -> GraphTensor {
+        let end_within = |dim: IntExpr, end: IntExpr| if clamp { dim.min(end) } else { end };
         let mut ranges = slice.to_range_vec();
         ranges.extend(
             self.dims()
@@ -974,7 +1002,7 @@ impl GraphTensor {
             let mut starts = vec![];
             for (dim, (start, end)) in self.dims().into_iter().zip(ranges) {
                 starts.push(start);
-                new_dims.push(dim.min(end) - start);
+                new_dims.push(end_within(dim, end) - start);
             }
             // The seam node's own parameters ARE the view: parent axis p
             // reads out coordinate p plus its start.
@@ -1005,7 +1033,7 @@ impl GraphTensor {
             // No start slices so no iota needed, just reduce the shape down
             let mut new_dims = self.dims();
             for (sh, (_, end)) in new_dims.iter_mut().zip(&ranges) {
-                *sh = sh.min(*end);
+                *sh = end_within(*sh, *end);
             }
             let current_dims = self.dims();
             let value = self.graph().logical.apply_movement(

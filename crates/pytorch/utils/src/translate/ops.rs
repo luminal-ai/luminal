@@ -332,8 +332,65 @@ impl Translator<'_> {
             return Ok(util::axis_slice(x, dim, start, extent));
         }
         let mut ranges: Vec<(IntExpr, IntExpr)> = x.dims().iter().map(|d| (0.into(), *d)).collect();
-        ranges[dim] = (start, start + extent);
+        ranges[dim] = (start, end);
+        if self.slice_end_within(node, dim, start, end, x.dims()[dim])? {
+            return Ok(x.slice_within(ranges));
+        }
         Ok(x.slice(ranges))
+    }
+
+    /// Whether a unit-step slice's `end` is within the axis it slices, so
+    /// that the slice keeps exactly `end - start` elements, without
+    /// PyTorch's clamp to the axis.
+    ///
+    /// The clamp is `min(size, end)`, and for a symbolic end it does not
+    /// simplify: `x[:n]` of an axis of `s` elements keeps `min(s, n)`, an
+    /// extent that matches no `n` it meets (a broadcast against an
+    /// `n`-element tensor fails). torch records the extent it proved under
+    /// the guards a call must pass: when that is `end - start`, `end <=
+    /// size` holds on every call the program accepts, and the clamp is
+    /// dropped. The bound is a runtime check of the plan as well, so a call
+    /// that reaches the program some other way is refused rather than read
+    /// past the axis.
+    fn slice_end_within(
+        &mut self,
+        node: &Node,
+        dim: usize,
+        start: IntExpr,
+        end: IntExpr,
+        size: IntExpr,
+    ) -> Result<bool> {
+        let exact = (end - start).simplify();
+        let clamped = size.min(end) - start;
+        if util::same_dim(clamped, exact) {
+            // The clamp simplifies away by itself.
+            return Ok(false);
+        }
+        // A symbol with no guard (unbacked, as a `ShapesSpec` makes one):
+        // torch records the clamp, and asserts in the graph that it equals
+        // the exact extent. That assertion is already a runtime check of
+        // the plan.
+        if self.asserted_equal(clamped, exact) {
+            return Ok(true);
+        }
+        let Some(name) = Self::tensor_output_names(node).into_iter().next() else {
+            return Ok(false);
+        };
+        let recorded = self.tensor_meta_to_shape(self.tensor_meta(&name)?)?;
+        if !recorded
+            .get(dim)
+            .is_some_and(|extent| util::same_dim(*extent, exact))
+        {
+            return Ok(false);
+        }
+        self.checks.push(crate::RuntimeCheck {
+            condition: size.gte(end),
+            message: format!(
+                "slice {name}: end {end} is past the axis's {size} elements; the program \
+                 was traced for calls where it is not"
+            ),
+        });
+        Ok(true)
     }
 
     pub(super) fn translate_select(&mut self, node: &Node) -> Result<GraphTensor> {

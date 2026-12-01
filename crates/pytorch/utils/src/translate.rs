@@ -236,6 +236,9 @@ struct Translator<'a> {
     widened: HashMap<(NodeIndex, Discriminant<DType>), GraphTensor>,
     /// The runtime checks torch asserts in the graph, as read so far.
     checks: Vec<RuntimeCheck>,
+    /// The equalities among those checks, as `(lhs, rhs)`: each holds on
+    /// every call the plan accepts, because the plan checks it.
+    equalities: Vec<(IntExpr, IntExpr)>,
 }
 
 /// Read one dimension expression a caller stated in sympy's `srepr`
@@ -314,6 +317,7 @@ pub fn translate_with_cpu_gelu_semantics(
         storage_geometries: HashMap::new(),
         widened: HashMap::new(),
         checks: Vec::new(),
+        equalities: Vec::new(),
     };
 
     let kinds: HashMap<String, InputKind> = parsed
@@ -1034,6 +1038,9 @@ impl Translator<'_> {
         if condition.as_num() == Some(1) {
             return;
         }
+        if let Some(sides) = self.asserted_equality(&node.inputs[0].arg) {
+            self.equalities.push(sides);
+        }
         let message = node
             .inputs
             .get(1)
@@ -1044,6 +1051,25 @@ impl Translator<'_> {
             .unwrap_or("Runtime assertion failed")
             .to_string();
         self.checks.push(RuntimeCheck { condition, message });
+    }
+
+    /// The two sides of a symbolic bool that is an equality, as torch
+    /// recorded it.
+    fn asserted_equality(&self, arg: &Argument) -> Option<(IntExpr, IntExpr)> {
+        let Argument::SymBool(value) = arg else {
+            return None;
+        };
+        let source = self.symbolic_value_source(&value.as_sym_bool.as_name)?;
+        sympy::parse_equality(source, &self.symbols, &self.ranges)
+    }
+
+    /// Whether the graph asserts `a == b` (in either order): then it holds
+    /// on every call the plan accepts.
+    pub(super) fn asserted_equal(&self, a: IntExpr, b: IntExpr) -> bool {
+        self.equalities.iter().any(|(lhs, rhs)| {
+            (util::same_dim(*lhs, a) && util::same_dim(*rhs, b))
+                || (util::same_dim(*lhs, b) && util::same_dim(*rhs, a))
+        })
     }
 
     fn dispatch(&mut self, node: &Node) -> Result<()> {
