@@ -347,23 +347,27 @@ def test_a_graph_compiled_outside_dynamo_is_keyed(device):
     assert _nonce_keys(lambda: compiler(gm, fakes)) == []
 
 
-def test_a_tensor_built_from_a_symbolic_value_is_keyed(device, monkeypatch):
+def test_a_tensor_built_from_a_symbolic_value_is_keyed(device):
     """Dynamo writes ``torch.tensor`` of a symbolic value as
     ``torch._refs.tensor``, which AOTAutograd's key does not list; it is
     marked cacheable for the compile, so the graph is keyed."""
+    from torch.fx.experimental.dynamic_spec import IntVar
 
     def program(t, n):
         return torch.where(torch.tensor(n > 3, device=t.device), t, -t)
 
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
     t = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
         device
     )
-    compiled = torch.compile(program, backend=luminal_backend, fullgraph=True)
+    compiled = torch.compile(
+        program,
+        backend=luminal_backend,
+        fullgraph=True,
+        dynamic_shapes=ShapesSpec(params={"n": IntVar("n", min=0, max=16)}),
+    )
 
     def run():
         with torch.no_grad():
-            # The second value makes `n` symbolic.
             for n in (5, 6):
                 torch.testing.assert_close(compiled(t, n), program(t, n), **_TOLERANCE)
 

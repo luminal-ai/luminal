@@ -213,8 +213,12 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
     torch.manual_seed(0)
     x = torch.randn(4, 3, device=device)
     counter = CompileCounter(_compiler())
-    # The second value recompiles the frame with a symbolic integer.
-    with torch._dynamo.config.patch(cache_size_limit=4):
+    # Only Dynamo's automatic promotion makes an ``int`` symbolic with no
+    # lower bound: a ``ShapesSpec`` ``IntVar`` is guarded nonnegative, so a
+    # negative value never reaches the graph that way. The promotion (the
+    # second value recompiles the frame with a symbolic integer) is pinned on
+    # here rather than left to the global setting.
+    with torch._dynamo.config.patch(automatic_dynamic_shapes=True, cache_size_limit=4):
         compiled = torch.compile(program, backend=counter)
         for n in (3, 4, 5):
             _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")
