@@ -1035,6 +1035,103 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             .ruleset("interval_expr"),
         );
 
+        // Bounds of a remainder and of a quotient by a positive literal, and
+        // the min/max collapse they enable. These are the literal-divisor
+        // cases of the tensor e-graph's "bounds of IntTruncRem", "bounds of
+        // IntTruncDiv" and "IntMin/IntMax collapses when bounds decide the
+        // winner" rules (egglog_preamble.egg). Every one of them only sets a
+        // bound on a term that already exists or unions a term with one of
+        // its own operands, so none of them creates a term.
+        //
+        // `x % n` never exceeds `n - 1`, whatever the sign of `x`: the
+        // remainder of a negative dividend is not positive.
+        p.add_rule(
+            Rule::new()
+                .fact(peq(v("?e"), modd(v("?x"), num(v("?n")))))
+                .when(vec![pgte(v("?n"), i64(1))])
+                .set(interval_upper(v("?e")), psub(v("?n"), i64(1)))
+                .ruleset("interval_expr")
+                .name("interval-mod-upper"),
+        );
+        // It is at least 0 only for a non-negative dividend (`-1 % 8` is -1).
+        p.add_rule(
+            Rule::new()
+                .facts(vec![
+                    peq(v("?e"), modd(v("?x"), num(v("?n")))),
+                    peq(v("?lo"), interval_lower(v("?x"))),
+                ])
+                .when(vec![pgte(v("?n"), i64(1)), pgte(v("?lo"), i64(0))])
+                .set(interval_lower(v("?e")), i64(0))
+                .ruleset("interval_expr")
+                .name("interval-mod-lower-nonnegative"),
+        );
+        // `x / n` is monotone in `x`. The non-negative dividend keeps the
+        // bounds true whether the division truncates or floors.
+        p.add_rule(
+            Rule::new()
+                .facts(vec![
+                    peq(v("?e"), div(v("?x"), num(v("?n")))),
+                    peq(v("?lo"), interval_lower(v("?x"))),
+                ])
+                .when(vec![pgte(v("?n"), i64(1)), pgte(v("?lo"), i64(0))])
+                .set(interval_lower(v("?e")), pdiv(v("?lo"), v("?n")))
+                .ruleset("interval_expr")
+                .name("interval-div-lower-nonnegative"),
+        );
+        p.add_rule(
+            Rule::new()
+                .facts(vec![
+                    peq(v("?e"), div(v("?x"), num(v("?n")))),
+                    peq(v("?lo"), interval_lower(v("?x"))),
+                    peq(v("?hi"), interval_upper(v("?x"))),
+                ])
+                .when(vec![pgte(v("?n"), i64(1)), pgte(v("?lo"), i64(0))])
+                .set(interval_upper(v("?e")), pdiv(v("?hi"), v("?n")))
+                .ruleset("interval_expr")
+                .name("interval-div-upper-nonnegative"),
+        );
+        // A min or max whose operand ranges do not overlap is the operand
+        // the ranges pick. `interval-min-right-identity` and
+        // `interval-max-right-identity` above are the literal-operand cases;
+        // they stay because they fire a round before the literal's own
+        // bounds exist.
+        p.add_rule(
+            rewrite("interval-min-picks-left", min(v("?a"), v("?b")), v("?a"))
+                .when(vec![
+                    peq(v("?hi"), interval_upper(v("?a"))),
+                    peq(v("?lo"), interval_lower(v("?b"))),
+                    pgte(v("?lo"), v("?hi")),
+                ])
+                .ruleset("interval_expr"),
+        );
+        p.add_rule(
+            rewrite("interval-min-picks-right", min(v("?a"), v("?b")), v("?b"))
+                .when(vec![
+                    peq(v("?hi"), interval_upper(v("?b"))),
+                    peq(v("?lo"), interval_lower(v("?a"))),
+                    pgte(v("?lo"), v("?hi")),
+                ])
+                .ruleset("interval_expr"),
+        );
+        p.add_rule(
+            rewrite("interval-max-picks-left", max(v("?a"), v("?b")), v("?a"))
+                .when(vec![
+                    peq(v("?lo"), interval_lower(v("?a"))),
+                    peq(v("?hi"), interval_upper(v("?b"))),
+                    pgte(v("?lo"), v("?hi")),
+                ])
+                .ruleset("interval_expr"),
+        );
+        p.add_rule(
+            rewrite("interval-max-picks-right", max(v("?a"), v("?b")), v("?b"))
+                .when(vec![
+                    peq(v("?lo"), interval_lower(v("?b"))),
+                    peq(v("?hi"), interval_upper(v("?a"))),
+                    pgte(v("?lo"), v("?hi")),
+                ])
+                .ruleset("interval_expr"),
+        );
+
         // The bounds are analysis results, not terms. A serialized e-graph
         // shows each one as a node in the class of its value, with the
         // bounded expression as its child: for `s` in [0, 127] the literal

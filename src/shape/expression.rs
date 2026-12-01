@@ -1412,6 +1412,73 @@ mod tests {
     }
 
     #[test]
+    fn test_interval_remainder_bounds() {
+        let p = expr('p');
+        let unbounded = intervals_of(&[('p', 0, i64::MAX)]);
+        let wrapped = p % 8;
+
+        // A remainder by 8 of a non-negative value lies in [0, 7].
+        assert_eq!(wrapped.gte(0).simplify_with_intervals(&unbounded), expr(1));
+        assert_eq!(wrapped.lt(9).simplify_with_intervals(&unbounded), expr(1));
+        assert_eq!(
+            (wrapped + 1).min(8).simplify_with_intervals(&unbounded),
+            (wrapped + 1).simplify_with_intervals(&unbounded)
+        );
+        // The two halves of a ring buffer split at a wrapped position always
+        // add up to the ring.
+        let ring = (expr(8) - (wrapped + 1)) + (wrapped + 1).min(8);
+        assert_eq!(ring.simplify_with_intervals(&unbounded), expr(8));
+
+        // The upper bound holds for any dividend, the lower bound only for a
+        // non-negative one: -1 % 8 is -1.
+        let signed = intervals_of(&[('p', -5, 20)]);
+        assert_eq!(wrapped.lt(9).simplify_with_intervals(&signed), expr(1));
+        assert_ne!(wrapped.gte(0).simplify_with_intervals(&signed), expr(1));
+    }
+
+    #[test]
+    fn test_interval_quotient_bounds() {
+        let p = expr('p');
+        let unbounded = intervals_of(&[('p', 0, i64::MAX)]);
+        let half = (p + 257) / 2;
+
+        // (p + 257) / 2 is at least 128 for a non-negative p.
+        assert_eq!(half.gte(128).simplify_with_intervals(&unbounded), expr(1));
+        assert_ne!(half.gte(129).simplify_with_intervals(&unbounded), expr(1));
+        // A crop narrower than the smallest source it can see is the crop.
+        assert_eq!(
+            half.min(160).min(64).simplify_with_intervals(&unbounded),
+            expr(64)
+        );
+
+        // With an upper bound on p the quotient is bounded above too.
+        let bounded = intervals_of(&[('p', 0, 64)]);
+        assert_eq!(
+            half.min(160).simplify_with_intervals(&bounded),
+            half.simplify_with_intervals(&bounded)
+        );
+        assert_eq!(half.lt(161).simplify_with_intervals(&bounded), expr(1));
+        assert_ne!(half.lt(160).simplify_with_intervals(&bounded), expr(1));
+    }
+
+    #[test]
+    fn test_interval_min_max_pick_the_operand_the_ranges_decide() {
+        let (s, t) = (expr('s'), expr('t'));
+        // The ranges may touch: s <= 10 <= t.
+        let apart = intervals_of(&[('s', 0, 10), ('t', 10, 20)]);
+        assert_eq!(s.min(t).simplify_with_intervals(&apart), s);
+        assert_eq!(t.min(s).simplify_with_intervals(&apart), s);
+        assert_eq!(s.max(t).simplify_with_intervals(&apart), t);
+        assert_eq!(t.max(s).simplify_with_intervals(&apart), t);
+
+        // Overlapping ranges decide nothing.
+        let overlapping = intervals_of(&[('s', 0, 10), ('t', 9, 20)]);
+        for undecided in [s.min(t), t.min(s), s.max(t), t.max(s)] {
+            assert_eq!(undecided.simplify_with_intervals(&overlapping).len(), 3);
+        }
+    }
+
+    #[test]
     fn test_lt_mod_shortcut_requires_literal_bound() {
         let z = expr('z');
         let range = expr(651) / 4; // 162
