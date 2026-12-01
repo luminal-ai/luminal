@@ -1150,6 +1150,13 @@ impl<E: Into<IntegerExpression>> BitOrAssign<E> for IntegerExpression {
     }
 }
 
+/// The shortest spelling of the root class, or `None` when it has no term.
+/// Every node of a class spells the same class, so one extraction covers it.
+fn extract_root(serialized: &SerializedEGraph) -> Option<IntegerExpression> {
+    let root = serialized.eclasses[serialized.roots.first()?].1.first()?;
+    extract_expr(serialized, root, &mut FxHashMap::default())
+}
+
 #[tracing::instrument(skip_all)]
 fn egglog_simplify(e: IntegerExpression) -> IntegerExpression {
     let cache = SIMPLIFY_CACHE.get_or_init(|| {
@@ -1183,12 +1190,7 @@ fn egglog_simplify(e: IntegerExpression) -> IntegerExpression {
     egraph.run_program(commands).unwrap();
     let (sort, value) = egraph.eval_expr(&var!("expr_root")).unwrap();
     let serialized = SerializedEGraph::new(&egraph, vec![(sort, value)]);
-    let simplified = serialized.eclasses[serialized.roots.first().unwrap()]
-        .1
-        .iter()
-        .map(|root| extract_expr(&serialized, root, &mut FxHashMap::default()).unwrap_or(e))
-        .min_by_key(|e| e.len())
-        .unwrap();
+    let simplified = extract_root(&serialized).unwrap_or(e);
     cache.lock().unwrap().push(e, simplified);
     simplified
 }
@@ -1401,6 +1403,20 @@ mod tests {
         let x = expr('x');
         let new = (x - 255).substitute('x', x / 2).simplify();
         assert_eq!(new.len(), 5);
+    }
+
+    #[test]
+    fn test_simplify_after_substituting_zero() {
+        // `substitute` splices the value in without folding, so the
+        // simplifier is handed `(0 / 7) * (1 / 7 + (0 / 2) / 2)`. Every
+        // subterm is 0, so the class of 0 fills with terms that mention 0
+        // again: a large e-graph, cyclic everywhere, for a 13-term input.
+        // Extraction used to recurse as deep as that e-graph and overflow
+        // the stack.
+        let (y, z) = (expr('y'), expr('z'));
+        let product = (z / 7) * (y / 7 + (z / 2) / 2);
+        let at_zero = product.substitute('z', 0).substitute('y', 1);
+        assert_eq!(at_zero.simplify(), expr(0));
     }
 
     #[test]
