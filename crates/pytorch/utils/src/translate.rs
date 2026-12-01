@@ -47,6 +47,8 @@ mod index;
 mod index_tests;
 #[cfg(test)]
 mod integer_carrier_tests;
+#[cfg(test)]
+mod layer_norm_tests;
 mod linalg;
 #[cfg(test)]
 mod matmul_tests;

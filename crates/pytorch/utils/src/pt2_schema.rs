@@ -536,3 +536,25 @@ pub struct WeightEntry {
     pub path_name: String,
     pub tensor_meta: TensorMeta,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Argument;
+
+    /// A float scalar must arrive as the f64 torch wrote. Each decimal here
+    /// is one that `serde_json`'s default float parser reads one unit in the
+    /// last place off; `float_roundtrip` reads it exactly.
+    #[test]
+    fn float_scalars_parse_to_the_nearest_f64() {
+        for (text, bits) in [
+            ("1.0000000000000003e-05", 0x3ee4_f8b5_88e3_68f2_u64),
+            ("1.0000013000000001e-05", 0x3ee4_f8b7_5249_0010_u64),
+            ("0.10000007300000001", 0x3fb9_999a_d321_f2e7_u64),
+        ] {
+            let json = format!(r#"{{"as_float": {text}}}"#);
+            let argument: Argument = serde_json::from_str(&json).unwrap();
+            let parsed = argument.as_float().expect("a float argument");
+            assert_eq!(parsed.to_bits(), bits, "{text} parsed as {parsed:e}");
+        }
+    }
+}

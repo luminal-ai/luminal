@@ -6,7 +6,9 @@ edition.workspace = true
 [dependencies]
 luminal = { path = "../../.." }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: the default float parser can be one unit in the last
+# place off; every f64 read from JSON must be the value that was written.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 zip = "2"
 anyhow = "1"
 tracing = "0.1"

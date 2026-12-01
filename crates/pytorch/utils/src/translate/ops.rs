@@ -766,11 +766,21 @@ impl Translator<'_> {
             .unwrap_or_else(|_| vec![x.rank() as i64]);
         let weight = self.optional_operand_at_compute(&node.inputs[2])?;
         let bias = self.optional_operand_at_compute(&node.inputs[3])?;
-        let eps = self.get_float_arg(node, 4).unwrap_or(1e-5) as f32;
+        // ATen adds epsilon in the dtype it computes in: rounded to f32 for
+        // F32 and for the half dtypes (whose math runs in F32), and the
+        // full f64 scalar for F64. The scalar therefore stays f64 here and
+        // each constant below takes the dtype of the variance it joins.
+        let eps = self.get_float_arg(node, 4).unwrap_or(1e-5);
         let rank = x.rank();
         let n = normalized.len().min(rank);
         let axes: Vec<usize> = (rank - n..rank).collect();
-        let mut out = x.layer_norm(axes.clone(), eps);
+        // out = (x - mean) * rstd, with rstd = 1 / sqrt(mean((x - mean)^2) + eps).
+        let centered = x.mean_norm(axes.clone());
+        let variance = (centered * centered).mean(axes.clone());
+        let scale = (variance + self.constant_like(variance, eps))
+            .sqrt()
+            .reciprocal();
+        let mut out = scale.expand_to_shape_on_axes(centered.dims(), axes.clone()) * centered;
         if let Some(weight) = weight {
             let (o, w) = util::broadcast_binary(out, weight);
             out = o * w;
@@ -781,8 +791,7 @@ impl Translator<'_> {
         }
         let mean = x.mean(axes.clone());
         let var = x.var_options(axes.clone(), 0);
-        let eps_const = self.cx.constant_f32(eps).expand_rhs(var.dims());
-        let rstd = (var + eps_const).sqrt().reciprocal();
+        let rstd = (var + self.constant_like(var, eps)).sqrt().reciprocal();
         // `native_layer_norm` returns (out, mean, rstd) with the normalized
         // axes kept as size-1 extents; `layer_norm` returns just `out`.
         if node.outputs.len() > 1 {
