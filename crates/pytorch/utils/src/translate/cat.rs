@@ -3,6 +3,26 @@ use luminal::prelude::*;
 
 use super::convert;
 
+/// Cat may ignore a symbolically empty operand under an export guard. Its
+/// metadata can then spell the result extent differently from the algebraic
+/// sum of all operands. Preserve that declared shape for downstream views and
+/// broadcasts, using the same guarded row-major map as ATen reshape.
+pub(super) fn exported_shape(value: GraphTensor, shape: &[IntExpr]) -> Result<GraphTensor> {
+    ensure!(
+        value.rank() == shape.len(),
+        "cat: exported result rank differs"
+    );
+    for (actual, declared) in value.dims().iter().zip(shape) {
+        if let (Some(actual), Some(declared)) = (actual.as_num(), declared.as_num()) {
+            ensure!(
+                actual == declared,
+                "cat: exported static extent differs ({actual} vs {declared})"
+            );
+        }
+    }
+    Ok(super::util::reshape_tensor(value, shape))
+}
+
 /// ATen cat geometry, shared by ordinary tensors and each complex component.
 /// Only a statically known `(0,)` is rank-neutral. Export hints must never
 /// decide whether an operand contributes to a later execution.
@@ -53,10 +73,71 @@ pub(super) fn concatenate(
         if acc.dims()[axis].to_usize() == Some(0) {
             acc = convert(next, dtype);
         } else if next.dims()[axis].to_usize() != Some(0) {
-            acc = acc.concat_along(convert(next, dtype), axis);
+            let next = convert(next, dtype);
+            let extent = acc.dims()[axis] + next.dims()[axis];
+            acc = if extent.as_num().is_none()
+                && let Some(size) = super::util::additive_constant(extent)
+            {
+                concatenate_fixed_extent(acc, next, axis, size.into())
+            } else {
+                acc.concat_along(next, axis)
+            };
         }
     }
     Ok(acc)
+}
+
+/// The same clamped-view/select construction as the frontend concat, with a
+/// constant extent proved by cancellation before recording any intermediate.
+/// Recording an unsimplified sum and then changing its shape creates competing
+/// strided-layout derivations when that sum later unifies with a fixed extent.
+fn concatenate_fixed_extent(
+    left: GraphTensor,
+    right: GraphTensor,
+    axis: usize,
+    extent: IntExpr,
+) -> GraphTensor {
+    use luminal::graph::MapEntry;
+    let mut shape = left.dims();
+    let split = shape[axis];
+    shape[axis] = extent;
+    let view = |value: GraphTensor, right_side: bool| {
+        let entries: Vec<_> = shape
+            .iter()
+            .enumerate()
+            .map(|(i, size)| {
+                let coord = MapEntry::Coord {
+                    from_end: shape.len() - 1 - i,
+                    extent: *size,
+                };
+                if i != axis {
+                    coord
+                } else if right_side {
+                    MapEntry::Max(
+                        Box::new(MapEntry::Add(
+                            Box::new(coord),
+                            Box::new(MapEntry::Lit(-split)),
+                        )),
+                        Box::new(MapEntry::Lit(0.into())),
+                    )
+                } else {
+                    MapEntry::Min(Box::new(coord), Box::new(MapEntry::Lit(split - 1)))
+                }
+            })
+            .collect();
+        let id = value.graph().logical.view_op(
+            &(value.id, value.dims()),
+            &entries,
+            shape.clone(),
+            value.dtype,
+        );
+        GraphTensor::from_id(id, shape.clone(), value.graph_ref, value.dtype)
+    };
+    let condition = left
+        .graph()
+        .iota(shape.clone(), |coords| coords[axis].lt(split))
+        .cast(DType::Bool);
+    condition.select(view(left, false), view(right, true))
 }
 
 #[cfg(test)]
@@ -72,6 +153,53 @@ mod tests {
     };
 
     const COMPLEX_FLOAT: u32 = 10;
+
+    #[test]
+    fn complementary_symbolic_windows_recover_the_fixed_extent() {
+        let mut graph = Graph::new();
+        let p = IntExpr::from('p') % 8usize;
+        let left = graph.named_tensor("left", vec![7 - p, 64.into()], DType::F32);
+        let right = graph.named_tensor("right", vec![1 + p, 64.into()], DType::F32);
+        let joined = super::concatenate(vec![left, right], 0, DType::F32).unwrap();
+        assert_eq!(joined.dims()[0], 8);
+        assert_eq!(
+            joined.flatten().split_dims(0, 512).dims(),
+            vec![IntExpr::from(1), IntExpr::from(512)]
+        );
+        assert_eq!(
+            super::super::util::additive_constant((7 - p) + (2 + p)),
+            Some(9)
+        );
+        assert_eq!(
+            super::super::util::additive_constant((7 - p) + (2 + p * 2)),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_window_guard_preserves_the_exported_cat_shape() {
+        let mut graph = Graph::new();
+        let end = IntExpr::from('p') % 8usize + 1;
+        let left = graph.named_tensor("left", vec![8 - end], DType::Int);
+        let right = graph.named_tensor("right", vec![end], DType::Int);
+        let joined = super::concatenate(vec![left, right], 0, DType::Int).unwrap();
+        assert_eq!(joined.dims(), vec![IntExpr::from(8)]);
+        // The exported path guards p % 8 == 7 and omits the empty operand
+        // from its shape expression. p itself remains a runtime argument.
+        let declared = super::exported_shape(joined, &[end]).unwrap();
+        assert_eq!(declared.dims(), vec![end]);
+        let mask = graph.named_tensor("mask", vec![end], DType::Bool);
+        let (value, mask) = super::super::util::broadcast_binary(declared, mask);
+        assert_eq!(value.dims(), mask.dims());
+    }
+
+    #[test]
+    fn exported_cat_shape_does_not_accept_incompatible_static_extents() {
+        let mut graph = Graph::new();
+        let value = graph.named_tensor("value", vec![8], DType::F32);
+        assert!(super::exported_shape(value, &[7.into()]).is_err());
+        assert!(super::exported_shape(value, &[1.into(), 8.into()]).is_err());
+    }
 
     fn program(tensors: &[(&str, u32, &[i64])], names: &[&str], axis: Option<i64>) -> ParsedPT2 {
         let mut args = vec![input(

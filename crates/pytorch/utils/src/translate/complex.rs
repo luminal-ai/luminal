@@ -2293,6 +2293,9 @@ impl Translator<'_> {
             dim,
             component_dtype,
         )?;
+        let shape = self.output_meta_shape(node)?;
+        let real = super::cat::exported_shape(real, &shape)?;
+        let imag = super::cat::exported_shape(imag, &shape)?;
         self.store_complex(output_name, ComplexTensor::new(real, imag, dtype));
         Ok(())
     }
