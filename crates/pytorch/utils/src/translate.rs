@@ -269,16 +269,45 @@ pub fn parse_dim_expr(translation: &Translation, expr: &str) -> Result<IntExpr> 
 
 /// Translate a parsed PT2 program into the recorder frontend.
 pub fn translate(parsed: &ParsedPT2) -> Result<Translation> {
-    translate_with_cpu_gelu_semantics(parsed, None)
+    errors_not_panics(|| translate_graph(parsed))
 }
 
-/// Translate with the CPU GELU edge semantics observed from the originating
-/// PyTorch process. They are part of the authored CPU operation's observable
-/// behavior and cannot be reconstructed reliably from host feature flags.
-pub fn translate_with_cpu_gelu_semantics(
-    parsed: &ParsedPT2,
-    cpu_gelu_semantics: Option<CpuGeluSemantics>,
-) -> Result<Translation> {
+/// Run `translate`, refusing as an error a translation that trips an
+/// assertion, in core or here, rather than panicking: the caller gets a
+/// refusal that says what failed, and its process lives. The assertion is
+/// a bug all the same.
+fn errors_not_panics<T>(translate: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_else(|| "a panic with no message".to_string());
+            Err(anyhow::anyhow!(
+                "translation failed on an internal assertion, a bug in Luminal's translator \
+                 or core: {message}"
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod errors_not_panics_tests {
+    #[test]
+    fn a_panic_is_an_error_that_says_what_failed() {
+        let refused = super::errors_not_panics(|| -> anyhow::Result<()> {
+            panic!("expand: axis 0 is s46, only size-1 axes broadcast")
+        })
+        .expect_err("a panic is refused");
+        let message = format!("{refused:#}");
+        assert!(message.contains("internal assertion"), "{message}");
+        assert!(message.contains("only size-1 axes broadcast"), "{message}");
+    }
+}
+
+fn translate_graph(parsed: &ParsedPT2) -> Result<Translation> {
     let mut tensors: Vec<(&String, &TensorMeta)> = parsed
         .program
         .graph_module

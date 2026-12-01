@@ -151,11 +151,20 @@ impl Translator<'_> {
     }
 
     /// Right-aligned broadcast to `target` (prepends size-1 dims, expands).
-    fn idx_broadcast_to(&mut self, mut t: GraphTensor, target: &[IntExpr]) -> GraphTensor {
+    /// `t` broadcast to `target`, or a refusal naming both shapes when it
+    /// does not broadcast (rather than core's assertion).
+    fn idx_broadcast_to(&mut self, mut t: GraphTensor, target: &[IntExpr]) -> Result<GraphTensor> {
+        if !idx_can_broadcast_to(&t.dims(), target) {
+            bail!(
+                "indexing: a tensor of shape {:?} does not broadcast to {:?}",
+                t.dims(),
+                target
+            );
+        }
         while t.rank() < target.len() {
             t = t.expand_dim(0, 1usize);
         }
-        t.expand(target.to_vec())
+        Ok(t.expand(target.to_vec()))
     }
 
     /// Slice `updates` down to `shape` along every axis whose extent differs.
@@ -174,12 +183,15 @@ impl Translator<'_> {
 
     /// Broadcast every present index tensor to their common shape and
     /// return that shape.
-    fn idx_broadcast_indices(&mut self, tensors: &mut [Option<GraphTensor>]) -> Vec<IntExpr> {
+    fn idx_broadcast_indices(
+        &mut self,
+        tensors: &mut [Option<GraphTensor>],
+    ) -> Result<Vec<IntExpr>> {
         let present: Vec<usize> = (0..tensors.len())
             .filter(|d| tensors[*d].is_some())
             .collect();
         if present.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut current = tensors[present[0]].unwrap();
         for &axis in &present[1..] {
@@ -197,10 +209,10 @@ impl Translator<'_> {
                     .zip(&shape)
                     .all(|(a, b)| util::same_dim(*a, *b));
             if !aligned {
-                tensors[axis] = Some(self.idx_broadcast_to(t, &shape));
+                tensors[axis] = Some(self.idx_broadcast_to(t, &shape)?);
             }
         }
-        shape
+        Ok(shape)
     }
 
     /// Coordinate per source axis for an advanced-index layout: indexed
@@ -813,7 +825,7 @@ impl Translator<'_> {
             index_for_dim[dim] = Some(self.idx_normalize(t.cast(DType::Int), source.dims()[dim]));
             indexed.push(dim);
         }
-        let bshape = self.idx_broadcast_indices(&mut index_for_dim);
+        let bshape = self.idx_broadcast_indices(&mut index_for_dim)?;
         let (out_dims, block_start, basic) = idx_advanced_layout(&source.dims(), &indexed, &bshape);
         let coords = self.idx_advanced_coords(&out_dims, block_start, &basic, &index_for_dim);
         Ok(source.gather(&coords))
@@ -1290,11 +1302,11 @@ impl Translator<'_> {
             index_for_dim[dim] = Some(self.idx_normalize(t.cast(DType::Int), data.dims()[dim]));
             indexed.push(dim);
         }
-        let bshape = self.idx_broadcast_indices(&mut index_for_dim);
+        let bshape = self.idx_broadcast_indices(&mut index_for_dim)?;
         let (out_dims, block_start, basic) = idx_advanced_layout(&data.dims(), &indexed, &bshape);
         let plan = self.idx_advanced_plan(&out_dims, block_start, &basic, &index_for_dim);
         let updates = self.idx_cast_like(values, data.dtype);
-        let updates = self.idx_broadcast_to(updates, &out_dims);
+        let updates = self.idx_broadcast_to(updates, &out_dims)?;
         Ok(if accumulate {
             self.idx_scatter_reduce(data, plan, updates, IdxReduce::Sum, true)?
         } else {
