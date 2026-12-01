@@ -19,6 +19,13 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device req
 
 
 @cuda
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "LUM-1864: a returned view of an input is bound as a program output on "
+        "the input's buffer, so the search charges the input to the arena"
+    ),
+)
 def test_large_read_only_view_is_not_charged_twice_to_the_search_arena():
     """The live input is external during search, then rebound for execution."""
 

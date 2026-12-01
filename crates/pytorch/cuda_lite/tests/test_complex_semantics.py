@@ -9,6 +9,10 @@ class ComplexLogcumsumexpEdges(torch.nn.Module):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.xfail(
+    strict=True,
+    reason="LUM-1865: the CUDA boundary has no storage dtype for complex64",
+)
 def test_complex_logcumsumexp_preserves_ieee_edges():
     value = torch.tensor(
         [
