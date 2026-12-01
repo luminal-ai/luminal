@@ -49,6 +49,11 @@ def _x():
     return torch.arange(8, dtype=torch.float32, device="cuda").reshape(2, 4)
 
 
+def _pair():
+    """Two disjoint (3, 4) blocks of one storage."""
+    return torch.arange(24, dtype=torch.float32, device="cuda").reshape(2, 3, 4)
+
+
 def _same_as_eager(fn, *make_inputs):
     """Run ``fn`` eagerly and compiled on fresh inputs; the returns, the
     inputs' final contents and the returns' strides must agree. Hands back
@@ -239,8 +244,33 @@ def test_writes_through_storage_sharing_inputs_match_eager():
 
 
 @cuda
-def test_returned_view_at_a_storage_offset_aliases_the_input():
-    """An offset boundary view keeps eager's value, layout, and storage."""
+def test_a_view_of_the_second_of_two_disjoint_inputs_is_bound_on_that_input():
+    """Two inputs that are disjoint views of one storage (two layers' KV
+    caches in one allocation) reach the backend as separate inputs, each at
+    its own offset: AOTAutograd merges aliased inputs into one base only
+    when they overlap. A returned view of the second is a view of THAT
+    input, at its own first element, not of the first input on the
+    storage."""
+
+    def fn(a, b):
+        a.add_(1)
+        return b.t()
+
+    storage, eager_storage = _pair(), _pair()
+    want = fn(eager_storage[0], eager_storage[1])
+    compiled = torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())
+    got = compiled(storage[0], storage[1])
+    torch.testing.assert_close(got, want)
+    torch.testing.assert_close(storage, eager_storage)
+    assert got.data_ptr() == storage[1].data_ptr(), (
+        "the returned tensor is a view of the second input"
+    )
+
+
+@cuda
+def test_returned_view_at_a_storage_offset_is_refused_by_name():
+    """Until the boundary can state a base offset (LUM-852) this is a named
+    refusal, never a tensor holding the wrong row."""
 
     def fn(x):
         return x[1]

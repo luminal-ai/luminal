@@ -233,35 +233,66 @@ def _output_alias_rows(program: Any) -> list[tuple[str, str, int]]:
         name = getattr(spec.arg, "name", None)
         if name is not None and name not in names:
             names.append(name)
-    owner_by_storage: dict[int, str] = {}
+    on_storage: dict[int, list[str]] = {}
     outputs = {
         getattr(spec.arg, "name", None)
         for spec in program.graph_signature.output_specs
         if spec.kind.name == "USER_OUTPUT"
     }
+    inputs = {
+        getattr(spec.arg, "name", None) for spec in program.graph_signature.input_specs
+    }
     # Rows carry the view's element offset RELATIVE to its owner, so the
-    # returned view addresses the owner's storage where eager's does. Two
+    # returned view addresses the owner's storage where eager's does. The
+    # owner is the earlier boundary tensor on that storage whose elements
+    # hold the view: one storage can carry several boundary tensors (two
+    # layers' KV caches in one allocation are disjoint inputs on it). Two
     # outputs that are views of one INTERMEDIATE share a storage too, but
-    # neither is the other's base: a view is only bound on an earlier
-    # output when it lies inside that output's own element span, and
-    # otherwise gets a buffer of its own.
+    # neither need be the other's base: a view no earlier output holds gets
+    # a buffer of its own. A view of the caller's storage that no input
+    # holds is refused by name, never handed back as a copy.
     rows: list[tuple[str, str, int]] = []
     for name in names:
         fake = fakes.get(name)
         if not isinstance(fake, torch.Tensor):
             continue
-        storage = fake.untyped_storage()._cdata
-        owner = owner_by_storage.setdefault(storage, name)
-        if owner == name or name not in outputs:
+        earlier = on_storage.setdefault(fake.untyped_storage()._cdata, [])
+        candidates = list(earlier)
+        earlier.append(name)
+        if not candidates or name not in outputs:
             continue
-        offset = int(fake.storage_offset()) - int(fakes[owner].storage_offset())
-        if owner in outputs:
-            inside = _element_span(fake)
-            holds = _element_span(fakes[owner])
-            if inside is None or holds is None or offset < 0 or offset + inside > holds:
-                continue
-        rows.append((name, owner, offset))
+        held = _holder(fake, [(owner, fakes[owner]) for owner in candidates])
+        if held is not None:
+            rows.append((name, *held))
+        elif any(owner in inputs for owner in candidates):
+            raise UnsupportedBoundary(
+                f"{name}: a returned view of an argument's storage that lies inside no "
+                "single argument is not bound"
+            )
     return rows
+
+
+def _holder(
+    fake: torch.Tensor, candidates: list[tuple[str, torch.Tensor]]
+) -> tuple[str, int] | None:
+    """The candidate that holds ``fake``, and ``fake``'s element offset from
+    that candidate's first element: the one starting nearest at or before
+    ``fake`` (among disjoint tensors on one storage, the only one that can
+    hold it), when its elements reach past ``fake``'s. A span that is
+    symbolic cannot be compared, so that candidate is taken as the holder:
+    a nonzero offset into it is then refused by name downstream."""
+    start = int(fake.storage_offset())
+    before = [
+        (start - int(owner_fake.storage_offset()), owner, owner_fake)
+        for owner, owner_fake in candidates
+        if int(owner_fake.storage_offset()) <= start
+    ]
+    inside = _element_span(fake)
+    for offset, owner, owner_fake in sorted(before, key=lambda c: c[0]):
+        holds = _element_span(owner_fake)
+        if inside is None or holds is None or offset + inside <= holds:
+            return owner, offset
+    return None
 
 
 def _element_span(fake: torch.Tensor) -> int | None:
