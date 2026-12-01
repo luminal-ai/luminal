@@ -95,9 +95,16 @@ impl GraphTensor {
     /// saturation per dim (`IntExpr::egglog_equal` — ruling
     /// 2026-08-13: `a + b` and `b + a` are the same extent, and the
     /// authoring surface must know it, not panic on spelling).
+    /// Whether the two tensors' dims are equal on every call: equal under
+    /// the expression algebra and the facts the graph states
+    /// ([`crate::shape::DimFacts`]).
     pub(crate) fn dims_agree(&self, rhs: &GraphTensor) -> bool {
         let (a, b) = (self.dims(), rhs.dims());
-        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || x.egglog_equal(y))
+        let facts = self.graph().logical.facts();
+        a.len() == b.len()
+            && a.iter()
+                .zip(&b)
+                .all(|(x, y)| x == y || x.egglog_equal_under(*y, facts))
     }
 
     /// The tensor's rank — the public shape surface is dims()/rank()

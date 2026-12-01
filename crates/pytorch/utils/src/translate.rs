@@ -388,6 +388,21 @@ fn translate_graph(
         checks: Vec::new(),
     };
 
+    // What torch guarantees of each dimension on every call: its range.
+    // These are facts the graph's dimensions are compared under; a symbol's
+    // value is unsigned in the runtimes (LUM-1337), so an unstated minimum
+    // is zero.
+    let ranges: Vec<_> = t.symbol_ranges.iter().map(|(s, b)| (*s, *b)).collect();
+    for (symbol, bounds) in ranges {
+        if bounds.min.is_some() || bounds.max.is_some() {
+            t.cx.logical.bound_dimension(
+                symbol,
+                bounds.min.unwrap_or(0),
+                bounds.max.unwrap_or(i64::MAX),
+            );
+        }
+    }
+
     let kinds: HashMap<String, InputKind> = parsed
         .classify_inputs()
         .into_iter()
@@ -906,6 +921,14 @@ impl Translator<'_> {
                 (Some(x), Some(y)) => {
                     if let Some(equal) = sympy::canonical_equal_expr(*x, *y, &self.symbol_ranges) {
                         equal
+                    } else if x.egglog_equal_under(*y, self.cx.logical.facts()) {
+                        // Equal under what torch guarantees on every call
+                        // (its asserted conditions): the shorter spelling.
+                        if x.to_string().len() <= y.to_string().len() {
+                            *x
+                        } else {
+                            *y
+                        }
                     } else {
                         let x = sympy::simplify_expr_with_ranges(*x, &self.symbol_ranges);
                         let y = sympy::simplify_expr_with_ranges(*y, &self.symbol_ranges);
@@ -951,6 +974,7 @@ impl Translator<'_> {
             .map(|(axis, (source, destination))| {
                 if source == destination
                     || sympy::same_expr_with_ranges(*source, *destination, &self.symbol_ranges)
+                    || source.egglog_equal_under(*destination, tensor.graph().logical.facts())
                 {
                     luminal::graph::MapEntry::Coord {
                         from_end: rank - 1 - axis,
@@ -1211,6 +1235,9 @@ impl Translator<'_> {
             })
             .unwrap_or("Runtime assertion failed")
             .to_string();
+        // torch asserts the condition on every call the program serves: it
+        // is also a fact the graph's dimensions are compared under.
+        self.cx.logical.assume(condition);
         self.checks.push(RuntimeCheck { condition, message });
     }
 

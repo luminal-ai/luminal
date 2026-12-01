@@ -106,3 +106,47 @@ def test_a_slice_to_a_dynamic_length_meets_tensors_of_that_length(device):
         with torch.no_grad():
             torch.testing.assert_close(compiled(slots, rows, cache), expected)
         torch.testing.assert_close(cache, expected_cache)
+
+
+def test_a_slice_under_a_shapes_spec_meets_tensors_of_its_length(device):
+    """With a ``ShapesSpec`` the sizes are unbacked: torch cannot guard
+    ``n <= s``, so it records the slice ``slots[:n]`` as ``min(s, n)`` and
+    asserts in the graph that this is ``n``. The assertion is a fact the
+    translated graph compares dimensions under, so the slice meets the ``n``
+    rows it indexes with."""
+    from torch.fx.experimental.dynamic_spec import (
+        STATIC,
+        ShapesSpec,
+        ShapeVar,
+        TensorSpec,
+    )
+
+    def look_up(slots, rows, table):
+        return table[slots[: rows.shape[0]]] + rows
+
+    s = ShapeVar("s", min=2, max=16, optimization_hint=8)
+    n = ShapeVar("n", min=2, max=16, optimization_hint=3)
+    spec = ShapesSpec(
+        params={
+            "slots": TensorSpec([s]),
+            "rows": TensorSpec([n, STATIC]),
+            "table": TensorSpec([STATIC, STATIC]),
+        }
+    )
+    compiled = torch.compile(
+        look_up, backend=luminal_backend, fullgraph=True, dynamic_shapes=spec
+    )
+    table = torch.randn(
+        16, 4, generator=torch.Generator().manual_seed(0), device="cpu"
+    ).to(device)
+    for slots_len, tokens in ((8, 3), (9, 5)):
+        slots = torch.randperm(
+            16, generator=torch.Generator().manual_seed(slots_len), device="cpu"
+        )[:slots_len].to(device)
+        rows = torch.randn(
+            tokens, 4, generator=torch.Generator().manual_seed(tokens), device="cpu"
+        ).to(device)
+        with torch.no_grad():
+            torch.testing.assert_close(
+                compiled(slots, rows, table), look_up(slots, rows, table)
+            )

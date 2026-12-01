@@ -1007,6 +1007,33 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             ])
             .ruleset("interval_expr"),
         );
+        // The same identities with the literal first: the expression rules
+        // keep no commutativity for `min` and `max`, and a frontend writes
+        // `max(1, s)` as readily as `max(s, 1)`.
+        p.add_rule(
+            rewrite(
+                "interval-min-left-identity",
+                min(num(v("?n")), v("?x")),
+                v("?x"),
+            )
+            .when(vec![
+                peq(v("?hi"), interval_upper(v("?x"))),
+                pgte(v("?n"), v("?hi")),
+            ])
+            .ruleset("interval_expr"),
+        );
+        p.add_rule(
+            rewrite(
+                "interval-max-left-identity",
+                max(num(v("?n")), v("?x")),
+                v("?x"),
+            )
+            .when(vec![
+                peq(v("?lo"), interval_lower(v("?x"))),
+                pgte(v("?lo"), v("?n")),
+            ])
+            .ruleset("interval_expr"),
+        );
         p.add_rule(
             rewrite("interval-mod-small", modd(v("?x"), num(v("?n"))), v("?x"))
                 .when(vec![

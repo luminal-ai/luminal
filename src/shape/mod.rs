@@ -3,6 +3,8 @@ pub use symbol::{DynMap, InvalidSymbolName, Symbol};
 mod bounds;
 pub use bounds::{DimensionRange, SymbolBounds, program_dimensions};
 mod expression;
+mod facts;
+pub use facts::DimFacts;
 
 pub use expression::*;
 
