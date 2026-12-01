@@ -1,0 +1,68 @@
+[project]
+name = "luminal_vllm"
+version = "0.1.0"
+description = "Example: Luminal compiling vLLM's piecewise graphs, through vLLM's plugins"
+requires-python = ">=3.12,<3.13"
+# vLLM 0.34 pins torch 2.14.0; vLLM's CPU build names Triton's CPU build by
+# URL. Each is a direct requirement because uv applies an index or URL (see
+# tool.uv.sources) only to a direct requirement: the PyTorch packages vLLM
+# pins would otherwise come from PyPI, built for CUDA. The Luminal packages (on this
+# example's CPU path: luminal_torch_common and the reference compiler and
+# runtime) are this repository's and are installed by setup.sh: as path
+# dependencies here their own sources would pull PyTorch's CUDA build.
+dependencies = [
+  "vllm==0.34.0",
+  "torch==2.14.0",
+  "torchvision==0.29.2",
+  "torchaudio==2.11.1",
+  "torchcodec==0.17.0",
+  "triton",
+]
+
+# vLLM finds the platform and its compiler through these entry points; both
+# stay inactive unless LUMINAL_VLLM names a Luminal backend (see platform.py).
+[project.entry-points."vllm.platform_plugins"]
+luminal = "luminal_vllm.platform:register"
+
+[project.entry-points."vllm.general_plugins"]
+luminal = "luminal_vllm.platform:load_general"
+
+# vLLM 0.34 publishes CPU, CUDA 13 and XPU builds; this example runs the CPU
+# build, with PyTorch's CPU wheels and Triton's CPU build, which vLLM names
+# by URL.
+[[tool.uv.index]]
+name = "vllm-cpu"
+url = "https://wheels.vllm.ai/0.34.0/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+# The CPU wheels this example uses: Triton's is CPython 3.12 on Linux x86-64.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+vllm = { index = "vllm-cpu" }
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+torchcodec = { index = "pytorch-cpu" }
+triton = { url = "https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl" }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/luminal_vllm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: serves a model end to end"]
+
+[dependency-groups]
+dev = ["pytest>=9"]
