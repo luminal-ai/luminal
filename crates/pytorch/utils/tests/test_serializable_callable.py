@@ -94,7 +94,9 @@ def _run_without_compiler(tmp_path, data, calls, load):
         """
         import importlib, importlib.abc, importlib.metadata as metadata, sys
 
-        program_path, calls_path, device, runtime, load, *blocked = sys.argv[1:]
+        program_path, calls_path, device, runtime, load, deterministic, *blocked = (
+            sys.argv[1:]
+        )
 
         class Refuse(importlib.abc.MetaPathFinder):
             def find_spec(self, name, path=None, target=None):
@@ -116,6 +118,10 @@ def _run_without_compiler(tmp_path, data, calls, load):
         import torch
 
         torch.set_float32_matmul_precision("highest")
+        # An aot_compile'd function guards on torch's global state, which
+        # includes whether deterministic algorithms are on: this process runs
+        # under the compiling one's.
+        torch.use_deterministic_algorithms(deterministic == "1")
         with open(program_path, "rb") as file:
             if load == "compiled":
                 compiled = importlib.import_module(runtime).Compiled
@@ -150,6 +156,7 @@ def _run_without_compiler(tmp_path, data, calls, load):
             device,
             RUNTIME,
             load,
+            str(int(torch.are_deterministic_algorithms_enabled())),
             COMPILER,
             FRONTEND,
         ],
@@ -257,27 +264,35 @@ def test_a_training_graph_from_torch_compile_refuses_to_save(device):
         type(compiled).serialize_compile_artifacts(compiled)
 
 
-def test_graphs_torch_cannot_key_each_compile_to_their_own_program(device, monkeypatch):
-    """A graph AOTAutograd cannot compute a cache key for (here a tensor made
-    from a symbolic bool) is keyed by a random draw. Dynamo restores Python's
-    random state around each frame it compiles, so without care the second
-    such graph draws the first one's key and is handed its program from the
-    cache: `second` would return `first`'s values (LUM-1855)."""
+@torch._dynamo.allow_in_graph
+def _doubled(t):
+    return t * 2
 
-    def first(t, n):
-        return torch.where(torch.tensor(n > 3), t, -t)
 
-    def second(t, n):
-        return torch.where(torch.tensor(n > 3), t * 2, -t * 2)
+@torch._dynamo.allow_in_graph
+def _tripled(t):
+    return t * 3
 
-    # The second value of `n` recompiles the frame with a symbolic integer.
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
+
+def test_graphs_torch_cannot_key_each_compile_to_their_own_program(device):
+    """A graph AOTAutograd cannot compute a cache key for is keyed by a
+    random draw. Here each graph calls a Python function Dynamo keeps in the
+    graph (``allow_in_graph``), which the key refuses to hash. Dynamo
+    restores Python's random state around each frame it compiles, so without
+    care the second such graph draws the first one's key and is handed its
+    program from the cache: `second` would return `first`'s values
+    (LUM-1855)."""
+
+    def first(t):
+        return _doubled(t) + 1
+
+    def second(t):
+        return _tripled(t) + 1
+
     t = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
         device
     )
     for fn in (first, second):
         compiled = torch.compile(fn, backend=luminal_backend, fullgraph=True)
         with torch.no_grad():
-            # The second value makes `n` symbolic.
-            for n in (5, 6):
-                torch.testing.assert_close(compiled(t, n), fn(t, n), **_TOLERANCE)
+            torch.testing.assert_close(compiled(t), fn(t), **_TOLERANCE)
