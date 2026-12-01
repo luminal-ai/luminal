@@ -15,7 +15,7 @@ from contextlib import contextmanager
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import CompileCounter
+from backend_test_utils import CompileCounter, resetting_dynamo
 from luminal_torch_reference_compiler import Compiler
 
 luminal_backend = Compiler()
@@ -54,17 +54,12 @@ def _compile_with_capture(model, count_holder, capture_holder):
 
 @contextmanager
 def _explicit_mark_dynamic_mode():
-    prev_auto = torch._dynamo.config.automatic_dynamic_shapes
-    prev_cache_limit = torch._dynamo.config.cache_size_limit
     torch._dynamo.reset()
-    torch._dynamo.config.automatic_dynamic_shapes = False
-    torch._dynamo.config.cache_size_limit = 8
-    try:
+    with (
+        torch._dynamo.config.patch(automatic_dynamic_shapes=False, cache_size_limit=8),
+        resetting_dynamo(),
+    ):
         yield
-    finally:
-        torch._dynamo.config.automatic_dynamic_shapes = prev_auto
-        torch._dynamo.config.cache_size_limit = prev_cache_limit
-        torch._dynamo.reset()
 
 
 def _first_trace_dynamic_axes(capture_holder):
@@ -101,16 +96,11 @@ def _enable_automatic_dynamic():
     drop any cached frames from prior tests in the suite.
     """
     torch._dynamo.reset()
-    prev_auto = torch._dynamo.config.automatic_dynamic_shapes
-    prev_limit = torch._dynamo.config.recompile_limit
-    torch._dynamo.config.automatic_dynamic_shapes = True
-    torch._dynamo.config.recompile_limit = 16
-    try:
+    with (
+        torch._dynamo.config.patch(automatic_dynamic_shapes=True, recompile_limit=16),
+        resetting_dynamo(),
+    ):
         yield
-    finally:
-        torch._dynamo.config.automatic_dynamic_shapes = prev_auto
-        torch._dynamo.config.recompile_limit = prev_limit
-        torch._dynamo.reset()
 
 
 def test_dynamic_seq_via_torch_compile_reuses_compile(device: torch.device):

@@ -1,7 +1,7 @@
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import CompileCounter, compiled_graphs
+from backend_test_utils import CompileCounter, compiled_graphs, resetting_dynamo
 from luminal_torch_cuda_lite_compiler import Compiler
 
 from reference.tests.models.test_llama3 import _assert_bf16_logits_match
@@ -103,13 +103,12 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, c
                     first_trace_axes.append(symbolic)
         return compiler(gm, example_inputs, **kwargs)
 
-    prev_auto = torch._dynamo.config.automatic_dynamic_shapes
-    prev_cache_limit = torch._dynamo.config.cache_size_limit
     torch._dynamo.reset()
-    torch._dynamo.config.automatic_dynamic_shapes = False
-    torch._dynamo.config.cache_size_limit = 8
 
-    try:
+    with (
+        torch._dynamo.config.patch(automatic_dynamic_shapes=False, cache_size_limit=8),
+        resetting_dynamo(),
+    ):
         config = AutoConfig.from_pretrained("NousResearch/Meta-Llama-3.1-8B-Instruct")
         config.use_cache = False
         config._attn_implementation = "eager"
@@ -175,7 +174,3 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, c
             "Explicit mark_dynamic should produce one dynamic backend trace from the start, "
             f"got {len(backend_invocations)} backend invocations"
         )
-    finally:
-        torch._dynamo.config.automatic_dynamic_shapes = prev_auto
-        torch._dynamo.config.cache_size_limit = prev_cache_limit
-        torch._dynamo.reset()

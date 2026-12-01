@@ -34,16 +34,6 @@ VALUES = (2, 3, 5, 1, 6)
 # bool, as 0-d CPU tensors, also inside a CUDA graph. A translated program
 # lives on one device, so the CUDA backend refuses these until the IR records
 # where a tensor lives.
-_HOST_SCALAR = pytest.mark.xfail(
-    selected_backend() == "cuda_lite",
-    reason=(
-        "LUM-1336: torch computes this scalar as a 0-d CPU tensor inside the "
-        "CUDA graph, and a translated program lives on one device. "
-        "https://linear.app/luminalai/issue/LUM-1336"
-    ),
-    strict=True,
-)
-
 CASES = {
     # ---- a symbolic integer as a count or an amount
     "repeat": lambda t, n: t.repeat(n, 1),
@@ -72,6 +62,8 @@ CASES = {
     "at_most": lambda t, n: t + (n <= 3),
 }
 
+# torch computes these as a 0-d CPU tensor inside the graph, which the
+# program computes on its own device (LUM-1336).
 HOST_SCALAR_CASES = {
     "bool_tensor": lambda t, n: torch.where(
         torch.tensor(n > 3, device=t.device), t, -t
@@ -89,12 +81,7 @@ def _compiler():
 
 
 def _case_params():
-    params = [pytest.param(name, id=name) for name in sorted(CASES)]
-    params += [
-        pytest.param(name, id=name, marks=_HOST_SCALAR)
-        for name in sorted(HOST_SCALAR_CASES)
-    ]
-    return params
+    return [pytest.param(name, id=name) for name in sorted(ALL_CASES)]
 
 
 def _assert_matches_eager(got, want, context):
@@ -226,10 +213,8 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
     torch.manual_seed(0)
     x = torch.randn(4, 3, device=device)
     counter = CompileCounter(_compiler())
-    previous = torch._dynamo.config.cache_size_limit
     # The second value recompiles the frame with a symbolic integer.
-    torch._dynamo.config.cache_size_limit = 4
-    try:
+    with torch._dynamo.config.patch(cache_size_limit=4):
         compiled = torch.compile(program, backend=counter)
         for n in (3, 4, 5):
             _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")
@@ -240,8 +225,6 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
             "the negative value reached the graph compiled for a symbolic "
             "integer; no guard of ours sent it to a recompile"
         )
-    finally:
-        torch._dynamo.config.cache_size_limit = previous
 
 
 def test_a_runtime_check_the_user_wrote_is_enforced(device, monkeypatch):
@@ -275,26 +258,3 @@ def test_a_runtime_check_the_user_wrote_is_enforced(device, monkeypatch):
     runtime = importlib.import_module(f"luminal_torch_{selected_backend()}_runtime")
     monkeypatch.setattr(runtime.Code, "runtime_assertions", False)
     _assert_matches_eager(compiled(broken), broken * 2, "unchecked n=5")
-
-
-def test_a_tensor_built_from_a_symbolic_scalar_is_on_the_programs_device(
-    device, monkeypatch
-):
-    """``torch.tensor(n > 3, device=...)`` with a symbolic ``n``: torch
-    builds the scalar on the CPU and copies it to the device inside the
-    graph, as it does eagerly. The program computes it on its own device;
-    only the boundary's device is a fact the caller sees."""
-
-    def program(t, n):
-        return torch.where(torch.tensor(n > 3, device=t.device), t, -t)
-
-    x = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
-        device
-    )
-    counter = CompileCounter(_compiler())
-    compiled = torch.compile(program, backend=counter, fullgraph=True)
-    # The second value recompiles the frame with a symbolic integer.
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
-    for n in (5, 6, 2):
-        _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")
-    assert counter.count == 2, "n=6 makes n symbolic, and n=2 reuses that graph"

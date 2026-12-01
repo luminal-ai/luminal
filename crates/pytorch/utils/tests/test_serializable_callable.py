@@ -92,11 +92,9 @@ def _run_without_compiler(tmp_path, data, calls, load):
     torch.save(calls, tmp_path / "calls.pt")
     script = textwrap.dedent(
         """
-        import importlib, importlib.abc, importlib.metadata as metadata, sys
+        import importlib, importlib.abc, importlib.metadata as metadata, json, sys
 
-        program_path, calls_path, device, runtime, load, deterministic, *blocked = (
-            sys.argv[1:]
-        )
+        program_path, calls_path, device, runtime, load, state, *blocked = sys.argv[1:]
 
         class Refuse(importlib.abc.MetaPathFinder):
             def find_spec(self, name, path=None, target=None):
@@ -117,11 +115,21 @@ def _run_without_compiler(tmp_path, data, calls, load):
 
         import torch
 
-        torch.set_float32_matmul_precision("highest")
-        # An aot_compile'd function guards on torch's global state, which
-        # includes whether deterministic algorithms are on: this process runs
-        # under the compiling one's.
-        torch.use_deterministic_algorithms(deterministic == "1")
+        # An aot_compile'd function guards on torch's global state, as
+        # torch's GlobalStateGuard reads it. This process takes the
+        # compiling one's: what it can set is set, and torch's guard then
+        # checks all of it, naming what this process could not reproduce.
+        compiled_under = json.loads(state)
+        torch.use_deterministic_algorithms(
+            compiled_under["deterministic_algorithms"],
+            warn_only=compiled_under["deterministic_algorithms_warn_only"],
+        )
+        torch.set_num_threads(compiled_under["num_threads"])
+        # cuBLAS's TF32 switch, which an environment can turn on by default
+        # (TORCH_ALLOW_TF32_CUBLAS_OVERRIDE).
+        torch.backends.cuda.matmul.allow_tf32 = compiled_under["allow_tf32"]
+        guard = torch._C._dynamo.guards.GlobalStateGuard()
+        guard.__setstate__(state)
         with open(program_path, "rb") as file:
             if load == "compiled":
                 compiled = importlib.import_module(runtime).Compiled
@@ -135,6 +143,10 @@ def _run_without_compiler(tmp_path, data, calls, load):
         # aot_compile'd function guards on the function modes it compiled
         # under: it is called under the same one.
         with torch.no_grad(), torch.device(device):
+            assert guard.check(), (
+                "this process does not run under the compiling one's global "
+                f"state: {guard.reason()}"
+            )
             for args, expected in torch.load(calls_path):
                 args = [a.to(device) if torch.is_tensor(a) else a for a in args]
                 out = program(*args)
@@ -146,6 +158,10 @@ def _run_without_compiler(tmp_path, data, calls, load):
         """
     )
     device = "cuda" if selected_backend() == "cuda_lite" else "cpu"
+    # The state the programs compiled under: the tests compile without
+    # gradients.
+    with torch.no_grad():
+        state = torch._C._dynamo.guards.GlobalStateGuard().__getstate__()
     result = subprocess.run(
         [
             sys.executable,
@@ -156,7 +172,7 @@ def _run_without_compiler(tmp_path, data, calls, load):
             device,
             RUNTIME,
             load,
-            str(int(torch.are_deterministic_algorithms_enabled())),
+            state,
             COMPILER,
             FRONTEND,
         ],

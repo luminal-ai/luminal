@@ -1,11 +1,17 @@
 """Explicit runtime selection for translator and shared model parity tests."""
 
+import contextlib
 import importlib
 import logging
 import os
 
 import pytest
 import torch
+
+# cuBLAS reads this when it creates its handle, before any test runs, and
+# deterministic algorithms on CUDA require it. It configures the process,
+# once; no test sets it.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 
 def selected_backend():
@@ -299,32 +305,113 @@ def execution_device(device):
     yield
 
 
+def _settings():
+    """torch's process-wide settings a test could change: the global state
+    Dynamo guards a compiled program on (as a guard that checks it), and the
+    precision eager computes at and the compile configs (as a dict)."""
+    state = torch._C._dynamo.guards.GlobalStateGuard()
+    settings = {
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "cuda.matmul.allow_tf32": torch.backends.cuda.matmul.allow_tf32,
+        "cudnn.allow_tf32": torch.backends.cudnn.allow_tf32,
+        "cudnn.deterministic": torch.backends.cudnn.deterministic,
+        "cudnn.benchmark": torch.backends.cudnn.benchmark,
+    }
+    for config in (torch._dynamo.config, torch._functorch.config):
+        for key, value in config.get_config_copy().items():
+            settings[f"{config.__name__}.{key}"] = value
+    return state, settings
+
+
 @pytest.fixture(autouse=True)
-def reset_dynamo():
+def torch_settings_restored():
+    """Each test leaves torch's settings as it found them.
+
+    A test changes a setting by patching it (``monkeypatch``,
+    ``torch._dynamo.config.patch``), never by assigning it: an assigned
+    setting outlives the test and changes what later tests compile, and
+    which tests depends on their order (LUM-1855). Checked after every
+    other fixture of the test has torn down, so a patch has been undone."""
+    state, before = _settings()
+    yield
+    _, after = _settings()
+    changed = [key for key in before if before[key] != after.get(key)]
+    if not state.check():
+        changed.append(f"global state ({state.reason().strip()})")
+    assert not changed, (
+        "the test left torch's settings changed; patch a setting instead of "
+        f"assigning it: {', '.join(changed)}"
+    )
+
+
+@contextlib.contextmanager
+def eager_at_full_precision(cuda: bool):
+    """Eager computes at full float32 and, on CUDA, with deterministic
+    kernels, for the length of the block; the settings are restored after.
+
+    A comparison is only meaningful when both sides compute the same
+    function. Eager defaults to TF32 matmuls on Ampere and later, which
+    keeps ten mantissa bits and lands about three parts in a thousand from
+    the true value, while the CUDA backend asks cuBLASLt for strict float32.
+    Pinning eager to the highest precision and to deterministic algorithms
+    makes the reference the accurate side, so a tolerance failure means a
+    real divergence."""
+    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    saved = (
+        torch.get_float32_matmul_precision(),
+        matmul.allow_tf32,
+        cudnn.allow_tf32,
+        cudnn.deterministic,
+        cudnn.benchmark,
+        [getattr(b, "fp32_precision", None) for b in (matmul, cudnn)],
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
     torch.set_float32_matmul_precision("highest")
-    cudnn_flags = None
-    if selected_backend() == "cuda_lite":
-        # Shared parity cases compare against eager CUDA. Keep that reference
-        # at the authored FP32 precision instead of allowing TF32 input
-        # conversion in either the matmul or convolution backend.
-        torch.backends.cuda.matmul.allow_tf32 = False
-        if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
-            torch.backends.cuda.matmul.fp32_precision = "ieee"
-        cudnn_flags = {
-            "enabled": True,
-            "allow_tf32": False,
-            "deterministic": True,
-            "benchmark": False,
-        }
-        if hasattr(torch.backends.cudnn, "fp32_precision"):
-            cudnn_flags["fp32_precision"] = "ieee"
-    torch._dynamo.config.cache_size_limit = 1
-    torch._dynamo.config.suppress_errors = False
-    if cudnn_flags is None:
+    if cuda:
+        matmul.allow_tf32 = False
+        cudnn.allow_tf32 = False
+        cudnn.deterministic = True
+        cudnn.benchmark = False
+        # torch 2.9 added the per-backend spelling; set it where it exists so
+        # the precision is stated in both vocabularies.
+        for backend in (matmul, cudnn):
+            if hasattr(backend, "fp32_precision"):
+                backend.fp32_precision = "ieee"
+        torch.use_deterministic_algorithms(True)
+    try:
         yield
-    else:
-        # Some slow tests freeze global backend flags. The scoped API is the
-        # supported way to override cuDNN policy after that point.
-        with torch.backends.cudnn.flags(**cudnn_flags):
-            yield
+    finally:
+        precision, matmul_tf32, cudnn_tf32, deterministic, benchmark = saved[:5]
+        fp32, algorithms, warn_only = saved[5:]
+        torch.use_deterministic_algorithms(algorithms, warn_only=warn_only)
+        for backend, value in zip((matmul, cudnn), fp32):
+            if value is not None:
+                backend.fp32_precision = value
+        matmul.allow_tf32 = matmul_tf32
+        cudnn.allow_tf32 = cudnn_tf32
+        cudnn.deterministic = deterministic
+        cudnn.benchmark = benchmark
+        torch.set_float32_matmul_precision(precision)
+
+
+@contextlib.contextmanager
+def resetting_dynamo():
+    """Dynamo's caches are cleared when the block is left, however it is
+    left: compiled frames do not carry into the next test."""
+    try:
+        yield
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.fixture(autouse=True)
+def reset_dynamo(torch_settings_restored, monkeypatch):
+    """Each shared test runs under the suite's settings, patched for the
+    test: one compile per frame, compile errors raised, and eager at full
+    precision. Dynamo's caches are cleared after it."""
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 1)
+    monkeypatch.setattr(torch._dynamo.config, "suppress_errors", False)
+    with eager_at_full_precision(cuda=selected_backend() == "cuda_lite"):
+        yield
     torch._dynamo.reset()
