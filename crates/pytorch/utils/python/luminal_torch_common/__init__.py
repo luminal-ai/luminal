@@ -17,6 +17,9 @@ A backend supplies its own native extension, its own compiled-model class,
 and its own ``OutputCode`` (how a compiled graph is called, saved and
 loaded). It passes its extension's ``boundary_plan`` function to
 ``aot_graph.prepare_local_graph``; nothing here imports a backend.
-"""
 
-from . import _torch_version as _torch_version
+The PyTorch version check (``_torch_version``) runs when a compiler package
+imports it, not when this package is imported: ``import torch`` imports this
+package through the ``torch.backends`` entry point that registers the log
+names, and a refusal raised there would make ``import torch`` itself fail.
+"""
