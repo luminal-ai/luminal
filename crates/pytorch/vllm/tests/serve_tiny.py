@@ -1,4 +1,4 @@
-"""Serve a tiny Llama with vLLM on CPU and print what it generated as JSON.
+"""Serve a tiny Llama with vLLM on the GPU and print what it generated as JSON.
 
 usage: python serve_tiny.py <workdir> <compiled|eager>
 
@@ -26,7 +26,6 @@ CONFIG = {
     "num_hidden_layers": 2,
     "num_attention_heads": 4,
     "num_key_value_heads": 4,
-    # CPU attention takes head sizes from 32 up.
     "head_dim": 32,
     "vocab_size": 1024,
     "max_position_embeddings": 512,
@@ -59,13 +58,7 @@ def _initialize(model):
 
 
 def main(workdir: str, how: str) -> None:
-    import vllm._cpu_ops
     from vllm import LLM, SamplingParams
-
-    # A linear layer reads its weight, not a copy oneDNN prepacked at load,
-    # so the weights drawn after loading are the ones every run uses. The
-    # engine runs in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0).
-    vllm._cpu_ops._supports_onednn = False
 
     model = Path(workdir, "tiny_llama")
     model.mkdir(parents=True, exist_ok=True)
@@ -76,14 +69,12 @@ def main(workdir: str, how: str) -> None:
         skip_tokenizer_init=True,
         dtype="float32",
         max_model_len=128,
-        # CPU attention takes blocks of a multiple of 32 tokens.
         block_size=32,
+        gpu_memory_utilization=0.2,
         max_num_seqs=4,
         max_num_batched_tokens=128,
         # The cache the model needs (4 sequences of 128 tokens is 16 blocks
-        # of 32), with room: every write to it is a write to a graph input,
-        # and vLLM's CPU default (VLLM_CPU_KVCACHE_SPACE, in GiB, which
-        # overrides this) is 512 MB a layer.
+        # of 32), with room: every write to it is a write to a graph input.
         kv_cache_memory_bytes=4 * 1024**2,
         enforce_eager=how == "eager",
         seed=0,

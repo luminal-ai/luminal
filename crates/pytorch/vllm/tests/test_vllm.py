@@ -1,8 +1,15 @@
-"""vLLM serving a tiny Llama on CPU, with Luminal's platform plugin.
+"""vLLM serving a tiny Llama on the GPU, with Luminal's platform plugin.
 
 Each run is its own process (``serve_tiny.py``): vLLM resolves its platform
 once per process, and its engine runs in that process. The reference is
-vLLM's own CPU platform, uncompiled, with its own attention backend.
+vLLM's own CUDA platform, uncompiled, with its own attention backend.
+
+vLLM's attention is a Triton kernel whose products, in float32, default to
+TF32 on Ampere and later: ten mantissa bits, which moves a log probability by
+about 4e-4. Every run here asks Triton for full float32 products
+(``TRITON_F32_DEFAULT=ieee``), as the Luminal CUDA backend computes them, so a
+difference past the tolerance is a real divergence, not the reference's
+rounding.
 """
 
 import json
@@ -13,26 +20,37 @@ from pathlib import Path
 
 import pytest
 
-SERVE = Path(__file__).with_name("serve_tiny.py")
+HERE = Path(__file__).resolve().parent
+SERVE = HERE / "serve_tiny.py"
+COMPAT = HERE.parent / ".compat/root/usr/local/cuda-13.0/compat"
 
 
 def _serve(workdir: Path, how: str, luminal: bool) -> dict:
+    """``env.sh``'s settings (the CUDA 13 forward-compatibility driver
+    library when setup.sh fetched it, CUDA 12.8's NVRTC and cuBLASLt for the
+    CUDA backend, and vLLM in this process with no usage statistics), and
+    full float32 products in Triton."""
     env = {
         key: value
         for key, value in os.environ.items()
-        if key
-        not in ("LD_LIBRARY_PATH", "LUMINAL_VLLM", "TORCH_LOGS", "VLLM_CPU_KVCACHE_SPACE")
+        if key not in ("LD_LIBRARY_PATH", "LUMINAL_VLLM", "TORCH_LOGS")
     }
+    library_path = "/usr/local/cuda-12.8/lib64"
+    if COMPAT.is_dir():
+        library_path = f"{COMPAT}:{library_path}"
     env.update(
-        CUDA_VISIBLE_DEVICES="",
+        LD_LIBRARY_PATH=library_path,
+        CUDARC_CUDA_VERSION="12080",
         HF_HUB_OFFLINE="1",
-        # vLLM's engine in this process: the container's /dev/shm is too
-        # small for its message queues between processes.
         VLLM_ENABLE_V1_MULTIPROCESSING="0",
+        VLLM_NO_USAGE_STATS="1",
+        DO_NOT_TRACK="1",
+        VLLM_USE_FLASHINFER_SAMPLER="0",
         VLLM_CACHE_ROOT=str(workdir / "cache"),
+        TRITON_F32_DEFAULT="ieee",
     )
     if luminal:
-        env["LUMINAL_VLLM"] = "reference"
+        env["LUMINAL_VLLM"] = "cuda_lite"
         env["TORCH_LOGS"] = "luminal"
     result = subprocess.run(
         [sys.executable, "-I", str(SERVE), str(workdir), how],
@@ -60,14 +78,14 @@ def _assert_same_generation(expected: dict, actual: dict, atol: float) -> None:
 @pytest.fixture(scope="module")
 def vllms_own(tmp_path_factory) -> dict:
     served = _serve(tmp_path_factory.mktemp("vllm"), "eager", luminal=False)
-    assert served["attention"] == "CPUAttentionBackendImpl"
+    assert served["attention"] != "LuminalAttentionImpl"
     return served
 
 
 def test_luminal_attention_matches_vllms(vllms_own, tmp_path):
     """The plain-PyTorch attention backend, uncompiled, generates what
-    vLLM's CPU attention does, through prefill and decoding (which reads
-    the cache it wrote)."""
+    vLLM's own CUDA attention does, through prefill and decoding (which
+    reads the cache it wrote)."""
     served = _serve(tmp_path, "eager", luminal=True)
     assert served["attention"] == "LuminalAttentionImpl"
     _assert_same_generation(vllms_own, served, atol=1e-5)
@@ -80,8 +98,8 @@ def test_luminal_compiles_the_whole_model(vllms_own, tmp_path):
     served = _serve(tmp_path, "compiled", luminal=True)
     assert served["attention"] == "LuminalAttentionImpl"
     compiled = [
-        line for line in served["log"].splitlines() if "reference compiled the" in line
+        line for line in served["log"].splitlines() if "cuda_lite compiled the" in line
     ]
     # vLLM's profiling run (no attention), then a step with attention.
     assert len(compiled) >= 2, served["log"][-4000:]
-    _assert_same_generation(vllms_own, served, atol=1e-4)
+    _assert_same_generation(vllms_own, served, atol=1e-5)

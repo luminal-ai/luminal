@@ -118,6 +118,17 @@ class LuminalAttentionMetadataBuilder(
         blocks = block_table[token_req][:, key_positions // self.block_size]
         key_slots = blocks * self.block_size + key_positions % self.block_size
         key_mask = key_positions[None, :] <= position[:, None]
+        # Rows for the padding tokens vLLM runs after the scheduled ones
+        # (its slot mapping covers them): each reads the null block's first
+        # slot, unmasked, so its softmax is defined; its output is unused.
+        padding = meta.slot_mapping.shape[0] - tokens
+        if padding > 0:
+            key_slots = torch.cat(
+                [key_slots, key_slots.new_zeros(padding, key_slots.shape[1])]
+            )
+            pad_mask = key_mask.new_zeros(padding, key_mask.shape[1])
+            pad_mask[:, 0] = True
+            key_mask = torch.cat([key_mask, pad_mask])
         return LuminalAttentionMetadata(
             key_slots=key_slots.to(device), key_mask=key_mask.to(device)
         )
@@ -168,7 +179,13 @@ class LuminalAttentionImpl(AttentionImpl):
         return kv_cache.permute(0, 2, 1, 3).view(blocks * block_size, heads, width)
 
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping) -> None:
+        """Write each token's key and value at its slot. vLLM gives a padding
+        token the slot -1, which its own kernels skip; here it writes into
+        vLLM's null block (block 0), which no request owns and attention
+        reads only masked."""
         tokens = key.shape[0]
+        slots = slot_mapping[:tokens]
+        slots = torch.where(slots >= 0, slots, torch.zeros_like(slots))
         rows = torch.cat(
             [
                 key.view(tokens, self.num_kv_heads, self.head_size),
@@ -176,7 +193,7 @@ class LuminalAttentionImpl(AttentionImpl):
             ],
             dim=-1,
         )
-        self._slots(kv_cache).index_copy_(0, slot_mapping[:tokens], rows)
+        self._slots(kv_cache).index_copy_(0, slots, rows)
 
     def forward(
         self,
