@@ -1,6 +1,14 @@
 //! Torch's per-tensor `device`. A translated program lives on one device:
-//! its inputs must agree, and no value may sit anywhere else, which is how a
-//! device move inside the graph is refused.
+//! its inputs and outputs must agree on it.
+//!
+//! A value inside the graph may be on another device: torch builds
+//! `torch.tensor(n > 3, device="cuda")` as a CPU scalar copied to the
+//! device, and models build CPU scalars and move them. A translated
+//! program computes every value on its own device, and where an
+//! intermediate is computed does not change its value (the translator
+//! generates no random numbers in the graph; samples are inputs), so a
+//! move between devices inside the graph is the value itself. Only the
+//! boundary's device is a fact the caller sees.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -35,9 +43,9 @@ impl fmt::Display for TorchDevice {
     }
 }
 
-/// The one device the program's tensors live on, or `None` when the export
-/// states no device. Inputs that disagree, or any value on another device,
-/// are refused by name.
+/// The one device the program's boundary lives on, or `None` when the
+/// export states no device. Inputs that disagree, or an output on another
+/// device, are refused by name.
 pub fn program_device(
     parsed: &ParsedPT2,
     unread: &std::collections::HashSet<&str>,
@@ -138,12 +146,11 @@ pub fn program_device(
             }
         }
     }
-    let mut names: Vec<&String> = graph.tensor_values.keys().collect();
-    names.sort();
-    for name in names {
-        if unread.contains(name.as_str()) {
-            continue;
-        }
+    for name in graph
+        .outputs
+        .iter()
+        .filter_map(|output| output.value_name())
+    {
         if let Some(device) = device_of(name)
             && device != expected
         {
@@ -151,11 +158,11 @@ pub fn program_device(
                 continue;
             }
             let producer = producers
-                .get(name.as_str())
+                .get(name)
                 .map_or_else(|| "a graph input".to_string(), |t| format!("`{t}`"));
             bail!(
-                "tensor {name:?} ({producer}) is on {device} while the program is on {expected}; \
-                 moving tensors between devices is not translated"
+                "output {name:?} ({producer}) is on {device} while the program is on {expected}; \
+                 a program returns its outputs on the device it runs on"
             );
         }
     }
@@ -336,6 +343,35 @@ mod tests {
         );
     }
 
+    /// `t = a + b` on the CPU between two CUDA tensors: the value is
+    /// computed on the program's device.
+    #[test]
+    fn a_value_inside_the_graph_may_be_on_another_device() {
+        let mut parsed = program([
+            Some(device("cuda", Some(0))),
+            Some(device("cuda", Some(0))),
+            Some(device("cuda", Some(0))),
+        ]);
+        let graph = &mut parsed.program.graph_module.graph;
+        let mut on_cpu = graph.tensor_values["y"].clone();
+        on_cpu.device = Some(device("cpu", None));
+        graph.tensor_values.insert("t".to_string(), on_cpu);
+        graph.nodes = vec![
+            node(
+                "torch.ops.aten.add.Tensor",
+                vec![tensor_input("self", "a"), tensor_input("other", "b")],
+                &["t"],
+            ),
+            node(
+                "torch.ops.aten.add.Tensor",
+                vec![tensor_input("self", "t"), tensor_input("other", "b")],
+                &["y"],
+            ),
+        ];
+        let found = program_device_of(&parsed).unwrap();
+        assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
+    }
+
     #[test]
     fn translation_refuses_a_device_move() {
         let cpu = || Some(device("cpu", None));
@@ -348,7 +384,7 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(
-            err.contains("moving tensors between devices is not translated"),
+            err.contains("returns its outputs on the device it runs on"),
             "{err}"
         );
     }

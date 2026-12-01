@@ -275,3 +275,26 @@ def test_a_runtime_check_the_user_wrote_is_enforced(device, monkeypatch):
     runtime = importlib.import_module(f"luminal_torch_{selected_backend()}_runtime")
     monkeypatch.setattr(runtime.Code, "runtime_assertions", False)
     _assert_matches_eager(compiled(broken), broken * 2, "unchecked n=5")
+
+
+def test_a_tensor_built_from_a_symbolic_scalar_is_on_the_programs_device(
+    device, monkeypatch
+):
+    """``torch.tensor(n > 3, device=...)`` with a symbolic ``n``: torch
+    builds the scalar on the CPU and copies it to the device inside the
+    graph, as it does eagerly. The program computes it on its own device;
+    only the boundary's device is a fact the caller sees."""
+
+    def program(t, n):
+        return torch.where(torch.tensor(n > 3, device=t.device), t, -t)
+
+    x = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
+        device
+    )
+    counter = CompileCounter(_compiler())
+    compiled = torch.compile(program, backend=counter, fullgraph=True)
+    # The second value recompiles the frame with a symbolic integer.
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
+    for n in (5, 6, 2):
+        _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")
+    assert counter.count == 2, "n=6 makes n symbolic, and n=2 reuses that graph"
