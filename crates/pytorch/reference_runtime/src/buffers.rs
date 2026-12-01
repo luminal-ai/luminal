@@ -78,7 +78,9 @@ pub fn typed_buffer(dtype: DType, bytes: &[u8]) -> Result<TypedBuffer> {
         DType::I8 => prim!(i8, I8),
         DType::U8 => TypedBuffer::U8(bytes.to_vec()),
         DType::I16 => prim!(i16, I16),
-        DType::Bool => TypedBuffer::bool8(bytes.to_vec())?,
+        // A PyTorch bool is true when its byte is nonzero (storage from
+        // `torch.empty` holds any byte), and the Bool8 carrier holds 0 or 1.
+        DType::Bool => TypedBuffer::bool8(bytes.iter().map(|&byte| u8::from(byte != 0)).collect())?,
         // Narrow floats stage as CODES (storage only; the translator
         // computes them in F32). Every bit pattern is a legal code.
         DType::F16 => {
@@ -171,4 +173,16 @@ pub fn buffer_bytes(dtype: DType, buffer: &TypedBuffer) -> Result<&[u8]> {
             ));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PyTorch bool is true for any nonzero byte, not only 1.
+    #[test]
+    fn a_bool_is_true_for_any_nonzero_byte() {
+        let buffer = typed_buffer(DType::Bool, &[0, 2, 128, 1]).unwrap();
+        assert_eq!(buffer.as_bool8().unwrap().as_slice(), &[0, 1, 1, 1]);
+    }
 }
