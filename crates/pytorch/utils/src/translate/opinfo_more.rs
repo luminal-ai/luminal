@@ -263,7 +263,8 @@ impl Translator<'_> {
                 let beta = self.constant_like(x, beta);
                 let threshold = self.constant_like(x, threshold);
                 let z = x * beta;
-                let soft = self.select(z.gt(threshold), x, (one + z.exp()).log() / beta);
+                let logarithm = self.real_log1p(z.exp());
+                let soft = self.select(z.gt(threshold), x, logarithm / beta);
                 if target == "mish.default" {
                     x * soft.tanh()
                 } else {

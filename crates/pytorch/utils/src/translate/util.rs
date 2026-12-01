@@ -71,7 +71,7 @@ pub(super) fn normalize_dim(dim: i64, ndim: usize) -> usize {
 /// Normalize a possibly-negative slice bound against the axis extent.
 pub(super) fn normalize_slice_bound(bound: IntExpr, dim_size: IntExpr) -> IntExpr {
     match bound.as_num() {
-        Some(n) if n < 0 => (dim_size + IntExpr::from(n as i32)).simplify(),
+        Some(n) if n < 0 => (dim_size + IntExpr::from(n)).simplify(),
         _ => bound,
     }
 }

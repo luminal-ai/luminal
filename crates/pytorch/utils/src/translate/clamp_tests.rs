@@ -72,6 +72,20 @@ fn scalar_clamp_accepts_omitted_none_and_reordered_bounds() {
 }
 
 #[test]
+fn scalar_clamp_min_and_max_dispatch_without_decomposition() {
+    assert_clamp(
+        "torch.ops.aten.clamp_min.default",
+        vec![scalar_float("min", -1.0)],
+        &[-1., -0.5, 2., -1., 3., -1.],
+    );
+    assert_clamp(
+        "torch.ops.aten.clamp_max.default",
+        vec![scalar_float("max", 1.5)],
+        &[-2., -0.5, 1.5, -1., 1.5, -4.],
+    );
+}
+
+#[test]
 fn tensor_clamp_min_accepts_scalar_input_and_bound() {
     let t = translate_one(
         node(

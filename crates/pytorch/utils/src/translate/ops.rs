@@ -121,6 +121,14 @@ impl Translator<'_> {
             }
             return Ok(result);
         }
+        // Torch's BF16 CPU exponent-three specialization is
+        // base * base * base in Vectorized<BFloat16>: the first product
+        // rounds to BF16. Generic opmath widening would otherwise retain
+        // that square in F32.
+        if exponent == 3.0 && self.opmath.is_some_and(|math| math.common == DType::Bf16) {
+            let square = (a * a).cast(DType::Bf16).cast(DType::F32);
+            return Ok(square * a);
+        }
         Ok(a.pow(exponent as f32))
     }
 
@@ -250,14 +258,24 @@ impl Translator<'_> {
                 let expr = self
                     .resolve_arg_as_expression(&input.arg)
                     .ok_or_else(|| anyhow::anyhow!("slice end is not an expression"))?;
-                match expr.as_num() {
-                    Some(v) if v < 0 => {
-                        util::normalize_slice_bound(IntExpr::from(-1i32), x.dims()[dim]) + 1
-                    }
-                    _ => util::normalize_slice_bound(expr, x.dims()[dim]),
-                }
+                // A negative ATen endpoint is relative to the axis extent:
+                // -1 excludes the final element. It is not an open-end
+                // sentinel (an open end is exported as i64::MAX).
+                util::normalize_slice_bound(expr, x.dims()[dim])
             }
             _ => x.dims()[dim],
+        };
+        // ATen clamps both endpoints into the axis. Concrete endpoints are
+        // clamped here; symbolic ones keep the expressions they were given.
+        let (start, end) = match (start.as_num(), end.as_num(), x.dims()[dim].as_num()) {
+            (Some(start), Some(end), Some(extent)) => {
+                let start = start.clamp(0, extent);
+                (
+                    IntExpr::from(start),
+                    IntExpr::from(end.clamp(start, extent)),
+                )
+            }
+            _ => (start, end),
         };
         let step = node.inputs.get(4).and_then(|i| i.arg.as_int()).unwrap_or(1);
         anyhow::ensure!(step > 0, "slice step must be positive, got {step}");
@@ -644,7 +662,10 @@ impl Translator<'_> {
     /// `zeros_like`/`ones_like`: a full tensor at the operand's own dims.
     pub(super) fn translate_like_fill(&mut self, node: &Node, value: f64) -> Result<GraphTensor> {
         let x = self.operand(&node.inputs[0])?;
-        Ok(self.full_tensor(x.dims(), x.dtype, value))
+        // Like factories inherit shape, but an explicit dtype overrides the
+        // operand's dtype. Export records the resolved dtype in either case.
+        let dtype = self.output_meta_dtype(node)?;
+        Ok(self.full_tensor(x.dims(), dtype, value))
     }
 
     pub(super) fn translate_scalar_tensor(&mut self, node: &Node) -> Result<GraphTensor> {
@@ -652,20 +673,18 @@ impl Translator<'_> {
         self.scalar_operand(&node.inputs[0], dtype)
     }
 
-    pub(super) fn translate_where(
-        &mut self,
-        node: &Node,
-        scalar_other: bool,
-    ) -> Result<GraphTensor> {
+    pub(super) fn translate_where(&mut self, node: &Node) -> Result<GraphTensor> {
         let condition = self.operand(&node.inputs[0])?;
-        let a = self.operand(&node.inputs[1])?;
         // torch promotes the two branches to the result dtype; the
         // condition is a mask and is never promoted with them.
-        let dtype = self.output_meta_dtype(node).unwrap_or(a.dtype);
-        let b = if scalar_other {
-            self.scalar(&node.inputs[2], dtype)?
-        } else {
-            self.operand(&node.inputs[2])?
+        let dtype = self.output_meta_dtype(node)?;
+        let a = match self.optional_tensor_operand(&node.inputs[1])? {
+            Some(value) => value,
+            None => self.scalar(&node.inputs[1], dtype)?,
+        };
+        let b = match self.optional_tensor_operand(&node.inputs[2])? {
+            Some(value) => value,
+            None => self.scalar(&node.inputs[2], dtype)?,
         };
         let a = super::convert(a, dtype);
         let b = super::convert(b, dtype);

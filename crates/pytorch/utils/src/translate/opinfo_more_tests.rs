@@ -27,6 +27,114 @@ fn run(t: &super::Translation, buffers: Vec<TypedBuffer>) -> ReferenceRuntime {
 }
 
 #[test]
+fn softplus_keeps_negative_tail_and_beta_threshold_semantics() {
+    let values = vec![
+        -40.,
+        -20.,
+        -18.,
+        -16.,
+        -12.,
+        -8.,
+        -2.,
+        -0.,
+        0.,
+        2.,
+        12.,
+        20.,
+        40.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for (beta, threshold) in [
+        (1., 20.),
+        (0.5, 20.),
+        (2., 20.),
+        (1., 0.5),
+        (1., -10.),
+        (-1., 20.),
+        (0., 20.),
+    ] {
+        let t = translate_one(
+            node(
+                "torch.ops.aten.softplus.default",
+                vec![
+                    tensor_input("self", "x"),
+                    scalar_float("beta", beta),
+                    scalar_float("threshold", threshold),
+                ],
+                &["y"],
+            ),
+            &[("x", FLOAT, &[16]), ("y", FLOAT, &[16])],
+            &["x"],
+            &["y"],
+        );
+        let rt = run(&t, vec![TypedBuffer::F32(values.clone())]);
+        for (&actual, &x) in rt.get_f32(t.outputs[0].tensor).unwrap().iter().zip(&values) {
+            let z = x * beta as f32;
+            let expected = if z > threshold as f32 {
+                x
+            } else {
+                z.exp().ln_1p() / beta as f32
+            };
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "{beta}/{threshold}/{x}: {actual}");
+            } else if expected.is_infinite() || expected == 0. {
+                assert_eq!(actual, expected, "{beta}/{threshold}/{x}");
+            } else {
+                assert!(
+                    (actual - expected).abs() <= 4e-6 * expected.abs(),
+                    "{beta}/{threshold}/{x}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn log1p_preserves_tiny_values_signed_zero_and_special_values() {
+    let values = vec![
+        -1.,
+        -0.5,
+        -1e-8,
+        -0.,
+        0.,
+        1e-20,
+        1e-8,
+        0.5,
+        1.,
+        1e20,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let t = translate_one(
+        node(
+            "torch.ops.aten.log1p.default",
+            vec![tensor_input("self", "x")],
+            &["y"],
+        ),
+        &[("x", FLOAT, &[13]), ("y", FLOAT, &[13])],
+        &["x"],
+        &["y"],
+    );
+    let rt = run(&t, vec![TypedBuffer::F32(values.clone())]);
+    for (&actual, &x) in rt.get_f32(t.outputs[0].tensor).unwrap().iter().zip(&values) {
+        let expected = x.ln_1p();
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{x}: {actual}");
+        } else if expected.is_infinite() || expected == 0. {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{x}");
+        } else {
+            assert!(
+                (actual - expected).abs() <= 4e-6 * expected.abs(),
+                "{x}: {actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nextafter_observes_ieee_encodings_including_subnormals_and_signed_zero() {
     let a = vec![
         0.,

@@ -178,7 +178,9 @@ impl Translator<'_> {
     /// sort through F64 (exact to 2^53 — stated assumption).
     fn order_sort_key(&mut self, value: GraphTensor) -> GraphTensor {
         match value.dtype {
-            DType::Bool => value.cast(DType::F32),
+            // Every BF16/F16 value is exactly representable in F32. Sorting
+            // compares keys only; values are gathered from the original tensor.
+            DType::Bool | DType::Bf16 | DType::F16 => value.cast(DType::F32),
             DType::Int
             | DType::I64
             | DType::I8
@@ -189,6 +191,50 @@ impl Translator<'_> {
             | DType::U4 => value.cast(DType::F64),
             _ => value,
         }
+    }
+
+    /// Keep integer comparisons in their original precision. The frontend's
+    /// float-only sort expands each pair through multiplication by 1.0;
+    /// converting integer indices to binary64 for that helper is both costly
+    /// on accelerators and inexact above 2^53.
+    fn order_indices(&mut self, x: GraphTensor, axis: usize, descending: bool) -> GraphTensor {
+        if !matches!(
+            x.dtype,
+            DType::Bool
+                | DType::Int
+                | DType::I64
+                | DType::U64
+                | DType::I8
+                | DType::U8
+                | DType::I16
+                | DType::U16
+                | DType::I4
+                | DType::U4
+        ) {
+            return self.order_sort_key(x).stable_argsort(axis, descending);
+        }
+        let dims = x.dims();
+        let n = dims[axis];
+        let a = x.expand_dim(axis + 1, n);
+        let b = x.expand_dim(axis, n);
+        let shape = a.dims();
+        let i = self.cx.iota(shape.clone(), |c| c[axis]);
+        let j = self.cx.iota(shape, |c| c[axis + 1]);
+        let before = if descending { b.lt(a) } else { a.lt(b) };
+        let tie = self.bool_and(a.eq(b), i.lt(j));
+        let ranks = self.bool_or(before, tie).cast(DType::Int).sum(vec![axis]);
+        let values = self.cx.iota(dims.clone(), |c| c[axis]);
+        let zeros = self.cx.iota(dims.clone(), |_| IntExpr::from(0));
+        let mut strides = vec![IntExpr::from(1); dims.len()];
+        for d in (0..dims.len().saturating_sub(1)).rev() {
+            strides[d] = (strides[d + 1] * dims[d + 1]).simplify();
+        }
+        let base = self.cx.iota(dims.clone(), |c| {
+            (0..dims.len())
+                .filter(|d| *d != axis)
+                .fold(IntExpr::from(0), |offset, d| offset + c[d] * strides[d])
+        });
+        values.scatter1d(base + ranks * strides[axis], zeros)
     }
 
     /// Bind a node's declared outputs by name (handles the single-entry
@@ -768,14 +814,56 @@ impl Translator<'_> {
         pairs.reverse();
         let mut padding = vec![(IntExpr::from(0), IntExpr::from(0)); rank - pairs.len()];
         padding.extend(pairs);
-        // `aten.pad.default` carries (self, pad, mode, value?) while
-        // `constant_pad_nd` carries (self, pad, value). Only constant mode
-        // is this lowering; other modes bail by name.
-        if let Some(input) = node.inputs.get(2)
-            && let crate::pt2_schema::Argument::Other(value) = &input.arg
-            && let Some(mode) = value.as_str()
-        {
-            anyhow::ensure!(mode == "constant", "pad mode {mode:?} is not ported");
+        // PT2 encodes strings as {"as_string": ...}; ignoring that wrapper
+        // silently changed reflect/replicate padding into zero padding.
+        let mode = if node.target.ends_with(".pad.default") {
+            match node.inputs.get(2).map(|input| &input.arg) {
+                Some(crate::pt2_schema::Argument::Other(value)) => value
+                    .as_str()
+                    .or_else(|| value.get("as_string").and_then(|value| value.as_str()))
+                    .ok_or_else(|| anyhow::anyhow!("pad mode must be a string"))?,
+                None => "constant",
+                _ => bail!("pad mode must be a string"),
+            }
+        } else {
+            "constant"
+        };
+        if mode != "constant" {
+            anyhow::ensure!(
+                matches!(mode, "reflect" | "replicate" | "circular"),
+                "pad mode {mode:?} is not ported"
+            );
+            let shape = self.output_meta_shape(node)?;
+            let dims = x.dims();
+            let indices = (0..rank)
+                .map(|axis| {
+                    self.cx.iota(shape.clone(), |coords| {
+                        let (left, right) = padding[axis];
+                        if left == IntExpr::from(0) && right == IntExpr::from(0) {
+                            return coords[axis];
+                        }
+                        let position = coords[axis] - left;
+                        let last = dims[axis] - 1;
+                        match mode {
+                            "replicate" => position.max(0).min(last),
+                            "reflect" => {
+                                let distance = position.max(-position) - last;
+                                last - distance.max(-distance)
+                            }
+                            "circular" => {
+                                // Circular padding crops negative sides first,
+                                // then wraps the surviving interval.
+                                let origin = -left.min(0);
+                                let extent = dims[axis] + left.min(0) + right.min(0);
+                                let offset = coords[axis] - left.max(0);
+                                (offset % extent + extent) % extent + origin
+                            }
+                            _ => unreachable!(),
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            return Ok(x.gather(&indices));
         }
         let value = self
             .named_float_arg(node, "value")
@@ -986,7 +1074,6 @@ impl Translator<'_> {
     pub(super) fn translate_sort(&mut self, node: &Node, stable: bool) -> Result<()> {
         let x = self.operand(&node.inputs[0])?;
         let rank = x.rank();
-        anyhow::ensure!(rank > 0, "sort on a rank-0 tensor is not ported");
         // `sort.stable` inserts a keyword-only `stable` before dim.
         let dim_slot = if stable { 2 } else { 1 };
         let descending_slot = if stable { 3 } else { 2 };
@@ -998,6 +1085,14 @@ impl Translator<'_> {
                     .and_then(|input| input.arg.as_int())
             })
             .unwrap_or(-1);
+        if rank == 0 {
+            anyhow::ensure!(
+                raw_dim == -1 || raw_dim == 0,
+                "scalar sort dimension must be -1 or 0"
+            );
+            let index = self.cx.constant_i64(0);
+            return self.movement_bind_outputs(node, vec![x, index]);
+        }
         let dim = normalize_dim(raw_dim, rank);
         let descending = self
             .named_bool_arg(node, "descending")
@@ -1008,8 +1103,7 @@ impl Translator<'_> {
             })
             .unwrap_or(false);
         // `stable_argsort` is always stable, which `stable=false` permits.
-        let key = self.order_sort_key(x);
-        let order = key.stable_argsort(dim, descending);
+        let order = self.order_indices(x, dim, descending);
         let values = self.order_gather(x, order, dim);
         let indices = order.cast(DType::I64);
         self.movement_bind_outputs(node, vec![values, indices])
@@ -1018,20 +1112,23 @@ impl Translator<'_> {
     pub(super) fn translate_argsort(&mut self, node: &Node) -> Result<GraphTensor> {
         let x = self.operand(&node.inputs[0])?;
         let rank = x.rank();
-        anyhow::ensure!(rank > 0, "argsort on a rank-0 tensor is not ported");
         let raw_dim = self
             .named_int_arg(node, "dim")
             .or_else(|| node.inputs.get(1).and_then(|input| input.arg.as_int()))
             .unwrap_or(-1);
+        if rank == 0 {
+            anyhow::ensure!(
+                raw_dim == -1 || raw_dim == 0,
+                "scalar argsort dimension must be -1 or 0"
+            );
+            return Ok(self.cx.constant_i64(0));
+        }
         let dim = normalize_dim(raw_dim, rank);
         let descending = self
             .named_bool_arg(node, "descending")
             .or_else(|| node.inputs.get(2).and_then(|input| input.arg.as_bool()))
             .unwrap_or(false);
-        Ok(self
-            .order_sort_key(x)
-            .stable_argsort(dim, descending)
-            .cast(DType::I64))
+        Ok(self.order_indices(x, dim, descending).cast(DType::I64))
     }
 
     pub(super) fn translate_cumextremum(&mut self, node: &Node, max: bool) -> Result<()> {

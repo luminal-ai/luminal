@@ -435,3 +435,137 @@ fn scatter_alias_defaults_use_native_offset_despite_stale_fake_metadata() {
     );
     assert_eq!(rt.get_i64(t.outputs[0].tensor).unwrap(), &[2, 3]);
 }
+
+/// The gather index normalization divides by the indexed extent. A symbolic
+/// extent that can be zero must not make that divisor unprovably nonzero.
+#[test]
+fn gather_normalization_allows_a_symbolically_empty_indexed_axis() {
+    use crate::pt2_schema::{Argument, DimExpr, ExprValue, IntArg, RangeConstraint};
+    let mut p = parsed_nodes(
+        vec![node(
+            "torch.ops.aten.gather.default",
+            vec![
+                tensor_input("self", "x"),
+                scalar_int("dim", 0),
+                tensor_input("index", "indices"),
+            ],
+            &["y"],
+        )],
+        &[("x", FLOAT, &[3]), ("indices", 5, &[3]), ("y", FLOAT, &[3])],
+        &["x", "indices"],
+        &["y"],
+    );
+    for name in ["x", "indices", "y"] {
+        p.program.graph_module.graph.tensor_values.get_mut(name).unwrap().sizes[0] =
+            DimSize::Expr(DimExpr { as_expr: ExprValue {
+                expr_str: "FloorDiv(Add(Symbol('position', integer=True, nonnegative=True), Integer(1)), Integer(8))".into(),
+                hint: Some(Box::new(Argument::Int(IntArg { as_int: 3 }))),
+            }});
+    }
+    p.program.range_constraints.insert(
+        "position".into(),
+        RangeConstraint {
+            min_val: Some(0),
+            max_val: Some(32),
+        },
+    );
+    let t = super::translate(&p).unwrap();
+    let symbol = t.symbols["position"];
+    let bounds = crate::symbol_bounds(&t, &p).unwrap();
+    let data = |position: usize| -> FxHashMap<_, _> {
+        let n = (position + 1) / 8;
+        [
+            (
+                t.inputs[0].tensor,
+                TypedBuffer::F32((0..n).map(|i| (i * 7) as f32).collect()),
+            ),
+            (
+                t.inputs[1].tensor,
+                TypedBuffer::I64((0..n).rev().map(|i| i as i64).collect()),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let mut rt = ReferenceRuntime::load(&t.graph).unwrap();
+    rt.search(
+        &bounds,
+        &[(symbol, 23)].into_iter().collect(),
+        &data(23),
+        &harness_search_options(),
+    )
+    .unwrap();
+    for position in [23, 0, 7, 32, 1] {
+        rt.set_dim(symbol, position);
+        for (id, value) in data(position) {
+            rt.set_data(id, value);
+        }
+        rt.execute().unwrap();
+        let expected: Vec<_> = (0..(position + 1) / 8)
+            .rev()
+            .map(|i| (i * 7) as f32)
+            .collect();
+        assert_eq!(rt.get_f32(t.outputs[0].tensor).unwrap(), &expected);
+    }
+}
+
+/// ATen slice endpoints: a negative start or end is relative to the axis
+/// extent (`-1` excludes the final element), an open end is `i64::MAX`, and
+/// both are clamped into the axis.
+#[test]
+fn slice_endpoints_follow_aten_normalization_and_clamping() {
+    let source: Vec<f32> = (0..6).map(|v| v as f32).collect();
+    for (start, end, expected) in [
+        (0, -1, &[0., 1., 2., 3., 4.][..]),
+        (1, -1, &[1., 2., 3., 4.][..]),
+        (-3, -1, &[3., 4.][..]),
+        (2, i64::MAX, &[2., 3., 4., 5.][..]),
+        (-10, 2, &[0., 1.][..]),
+        (4, 100, &[4., 5.][..]),
+    ] {
+        let t = translate_one(
+            node(
+                "torch.ops.aten.slice.Tensor",
+                vec![
+                    tensor_input("self", "x"),
+                    scalar_int("dim", 0),
+                    scalar_int("start", start),
+                    scalar_int("end", end),
+                    scalar_int("step", 1),
+                ],
+                &["y"],
+            ),
+            &[("x", FLOAT, &[6]), ("y", FLOAT, &[expected.len() as i64])],
+            &["x"],
+            &["y"],
+        );
+        let rt = run(&t, &[TypedBuffer::F32(source.clone())]);
+        assert_eq!(
+            rt.get_f32(t.outputs[0].tensor).unwrap(),
+            expected,
+            "x[{start}:{end}]"
+        );
+    }
+}
+
+#[test]
+fn slice_negative_end_on_an_inner_axis_excludes_the_last_column() {
+    let t = translate_one(
+        node(
+            "torch.ops.aten.slice.Tensor",
+            vec![
+                tensor_input("self", "x"),
+                scalar_int("dim", 1),
+                scalar_int("start", 0),
+                scalar_int("end", -1),
+                scalar_int("step", 1),
+            ],
+            &["y"],
+        ),
+        &[("x", FLOAT, &[2, 3]), ("y", FLOAT, &[2, 2])],
+        &["x"],
+        &["y"],
+    );
+    let rt = run(&t, &[TypedBuffer::F32(vec![0., 1., 2., 3., 4., 5.])]);
+    assert_eq!(rt.get_f32(t.outputs[0].tensor).unwrap(), &[0., 1., 3., 4.]);
+}

@@ -1,6 +1,6 @@
 //! Facts about the dtype pattern the translator records for torch's
-//! opmath ops: half-precision math is performed in F32 and rounded once,
-//! at the store, to the dtype the export declares.
+//! opmath ops: half-precision math is performed in F32 and rounded at the
+//! declared boundaries, including Torch's BF16 exponent-three square.
 
 use luminal::prelude::petgraph::Direction;
 use luminal::prelude::petgraph::visit::EdgeRef;
@@ -110,6 +110,80 @@ fn add_node(a: u32, b: u32, out: u32) -> Translation {
 // The opmath pattern
 // ---------------------------------------------------------------------
 
+fn scalar_power(dtype: u32, exponent: f64) -> Translation {
+    translate_one(
+        node(
+            "torch.ops.aten.pow.Tensor_Scalar",
+            vec![
+                tensor_input("self", "x"),
+                scalar_float("exponent", exponent),
+            ],
+            &["y"],
+        ),
+        &[("x", dtype, &[129]), ("y", dtype, &[129])],
+        &["x"],
+        &["y"],
+    )
+}
+
+#[test]
+fn bfloat16_cube_rounds_square_before_the_second_f32_multiply() {
+    let t = scalar_power(BFLOAT16, 3.0);
+    let output = t.outputs[0].tensor;
+    assert!(is_cast_to(op_of(&t, output), DType::Bf16));
+    let cube = through_views(&t, operands(&t, output)[0]);
+    assert!(matches!(op_of(&t, cube), LogicalOp::Mul));
+    assert_eq!(dtype_of(&t, cube), DType::F32);
+    let cube_inputs = operands(&t, cube);
+    let square_widened = cube_inputs
+        .iter()
+        .map(|id| through_views(&t, *id))
+        .find(|id| {
+            is_cast_to(op_of(&t, *id), DType::F32)
+                && is_cast_to(
+                    op_of(&t, through_views(&t, operands(&t, *id)[0])),
+                    DType::Bf16,
+                )
+        })
+        .expect("the final multiply must consume a BF16-rounded square");
+    let square_rounded = through_views(&t, operands(&t, square_widened)[0]);
+    let square = through_views(&t, operands(&t, square_rounded)[0]);
+    assert!(matches!(op_of(&t, square), LogicalOp::Mul));
+    assert_eq!(dtype_of(&t, square), DType::F32);
+    let square_inputs = operands(&t, square);
+    assert_eq!(square_inputs[0], square_inputs[1]);
+    assert!(cube_inputs.contains(&square_inputs[0]));
+    assert_eq!(
+        nodes(&t)
+            .into_iter()
+            .filter(|id| is_cast_to(op_of(&t, *id), DType::Bf16))
+            .count(),
+        2,
+        "only the original square and final output round to BF16"
+    );
+}
+
+#[test]
+fn cube_rounding_does_not_extend_to_other_dtypes_or_exponents() {
+    for dtype in [BFLOAT16, HALF, FLOAT] {
+        for exponent in [
+            -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 3.00000001, 4.0, 5.0, 7.0, 64.0,
+        ] {
+            if dtype == BFLOAT16 && exponent == 3.0 {
+                continue;
+            }
+            let t = scalar_power(dtype, exponent);
+            let output = t.outputs[0].tensor;
+            assert!(
+                nodes(&t)
+                    .into_iter()
+                    .all(|id| { id == output || !is_cast_to(op_of(&t, id), DType::Bf16) }),
+                "unexpected BF16 intermediate for dtype={dtype}, exponent={exponent}"
+            );
+        }
+    }
+}
+
 #[test]
 fn half_add_is_an_f32_add_between_casts() {
     let t = add_node(BFLOAT16, BFLOAT16, BFLOAT16);
@@ -137,6 +211,28 @@ fn half_add_is_an_f32_add_between_casts() {
             && dtype == DType::Bf16),
         "no half-typed add is recorded"
     );
+}
+
+#[test]
+fn bfloat16_softplus_keeps_f32_math_and_the_explicit_output_boundary() {
+    let t = translate_one(
+        node(
+            "torch.ops.aten.softplus.default",
+            vec![tensor_input("self", "x")],
+            &["y"],
+        ),
+        &[("x", BFLOAT16, &[8]), ("y", BFLOAT16, &[8])],
+        &["x"],
+        &["y"],
+    );
+    assert!(input_is_cast_to(&t, "x", DType::F32));
+    assert!(is_cast_to(op_of(&t, t.outputs[0].tensor), DType::Bf16));
+    assert!(!any_node(&t, |_, dtype| dtype == DType::F64));
+    assert!(!any_node(&t, |op, dtype| dtype == DType::Bf16
+        && matches!(
+            op,
+            LogicalOp::Add | LogicalOp::Mul | LogicalOp::Exp2 | LogicalOp::Log2 | LogicalOp::Recip
+        )));
 }
 
 #[test]

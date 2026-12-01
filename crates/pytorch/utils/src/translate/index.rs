@@ -140,7 +140,12 @@ impl Translator<'_> {
     /// 2^24. An out-of-range index, which PyTorch rejects, wraps silently
     /// here as it did before.
     fn idx_normalize(&mut self, indices: GraphTensor, dim: IntExpr) -> GraphTensor {
-        let dim = self.cx.constant_i32(dim).expand_rhs(indices.dims());
+        // A symbolic indexed axis can be empty. Valid indexing then also has
+        // no coordinates, so no remainder is evaluated. Keep the internal
+        // normalization total over that domain: using one for the divisor at
+        // dim=0 changes no valid element and lets nonzero-divisor proofs cover
+        // the whole symbolic range. The gather/scatter retains its real shape.
+        let dim = self.cx.constant_i32(dim.max(1)).expand_rhs(indices.dims());
         (indices.trunc_rem(dim) + dim).trunc_rem(dim)
     }
 
@@ -883,7 +888,17 @@ impl Translator<'_> {
         node: &Node,
     ) -> Result<GraphTensor> {
         if x.rank() == 0 {
-            bail!("gather on a scalar is not ported");
+            let dim = self.get_int_arg(node, 1)?;
+            anyhow::ensure!(
+                dim == 0 || dim == -1,
+                "scalar gather dimension must be 0 or -1"
+            );
+            let indices = self.operand(&node.inputs[2])?.cast(DType::Int);
+            anyhow::ensure!(
+                indices.rank() <= 1,
+                "scalar gather index must have rank zero or one"
+            );
+            return Ok(x.expand_dim(0, 1).gather(&[indices]));
         }
         let dim = normalize_dim(self.get_int_arg(node, 1)?, x.rank());
         let indices = self.operand(&node.inputs[2])?.cast(DType::Int);

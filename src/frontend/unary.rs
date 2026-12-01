@@ -646,13 +646,59 @@ impl GraphTensor {
         // Int-native indicator arithmetic (2026-08-11): every Bool
         // converts through the exact 0/1 indicator, the counting sum
         // runs in i32, and no f32 -> Int cast (refused) ever appears.
-        let primary_count = primary.cast(DType::Int);
-        let idx_count = idx_cmp.cast(DType::Int);
-        let lt_count = a_val.lt(b_val).cast(DType::Int);
-        let gt_count = a_val.gt(b_val).cast(DType::Int);
-        let one = self.graph().constant_i32(1).expand_rhs(lt_count.dims());
-        let val_eq = (one - lt_count) * (one - gt_count);
-        let cmp = primary_count + val_eq * idx_count;
+        let cmp = if matches!(
+            self.dtype,
+            DType::Int
+                | DType::I64
+                | DType::U64
+                | DType::I4
+                | DType::U4
+                | DType::I8
+                | DType::U8
+                | DType::I16
+                | DType::U16
+                | DType::Bool
+        ) {
+            let idx_count = idx_cmp.cast(DType::Int);
+            let lt_count = a_val.lt(b_val).cast(DType::Int);
+            let gt_count = a_val.gt(b_val).cast(DType::Int);
+            let one = self.graph().constant_i32(1).expand_rhs(lt_count.dims());
+            let val_eq = (one - lt_count) * (one - gt_count);
+            primary.cast(DType::Int) + val_eq * idx_count
+        } else {
+            // Ordered comparisons distinguish NaN without equality's unordered
+            // fallback. Each infinity satisfies one comparison; only NaN fails
+            // both. PyTorch puts NaNs first descending and last ascending, with
+            // original index breaking ties between NaNs as well as equal values.
+            let nan = |x: GraphTensor| {
+                // Widen only the predicate input: finite-only formats cannot
+                // represent the infinity sentinels used for classification.
+                let x = x.cast(DType::F32);
+                let pos_inf = x.graph().constant_f32(f32::INFINITY).expand_rhs(x.dims());
+                let neg_inf = x
+                    .graph()
+                    .constant_f32(f32::NEG_INFINITY)
+                    .expand_rhs(x.dims());
+                x.lt(pos_inf).logical_or(x.gt(neg_inf)).logical_not()
+            };
+            let (a_nan, b_nan) = (nan(a_val), nan(b_val));
+            let nan_before = if descending {
+                a_nan.logical_and(b_nan.logical_not())
+            } else {
+                a_nan.logical_not().logical_and(b_nan)
+            };
+            let ordinary_equal = a_val.lt(b_val).logical_or(a_val.gt(b_val)).logical_not();
+            let no = self
+                .graph()
+                .constant_i32(0)
+                .cast(DType::Bool)
+                .expand_rhs(a_val.dims());
+            let equal = a_nan.select(b_nan, b_nan.select(no, ordinary_equal));
+            primary
+                .logical_or(nan_before)
+                .logical_or(equal.logical_and(idx_cmp))
+                .cast(DType::Int)
+        };
 
         // Scatter original indices into rank positions to get sort indices
         let ranks = cmp.sum(vec![axis]);

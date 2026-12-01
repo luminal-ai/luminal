@@ -34,8 +34,21 @@ impl Translator<'_> {
 
     pub(super) fn translate_log1p(&mut self, node: &Node) -> Result<GraphTensor> {
         let x = self.unary_input(node)?;
+        Ok(self.real_log1p(x))
+    }
+
+    /// Correct the rounding in `1 + x` before taking its logarithm. In
+    /// particular, small positive x must not turn softplus's negative tail
+    /// into zero. Every operation stays in the input's declared compute dtype.
+    pub(super) fn real_log1p(&mut self, x: GraphTensor) -> GraphTensor {
         let one = self.constant_like(x, 1.0);
-        Ok((x + one).log())
+        let sum = one + x;
+        let corrected = sum.log() * (x / (sum - one));
+        let corrected = self.select(sum.eq(one), x, corrected);
+        // The correction ratio is inf/inf for positive infinity. log1p's
+        // result is still +inf, including overflow of the original exp.
+        let infinity = self.constant_like(x, f64::INFINITY);
+        self.select(sum.eq(infinity), sum, corrected)
     }
 
     pub(super) fn translate_log10(&mut self, node: &Node) -> Result<GraphTensor> {

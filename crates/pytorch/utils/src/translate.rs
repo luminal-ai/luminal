@@ -52,6 +52,8 @@ mod linalg;
 mod matmul_tests;
 mod movement_more;
 #[cfg(test)]
+mod movement_more_tests;
+#[cfg(test)]
 mod one_hot_tests;
 mod opinfo_more;
 #[cfg(test)]
@@ -1297,10 +1299,12 @@ impl Translator<'_> {
             }
             "glu.default" => self.translate_glu(node)?,
             "nansum.default" => self.translate_nansum(node)?,
-            "ones.default" => {
-                let shape = self.get_int_exprs_arg(node, 0)?;
+            "zeros.default" | "ones.default" | "new_zeros.default" | "new_ones.default" => {
+                let shape_index = usize::from(target.starts_with("new_"));
+                let shape = self.get_int_exprs_arg(node, shape_index)?;
                 let dtype = self.output_meta_dtype(node)?;
-                self.full_tensor(shape, dtype, 1.0)
+                let value = if target.contains("zeros") { 0.0 } else { 1.0 };
+                self.full_tensor(shape, dtype, value)
             }
             "dot.default" | "vdot.default" => {
                 let a = self.operand(&n[0])?;
@@ -1437,8 +1441,8 @@ impl Translator<'_> {
                 self.torch_mul(a, b)
             }
             "div.Tensor" | "div.Scalar" => self.binary(n, |a, b| a / b)?,
-            "maximum.default" => self.binary(n, |a, b| a.maximum(b))?,
-            "minimum.default" => self.binary(n, |a, b| a.minimum(b))?,
+            "maximum.default" | "max.other" => self.binary(n, |a, b| a.maximum(b))?,
+            "minimum.default" | "min.other" => self.binary(n, |a, b| a.minimum(b))?,
             // ---- movement ----
             "t.default" => self.operand(&n[0])?.t(),
             "transpose.int" => {
@@ -1643,10 +1647,13 @@ impl Translator<'_> {
             "arange.default" => self.translate_arange(node, 0)?,
             "scalar_tensor.default" => self.translate_scalar_tensor(node)?,
             "one_hot.default" => self.translate_one_hot(node)?,
-            "where.self" => self.translate_where(node, false)?,
-            "where.ScalarOther" => self.translate_where(node, true)?,
+            "where.self" | "where.ScalarOther" | "where.ScalarSelf" | "where.Scalar" => {
+                self.translate_where(node)?
+            }
             "masked_fill.Scalar" => self.translate_masked_fill_scalar(node)?,
-            "clamp.default" => self.translate_clamp(node)?,
+            "clamp.default" | "clamp_min.default" | "clamp_max.default" => {
+                self.translate_clamp(node)?
+            }
             "clamp.Tensor" => self.translate_clamp_tensor(node)?,
             "softmax.int" | "_softmax.default" => self.translate_softmax(node, false)?,
             "log_softmax.int" | "_log_softmax.default" => self.translate_softmax(node, true)?,
@@ -1771,6 +1778,10 @@ impl Translator<'_> {
                 return Ok(());
             }
             // ---- cast ----
+            "type_as.default" => {
+                let x = self.operand(&n[0])?;
+                convert(x, self.output_meta_dtype(node)?)
+            }
             "to.dtype"
             | "to.dtype_layout"
             | "_to_copy.default"
@@ -2164,7 +2175,9 @@ fn opmath_target(target: &str) -> bool {
             | "div.Tensor_mode"
             | "floor_divide.default"
             | "maximum.default"
+            | "max.other"
             | "minimum.default"
+            | "min.other"
             | "fmax.default"
             | "fmin.default"
             | "pow.Tensor_Scalar"

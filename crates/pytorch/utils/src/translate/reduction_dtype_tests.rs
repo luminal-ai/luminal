@@ -19,6 +19,36 @@ const TARGETS: &[&str] = &[
     "cumprod.default",
 ];
 
+#[test]
+fn like_factories_honor_dtype_overrides() {
+    use TorchDType::*;
+    for target in ["zeros_like.default", "ones_like.default"] {
+        for (input, output) in [
+            (BFloat16, Float),
+            (Float, Long),
+            (Long, Bool),
+            (Float, BFloat16),
+        ] {
+            for shape in [&[][..], &[2, 3][..]] {
+                let t = translate_one(
+                    node(
+                        &format!("torch.ops.aten.{target}"),
+                        vec![
+                            tensor_input("self", "x"),
+                            scalar_type("dtype", output.code()),
+                        ],
+                        &["y"],
+                    ),
+                    &[("x", input.code(), shape), ("y", output.code(), shape)],
+                    &["x"],
+                    &["y"],
+                );
+                assert_declared_dtypes_agree(&t);
+            }
+        }
+    }
+}
+
 fn case(
     target: &str,
     input: TorchDType,

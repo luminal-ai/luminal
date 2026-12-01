@@ -170,9 +170,9 @@ impl TryFrom<TorchDType> for DType {
             TorchDType::Float8E4m3Fnuz => DType::F8E4M3FNUZ,
             TorchDType::Float8E5m2 => DType::F8E5M2,
             TorchDType::Float8E5m2Fnuz => DType::F8E5M2FNUZ,
+            TorchDType::Float8E8m0Fnu => DType::F8UE8M0,
             TorchDType::Uint16
             | TorchDType::Uint32
-            | TorchDType::Float8E8m0Fnu
             | TorchDType::Unknown
             | TorchDType::ComplexHalf
             | TorchDType::ComplexFloat
@@ -210,6 +210,7 @@ impl TryFrom<DType> for TorchDType {
             DType::F8E4M3FNUZ => TorchDType::Float8E4m3Fnuz,
             DType::F8E5M2 => TorchDType::Float8E5m2,
             DType::F8E5M2FNUZ => TorchDType::Float8E5m2Fnuz,
+            DType::F8UE8M0 => TorchDType::Float8E8m0Fnu,
             _ => return Err(d),
         })
     }
@@ -247,6 +248,7 @@ mod tests {
             DType::F8E4M3FNUZ,
             DType::F8E5M2,
             DType::F8E5M2FNUZ,
+            DType::F8UE8M0,
         ] {
             let t = TorchDType::try_from(d).expect("known DType");
             let back = DType::try_from(t).expect("known TorchDType");
