@@ -4534,16 +4534,29 @@
 ; fail-closed. Four arms cover the x*1 residue (doctrine clause 4).
 ; The (IntAdd ?s_old ?s_new) mint is construction-site material,
 ; bounded on live slots (one occupant spelling per slot).
+; Filter live ownership before joining product spellings. Dead coordinates
+; share the zero class, whose many products must never enter the diagonal join.
+(relation affine-live-coordinate (Shape i64 IntExpr))
+(relation affine-live-product (IntExpr Shape i64 IntExpr))
+(rule
+  ((= ?coordinate (CoordVar ?osh ?pos))
+   (= ?osh (ShapeLit ?odims))
+   (= ?ext (expr-list-nth-from-end ?odims ?pos))
+   (= ?extlow (lower-bound-of ?ext))
+   (>= ?extlow (bigint 2)))
+  ((affine-live-coordinate ?osh ?pos ?coordinate))
+  :ruleset main_ruleset :name "core: live coordinate for diagonal accumulation")
+(rule
+  ((affine-live-coordinate ?osh ?pos ?coordinate)
+   (= ?summand (IntMul ?coordinate ?stride)))
+  ((affine-live-product ?summand ?osh ?pos ?stride))
+  :ruleset main_ruleset :name "core: live product for diagonal accumulation")
 (rule
   (
     (affine-place-demand (IntAffineExprCons ?h ?t) ?pos ?v)
     (affine-len-out ?t ?pos)
-    (= ?h (IntMul (CoordVar ?osh ?pos) ?s_old))
-    (= ?v (IntMul (CoordVar ?osh ?pos) ?s_new))
-    (= ?osh (ShapeLit ?odims))
-    (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
-    (>= ?extlow (bigint 2))
+    (affine-live-product ?h ?osh ?pos ?s_old)
+    (affine-live-product ?v ?osh ?pos ?s_new)
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
     (IntAffineExprCons (IntMul (CoordVar ?osh ?pos) (IntAdd ?s_old ?s_new)) ?t)))
@@ -4553,12 +4566,8 @@
   (
     (affine-place-demand (IntAffineExprCons ?h ?t) ?pos ?v)
     (affine-len-out ?t ?pos)
-    (= ?h (IntMul (CoordVar ?osh ?pos) ?s_old))
-    (= ?v (CoordVar ?osh ?pos))
-    (= ?osh (ShapeLit ?odims))
-    (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
-    (>= ?extlow (bigint 2))
+    (affine-live-product ?h ?osh ?pos ?s_old)
+    (affine-live-coordinate ?osh ?pos ?v)
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
     (IntAffineExprCons (IntMul (CoordVar ?osh ?pos) (IntAdd ?s_old (IntLit 1))) ?t)))
@@ -4568,12 +4577,8 @@
   (
     (affine-place-demand (IntAffineExprCons ?h ?t) ?pos ?v)
     (affine-len-out ?t ?pos)
-    (= ?h (CoordVar ?osh ?pos))
-    (= ?v (IntMul (CoordVar ?osh ?pos) ?s_new))
-    (= ?osh (ShapeLit ?odims))
-    (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
-    (>= ?extlow (bigint 2))
+    (affine-live-coordinate ?osh ?pos ?h)
+    (affine-live-product ?v ?osh ?pos ?s_new)
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
     (IntAffineExprCons (IntMul (CoordVar ?osh ?pos) (IntAdd (IntLit 1) ?s_new)) ?t)))
@@ -4583,12 +4588,8 @@
   (
     (affine-place-demand (IntAffineExprCons ?h ?t) ?pos ?v)
     (affine-len-out ?t ?pos)
-    (= ?h (CoordVar ?osh ?pos))
-    (= ?v (CoordVar ?osh ?pos))
-    (= ?osh (ShapeLit ?odims))
-    (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
-    (>= ?extlow (bigint 2))
+    (affine-live-coordinate ?osh ?pos ?h)
+    (affine-live-coordinate ?osh ?pos ?v)
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
     (IntAffineExprCons (IntMul (CoordVar ?osh ?pos) (IntLit 2)) ?t)))
