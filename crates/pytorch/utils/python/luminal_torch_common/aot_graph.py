@@ -31,6 +31,8 @@ split by the application so that each compiled graph is collective-free.
 import contextlib
 import contextvars
 import json
+import os
+import random
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -76,9 +78,19 @@ def compiling_serializable():
     finds a program another compile made, with another Luminal build, other
     options or another backend, and nothing this compile stores is found by
     any other. The entry is still written to torch's cache directory, as
-    torch's own serializable compiles write theirs."""
+    torch's own serializable compiles write theirs. A graph AOTAutograd
+    cannot key is keyed by a random draw, which the compile makes from fresh
+    entropy (see below)."""
     tag = torch.compiler.config.cache_key_tag
     own = f"luminal-compile-{uuid.uuid4().hex}"
+    # A graph AOTAutograd cannot key gets a key drawn from Python's global
+    # `random` instead (bypass_autograd_cache_key). Dynamo restores that
+    # generator's state around every frame it compiles, so one compile after
+    # another draws the same key, and the cache then hands a compile the
+    # program another one saved (LUM-1855). The compile draws from fresh
+    # entropy; the caller's generator is left as it was.
+    caller_random = random.getstate()
+    random.seed(os.urandom(32))
     with (
         torch._functorch.config.patch(
             {
@@ -90,7 +102,10 @@ def compiling_serializable():
         ),
         torch.compiler.config.patch(cache_key_tag=f"{tag}|{own}" if tag else own),
     ):
-        yield
+        try:
+            yield
+        finally:
+            random.setstate(caller_random)
 
 
 # The values Dynamo traced the graph being compiled with (``compiling_call``).

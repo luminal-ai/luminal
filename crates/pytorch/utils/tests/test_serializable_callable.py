@@ -255,3 +255,29 @@ def test_a_training_graph_from_torch_compile_refuses_to_save(device):
     (compiled,) = returned
     with pytest.raises(RuntimeError, match="no saved form"):
         type(compiled).serialize_compile_artifacts(compiled)
+
+
+def test_graphs_torch_cannot_key_each_compile_to_their_own_program(device, monkeypatch):
+    """A graph AOTAutograd cannot compute a cache key for (here a tensor made
+    from a symbolic bool) is keyed by a random draw. Dynamo restores Python's
+    random state around each frame it compiles, so without care the second
+    such graph draws the first one's key and is handed its program from the
+    cache: `second` would return `first`'s values (LUM-1855)."""
+
+    def first(t, n):
+        return torch.where(torch.tensor(n > 3), t, -t)
+
+    def second(t, n):
+        return torch.where(torch.tensor(n > 3), t * 2, -t * 2)
+
+    # The second value of `n` recompiles the frame with a symbolic integer.
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
+    t = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
+        device
+    )
+    for fn in (first, second):
+        compiled = torch.compile(fn, backend=luminal_backend, fullgraph=True)
+        with torch.no_grad():
+            # The second value makes `n` symbolic.
+            for n in (5, 6):
+                torch.testing.assert_close(compiled(t, n), fn(t, n), **_TOLERANCE)
