@@ -17,6 +17,8 @@ from functools import partial
 import torch
 from luminal_torch_common import logs
 from luminal_torch_common.aot_graph import (
+    call_values,
+    compiling_call,
     compiling_serializable,
     prepare_local_graph,
     refuse_collectives,
@@ -32,17 +34,25 @@ from .backend import _compile_local_graph
 __all__ = ["Code", "Compiled", "ReferenceAOTBackend"]
 
 
-def _stand_in(value: torch.Tensor) -> torch.Tensor:
+def _stand_in(value: torch.Tensor, call_value: torch.Tensor | None) -> torch.Tensor:
     """The data the search executes candidates on in place of an argument
     torch describes without data.
 
     AOTAutograd compiles ahead of the first call, so an argument has a
     shape, strides and a dtype, and no values. The search still executes
-    every candidate, and the reference runtime refuses a read outside a
-    tensor's extent, so the stand-in has to be data the program accepts.
-    Integer and boolean tensors are the ones that index and select: zero
-    is inside every extent that has an element, and an all-false mask
-    selects nothing. A floating-point tensor is ones.
+    every candidate, and the reference runtime refuses data a program
+    does not accept: a read outside a tensor's extent, and a scatter that
+    writes one element twice. So the stand-in has to be data the program
+    accepts, which only the program's own data is in general: an index
+    that scatters must not repeat, one that gathers must stay inside the
+    extent it reads.
+
+    So the stand-in is the value the call was traced with (``call_value``,
+    from ``call_values``), when there is one of the profiling shape and
+    dtype. Otherwise it is made up: integer and boolean tensors, the ones
+    that index and select, are zero, which is inside every extent that has
+    an element and selects nothing as a mask; a floating-point tensor is
+    ones. A made-up index refuses for a program that scatters by it.
     """
     stand_in = torch.empty_strided(
         tuple(profile_value(d) for d in value.shape),
@@ -50,8 +60,19 @@ def _stand_in(value: torch.Tensor) -> torch.Tensor:
         dtype=value.dtype,
         device="cpu",
     )
+    if _is_traced(stand_in, call_value):
+        return stand_in.copy_(call_value.detach())
     indexes_or_selects = not (value.dtype.is_floating_point or value.dtype.is_complex)
     return stand_in.fill_(0 if indexes_or_selects else 1)
+
+
+def _is_traced(stand_in: torch.Tensor, call_value: torch.Tensor | None) -> bool:
+    """Whether ``_stand_in`` took ``call_value`` rather than made data up."""
+    return (
+        call_value is not None
+        and call_value.dtype == stand_in.dtype
+        and tuple(call_value.shape) == tuple(stand_in.shape)
+    )
 
 
 def _compile_graph(
@@ -62,6 +83,7 @@ def _compile_graph(
     max_intermediate_bytes=None,
     memory_budget_bytes=None,
 ):
+    traced_with = call_values(gm)
     local = prepare_local_graph(
         gm, inputs, device_type="cpu", boundary_plan=_luminal.boundary_plan
     )
@@ -82,21 +104,53 @@ def _compile_graph(
             # staged: a tensor at its profiling shape, an integer at its
             # traced value.
             examples = [
-                _stand_in(v)
+                _stand_in(v, traced)
                 if slot.kind == "tensor" and slot.read
                 else profile_value(v)
                 if slot.symbol is not None
                 else None
-                for slot, v in zip(local.input_slots, local.example_inputs)
+                for slot, v, traced in zip(
+                    local.input_slots, local.example_inputs, traced_with, strict=True
+                )
             ]
-            code, graph, seconds = _compile_local_graph(
-                local.program,
-                examples,
-                leaves,
-                search_iterations=search_iterations,
-                max_intermediate_bytes=max_intermediate_bytes,
-                memory_budget_bytes=memory_budget_bytes,
-            )
+            # The integer and boolean arguments the search runs on made-up
+            # data: their values index and select, so a refusal of every
+            # candidate may be the data's rather than the plans'.
+            made_up = [
+                slot.name
+                for slot, v, traced, example in zip(
+                    local.input_slots,
+                    local.example_inputs,
+                    traced_with,
+                    examples,
+                    strict=True,
+                )
+                if slot.kind == "tensor"
+                and slot.read
+                and not (v.dtype.is_floating_point or v.dtype.is_complex)
+                and not _is_traced(example, traced)
+            ]
+            try:
+                code, graph, seconds = _compile_local_graph(
+                    local.program,
+                    examples,
+                    leaves,
+                    search_iterations=search_iterations,
+                    max_intermediate_bytes=max_intermediate_bytes,
+                    memory_budget_bytes=memory_budget_bytes,
+                )
+            except RuntimeError as error:
+                if not made_up:
+                    raise
+                raise RuntimeError(
+                    f"{error}\n\nThe search ran {', '.join(made_up)} on made-up data "
+                    "(zeros): they have no traced values of the profiling shape, as "
+                    "when a graph is compiled from fake tensors or a stated size "
+                    "hint differs from the traced size. The refusals above may be "
+                    "that data's (a scatter that writes one element twice) rather "
+                    "than the plans'. Compiling from a real call, at a hint equal to "
+                    "the traced size, profiles on the call's own values."
+                ) from error
         logs.compiled_graph("reference", phase, ops, graph.dim_bounds, seconds)
         logs.searched_graph(graph)
     else:
@@ -168,7 +222,9 @@ class ReferenceAOTBackend:
     def __call__(self, gm, example_inputs):
         # Compiled as torch's ``aot_compile`` compiles, so that every graph
         # this backend returns can be saved; see ``Compiled``.
-        with compiling_serializable():
+        # The call's own values are the data the search runs candidates on
+        # (``_stand_in``).
+        with compiling_serializable(), compiling_call(example_inputs):
             return Compiled(self._backend(gm, example_inputs))
 
     def _compile(self, gm, example_inputs, *, phase):

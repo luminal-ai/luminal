@@ -29,6 +29,7 @@ split by the application so that each compiled graph is collective-free.
 """
 
 import contextlib
+import contextvars
 import json
 import uuid
 from collections.abc import Callable
@@ -89,6 +90,58 @@ def compiling_serializable():
         torch.compiler.config.patch(cache_key_tag=f"{tag}|{own}" if tag else own),
     ):
         yield
+
+
+# The values Dynamo traced the graph being compiled with (``compiling_call``).
+_CALL_VALUES: contextvars.ContextVar = contextvars.ContextVar(
+    "luminal_call_values", default=None
+)
+
+
+@contextlib.contextmanager
+def compiling_call(example_inputs):
+    """Keep the values Dynamo hands a backend for the length of its compile,
+    for ``call_values``.
+
+    Dynamo calls a backend with the real values it traced the graph with
+    (in ``torch.compile`` and ``aot_compile`` alike); AOTAutograd then hands
+    each AOT graph fakes. Nothing is kept past the compile."""
+    token = _CALL_VALUES.set(list(example_inputs))
+    try:
+        yield
+    finally:
+        _CALL_VALUES.reset(token)
+
+
+def call_values(gm) -> list:
+    """For each placeholder of the AOT graph ``gm``, the real value Dynamo
+    traced it with, or None.
+
+    AOTAutograd names the source of each placeholder in its ``desc``: a
+    ``PlainAOTInput`` is the Dynamo input at that index. A placeholder of
+    any other kind (a backward graph's tangents and saved values, a base
+    AOTAutograd made for aliased inputs) has no such value, nor has any
+    placeholder of a graph compiled outside a Dynamo call or from fakes."""
+    from torch._functorch._aot_autograd.descriptors import PlainAOTInput
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    values = _CALL_VALUES.get()
+    found = []
+    for node in gm.graph.nodes:
+        if node.op != "placeholder":
+            continue
+        desc = node.meta.get("desc")
+        value = None
+        if (
+            values is not None
+            and type(desc) is PlainAOTInput
+            and 0 <= desc.idx < len(values)
+        ):
+            value = values[desc.idx]
+            if not isinstance(value, torch.Tensor) or isinstance(value, FakeTensor):
+                value = None
+        found.append(value)
+    return found
 
 
 def _collective(node):
