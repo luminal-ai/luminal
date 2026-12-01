@@ -1,5 +1,5 @@
-//! IntExpr-level egglog machinery: the base interval/expression
-//! lattice (`base`), the rule-authoring DSL (`api`), the serialized
+//! IntExpr-level egglog machinery: the base expression rules
+//! (`base`), the rule-authoring DSL (`api`), the serialized
 //! e-graph snapshot, the read-API snapshot (`snapshot`), and
 //! shortest-form IntExpr extraction.
 //!
