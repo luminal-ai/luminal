@@ -19,16 +19,15 @@ from backend_test_utils import luminal_backend
 NUM_DECODE_STEPS = 5
 
 
-def test_kv_cache_growing(device: torch.device):
+def test_kv_cache_growing(monkeypatch):
     """Multi-step prefill + decode loop showing KV cache growth."""
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    # We need 1 compilation for prefill + 1 per unique decode cache size
-    torch._dynamo.config.cache_size_limit = NUM_DECODE_STEPS + 2
-    # Disable automatic dynamic shapes — dynamo would otherwise try to use SymInt
-    # for the varying cache seq_len dimension, which torch.export doesn't support.
-    # Instead, we want a fresh recompilation for each new cache size.
-    torch._dynamo.config.automatic_dynamic_shapes = False
+    # One compile for prefill and one per decode cache size: automatic
+    # dynamic shapes off, so each new cache length compiles afresh. Set for
+    # this test only: later tests rely on torch's defaults (LUM-1855).
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
+    monkeypatch.setattr(torch._dynamo.config, "automatic_dynamic_shapes", False)
 
     config = LlamaConfig(
         hidden_size=64,
