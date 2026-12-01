@@ -80,7 +80,14 @@ def compiling_serializable():
     any other. The entry is still written to torch's cache directory, as
     torch's own serializable compiles write theirs. A graph AOTAutograd
     cannot key is keyed by a random draw, which the compile makes from fresh
-    entropy (see below)."""
+    entropy (see below).
+
+    AOTAutograd keys only graphs whose functions are on its list of those
+    whose result the graph determines. Dynamo itself writes ``torch.tensor``
+    of a symbolic value as ``torch._refs.tensor``, which is not on it, though
+    its result is its arguments' (and the default dtype and device, which
+    Dynamo guards): it is marked cacheable for the compile, through torch's
+    own setting for that, keyed by torch's version."""
     tag = torch.compiler.config.cache_key_tag
     own = f"luminal-compile-{uuid.uuid4().hex}"
     # A graph AOTAutograd cannot key gets a key drawn from Python's global
@@ -101,6 +108,12 @@ def compiling_serializable():
             }
         ),
         torch.compiler.config.patch(cache_key_tag=f"{tag}|{own}" if tag else own),
+        torch._inductor.config.patch(
+            unsafe_marked_cacheable_functions={
+                **torch._inductor.config.unsafe_marked_cacheable_functions,
+                "torch._refs.tensor": torch.__version__,
+            }
+        ),
     ):
         try:
             yield
@@ -122,13 +135,40 @@ def compiling_call(gm, example_inputs):
 
     Dynamo calls a backend with the real values it traced the graph with
     (in ``torch.compile`` and ``aot_compile`` alike); AOTAutograd then hands
-    each AOT graph fakes. Nothing is kept past the compile."""
+    each AOT graph fakes. Nothing is kept past the compile.
+
+    A host that traces programs itself calls the backend outside a Dynamo
+    compile, where no tracing context is active, and AOTAutograd reads the
+    shape environment its cache key needs only from that context. The
+    compile then runs in a tracing context around the fake mode the graph's
+    own placeholders carry, as ``torch._inductor.standalone_compile`` does,
+    so the graph is keyed as it would be inside Dynamo."""
     token = _CALL_VALUES.set(list(example_inputs))
     try:
-        with traced_sizes(sizes_of_call(gm, example_inputs)):
+        with traced_sizes(sizes_of_call(gm, example_inputs)), _tracing_context_of(gm):
             yield
     finally:
         _CALL_VALUES.reset(token)
+
+
+@contextlib.contextmanager
+def _tracing_context_of(gm):
+    """The active tracing context, or one around the fake mode of ``gm``'s
+    placeholders when none is active and they carry one."""
+    if torch._guards.TracingContext.try_get() is not None:
+        yield
+        return
+    fakes = [
+        node.meta.get("example_value")
+        for node in gm.graph.nodes
+        if node.op == "placeholder"
+    ]
+    fake_mode = torch._guards.detect_fake_mode(fakes)
+    if fake_mode is None:
+        yield
+        return
+    with torch._guards.tracing(torch._guards.TracingContext(fake_mode)):
+        yield
 
 
 def call_values(gm) -> list:

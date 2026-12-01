@@ -312,3 +312,59 @@ def test_graphs_torch_cannot_key_each_compile_to_their_own_program(device):
         compiled = torch.compile(fn, backend=luminal_backend, fullgraph=True)
         with torch.no_grad():
             torch.testing.assert_close(compiled(t), fn(t), **_TOLERANCE)
+
+
+def _nonce_keys(compile_):
+    """The reasons AOTAutograd gave for keying a graph by a random draw
+    while ``compile_`` ran."""
+    import logging
+
+    reasons = []
+
+    class Fallbacks(logging.Handler):
+        def emit(self, record):
+            if "falling back to nonce" in record.getMessage():
+                reasons.append(str(record.exc_info[1]) if record.exc_info else "")
+
+    logger = logging.getLogger("torch._functorch._aot_autograd.autograd_cache")
+    handler, level = Fallbacks(level=logging.INFO), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        compile_()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+    return reasons
+
+
+def test_a_graph_compiled_outside_dynamo_is_keyed(device):
+    """A host that compiles a graph it traced calls the backend outside a
+    Dynamo compile; the graph is keyed as it would be inside one, from the
+    shape environment its own placeholders carry."""
+    gm, fakes = _traced(device)
+    compiler = importlib.import_module(COMPILER).Compiler()
+    assert _nonce_keys(lambda: compiler(gm, fakes)) == []
+
+
+def test_a_tensor_built_from_a_symbolic_value_is_keyed(device, monkeypatch):
+    """Dynamo writes ``torch.tensor`` of a symbolic value as
+    ``torch._refs.tensor``, which AOTAutograd's key does not list; it is
+    marked cacheable for the compile, so the graph is keyed."""
+
+    def program(t, n):
+        return torch.where(torch.tensor(n > 3, device=t.device), t, -t)
+
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 4)
+    t = torch.randn(4, 3, generator=torch.Generator().manual_seed(0), device="cpu").to(
+        device
+    )
+    compiled = torch.compile(program, backend=luminal_backend, fullgraph=True)
+
+    def run():
+        with torch.no_grad():
+            # The second value makes `n` symbolic.
+            for n in (5, 6):
+                torch.testing.assert_close(compiled(t, n), program(t, n), **_TOLERANCE)
+
+    assert _nonce_keys(run) == []
