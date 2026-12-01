@@ -5,7 +5,20 @@ import math
 import pytest
 import torch
 from backend_test_utils import compile_for_test as luminal_compile
-from backend_test_utils import luminal_backend, record_translated_targets
+from backend_test_utils import (
+    eager_or_skip_unsupported,
+    luminal_backend,
+    record_translated_targets,
+    selected_backend,
+)
+
+_PYTORCH_CUDA_HISTOGRAM_UNAVAILABLE = pytest.mark.skipif(
+    selected_backend() == "cuda_lite",
+    reason=(
+        "PyTorch registers no CUDA or fake implementation for aten.histogram; "
+        "Dynamo refuses the authored CUDA program before Luminal receives a graph"
+    ),
+)
 
 
 def _compile(module: torch.nn.Module, *inputs: torch.Tensor, dynamic_shapes=None):

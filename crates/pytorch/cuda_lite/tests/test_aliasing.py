@@ -28,7 +28,7 @@ def test_large_read_only_view_is_not_charged_twice_to_the_search_arena():
     x = torch.randn(1024 * 1024, device="cuda")
     compiled = torch.compile(
         fn,
-        backend=luminal_cuda_lite.Compiler(
+        backend=luminal_torch_cuda_lite_compiler.Compiler(
             search_iterations=1,
             device_budget_bytes=1024 * 1024,
         ),
@@ -268,9 +268,8 @@ def test_a_view_of_the_second_of_two_disjoint_inputs_is_bound_on_that_input():
 
 
 @cuda
-def test_returned_view_at_a_storage_offset_is_refused_by_name():
-    """Until the boundary can state a base offset (LUM-852) this is a named
-    refusal, never a tensor holding the wrong row."""
+def test_returned_view_at_a_storage_offset_aliases_the_input():
+    """An offset boundary view keeps eager's value, layout, and storage."""
 
     def fn(x):
         return x[1]

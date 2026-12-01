@@ -152,10 +152,11 @@ ORDERING_OPS = (
 
 
 @pytest.mark.parametrize("dtype", NARROW)
-@pytest.mark.parametrize("fn", ORDERING_OPS)
-def test_ordering_ops_on_narrow_storage_match_bitwise(fn, dtype):
-    """Sorting, selecting and comparing are exact: the widened graph returns
-    torch's values and indices bit for bit."""
+@pytest.mark.parametrize("fn,exact_tie_indices", ORDERING_OPS)
+def test_ordering_ops_on_narrow_storage_match_bitwise(fn, exact_tie_indices, dtype):
+    """Sorting, selecting and comparing preserve values exactly. Stable and
+    deterministic operations also preserve indices exactly; unstable ordering
+    operations may choose any source index within an equal-value tie."""
     model = Unary(fn)
     x = _ordered_values(dtype)
     compiled = torch.compile(model, backend=luminal_backend, fullgraph=True)
@@ -245,7 +246,7 @@ def test_histc_counts_into_narrow_storage(dtype):
         [float("nan"), 1.0, float("nan"), 2.0],
     ),
 )
-def test_max_pool_preserves_first_ties_and_last_nan(stage_one_only, dtype, values):
+def test_max_pool_preserves_first_ties_and_last_nan(dtype, values):
     model = Unary(lambda x: torch.nn.functional.max_pool1d(x, 4, return_indices=True))
     x = torch.tensor([[values]], dtype=dtype)
     actual = torch.compile(model, backend=luminal_backend, fullgraph=True)(x)

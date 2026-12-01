@@ -404,7 +404,7 @@ impl Matrix {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CublasLtOutOfPlace {
     pub configuration: ClassId,
     pub computation: LtComputation,

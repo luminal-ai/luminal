@@ -89,7 +89,61 @@ impl SerializedEGraph {
                 })
                 .collect(),
         };
-        // Strip out all [...] enodes
+        s_egraph.prune();
+        s_egraph
+    }
+
+    /// The same snapshot of an e-graph serialized compactly
+    /// ([`crate::snapshot::compact::EGraph`], what a search keeps):
+    /// subsumed, `[...]` and dangling e-nodes are dropped as in
+    /// [`Self::from_serialized`].
+    pub fn from_compact(egraph: &crate::snapshot::compact::EGraph) -> Self {
+        use crate::snapshot::compact;
+        let node = |id: &compact::NodeId| NodeId::from(id.to_string());
+        let class = |id: &compact::ClassId| ClassId::from(id.to_string());
+        let live = || egraph.nodes.iter().filter(|(_, enode)| !enode.subsumed);
+        let mut classes: FxHashMap<ClassId, Vec<NodeId>> = FxHashMap::default();
+        for (id, enode) in live() {
+            classes
+                .entry(class(&enode.eclass))
+                .or_default()
+                .push(node(id));
+        }
+        let mut s_egraph = SerializedEGraph {
+            roots: egraph.root_eclasses.iter().map(class).collect(),
+            node_to_class: live()
+                .map(|(id, enode)| (node(id), class(&enode.eclass)))
+                .collect(),
+            enodes: live()
+                .filter_map(|(id, enode)| {
+                    let children = enode
+                        .children
+                        .iter()
+                        .map(|child| egraph.nodes.get(child).map(|n| class(&n.eclass)))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((node(id), (enode.op.to_string(), children)))
+                })
+                .collect(),
+            eclasses: egraph
+                .class_data
+                .iter()
+                .filter_map(|(id, data)| {
+                    let id = class(id);
+                    let nodes = classes.get(&id)?.clone();
+                    let typ = data.typ.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                    Some((id, (typ, nodes)))
+                })
+                .collect(),
+        };
+        s_egraph.prune();
+        s_egraph
+    }
+
+    /// Strip `[...]` e-nodes, then every e-node with a child class left
+    /// with no e-node, until none remains; then the classes and mappings
+    /// that named them.
+    fn prune(&mut self) {
+        let s_egraph = self;
         s_egraph.enodes.retain(|_, (label, _)| label != "[...]");
         loop {
             let mut to_remove = vec![];
@@ -117,7 +171,6 @@ impl SerializedEGraph {
         s_egraph
             .node_to_class
             .retain(|n, _| s_egraph.enodes.contains_key(n));
-        s_egraph
     }
 }
 

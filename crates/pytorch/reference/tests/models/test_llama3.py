@@ -459,3 +459,67 @@ def _run_hf_llama_bf16_error_within_fp32_floor(
             f"luminal avg error {e_lum:.3e} exceeds {factor}x the bf16 floor "
             f"{e_bf16:.3e} (ratio {ratio:.2f})"
         )
+
+
+@pytest.mark.skipif(
+    selected_backend() != "reference",
+    reason="Reduced Llama covers the reference backend's decomposed matmul path",
+)
+def test_hf_llama_small_bf16_error_within_fp32_floor(device: torch.device):
+    """Run BF16 dynamic-shape coverage within reference memory limits."""
+    from transformers import LlamaForCausalLM
+
+    # Keep the complete HuggingFace Llama operation mix while bounding the
+    # reference backend's currently decomposed matmul intermediates. At the
+    # maximum sequence length below, the largest product field is the LM head:
+    # 37 * 256 * 1024 * sizeof(f32) = 37 MiB.
+    config = _make_llama_config(
+        hidden_size=256,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+        intermediate_size=512,
+        vocab_size=1024,
+    )
+    config._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(config).eval().to(device=device, dtype=torch.bfloat16)
+
+    lengths = [2, 6, 14, 16, 37]
+    id_lists = [
+        [((position * 17) + length) % config.vocab_size for position in range(length)]
+        for length in lengths
+    ]
+    _run_hf_llama_bf16_error_within_fp32_floor(model, id_lists, device)
+
+
+@pytest.mark.skipif(
+    selected_backend() != "cuda_lite",
+    reason="The full pretrained Llama-3.2-1B regression requires CUDA-lite",
+)
+def test_hf_llama3_1b_bf16_error_within_fp32_floor(device: torch.device):
+    """Run the normal pretrained Llama-3.2-1B BF16 regression on CUDA-lite."""
+    from transformers import AutoConfig, AutoTokenizer, LlamaForCausalLM
+
+    config = AutoConfig.from_pretrained("NousResearch/Llama-3.2-1B")
+    config.use_cache = False
+    config._attn_implementation = "eager"
+    model = (
+        LlamaForCausalLM.from_pretrained("NousResearch/Llama-3.2-1B", config=config)
+        .eval()
+        .to(device)
+    )
+    tokenizer = AutoTokenizer.from_pretrained("NousResearch/Llama-3.2-1B")
+
+    prompts = [
+        "Hello",
+        "The capital of France is",
+        "In 1969 the first humans landed on the Moon during the",
+        "Machine learning models are trained on large datasets to learn "
+        "patterns and make predictions about",
+        "Once upon a time in a distant kingdom there lived a curious young "
+        "inventor who spent every waking hour tinkering with gears, springs, "
+        "and strange contraptions that nobody else could understand",
+    ]
+    id_lists = [tokenizer.encode(prompt) for prompt in prompts]
+    _run_hf_llama_bf16_error_within_fp32_floor(model, id_lists, device)

@@ -758,7 +758,6 @@ mod scalar_precision_tests {
             storage_geometries: HashMap::new(),
             widened: HashMap::new(),
             checks: Vec::new(),
-            equalities: Vec::new(),
         };
         let x = translator.cx.tensor(vec![1], DType::I64);
         let alpha = (1i64 << 54) + 3;

@@ -2901,10 +2901,6 @@ mod tests {
         }"#;
         ParsedPT2 {
             program: serde_json::from_str(json).expect("complex movement fixture must parse"),
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: String::new(),
-            pt2_path: String::new(),
         }
     }
 

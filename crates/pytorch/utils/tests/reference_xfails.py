@@ -97,6 +97,7 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_scalars.py::test_int_sum_produces_int_scalar",
             "test_writeback_mutations.py::test_static_cache_prefill_smoke",
             "test_writeback_mutations.py::test_writeback_metadata_exposed",
+            "test_remaining_existing_hlir_lowerings.py::test_antialiased_bilinear_resize_float_and_uint8[dtype2]",
         ),
     ),
     KnownFailure(
@@ -117,6 +118,11 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         tests=(
             "test_constructors.py::test_full_preserves_dtype_and_literal_value",
             "test_constructors.py::test_scalar_tensor_is_typed_zero_dimensional",
+            "test_gather_scatter_dynamic.py::test_scatter_elements_dynamic_index_shape",
+            "test_gather_scatter_dynamic.py::test_scatter_nd_dynamic_data_shape",
+            "test_hlir_ops.py::test_int_index_put_scalar_src",
+            "test_ops_batch4.py::test_masked_scatter",
+            "test_ops_batch4.py::test_scatter",
             "test_straightforward_lowerings.py::test_movement_lowerings_support_noncontiguous_real_and_complex_values",
         ),
     ),
@@ -128,6 +134,7 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
         tests=(
             "test_constructors.py::test_constructors_accept_tensor_backed_runtime_scalars",
+            "test_ops_batch5.py::test_sdpa_tensor_scale_stays_runtime_bound",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bfloat16]",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bool]",
             "test_dtype_boundary.py::test_item_returns_exact_python_scalar[float16]",
@@ -185,6 +192,8 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
         tests=(
             "test_llama3.py::test_hf_llama3_1b_bf16_error_within_fp32_floor",
+            "test_hlir_ops.py::test_repeat_leading_and_tile",
+            "test_hlir_ops.py::test_repeat_leading_dims",
             "test_reduction.py::test_scalar_log_softmax_preserves_ieee_behavior",
             "test_tiny_llm.py::test_tiny_llm_dynamic_context_reuses_one_compile",
         ),

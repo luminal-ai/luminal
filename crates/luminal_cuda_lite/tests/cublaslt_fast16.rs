@@ -476,8 +476,10 @@ mod execution {
                     &inputs,
                     activation_registry(dtype),
                 );
-                // The authored final cast is intentionally outside the F32 call.
-                assert!(runtime.plan().unwrap().dag.node_weights().any(|node|matches!(node,BufferNode::Compute{op,..} if op.as_any().downcast_ref::<CublasLtOutOfPlace>().is_some_and(|op|op.computation==mode(dtype)&&op.bias.is_some()))));
+                // The authored final cast and exact frontend activation are
+                // intentionally outside the F32 call. The restricted table
+                // still requires the call itself to consume both C and bias.
+                assert!(runtime.plan().unwrap().dag.node_weights().any(|node|matches!(node,BufferNode::Compute{op,..} if op.as_any().downcast_ref::<CublasLtOutOfPlace>().is_some_and(|op|op.computation==mode(dtype)&&op.c.is_some()&&op.bias.is_some()))));
                 let rounded = |value| {
                     if dtype == DType::F16 {
                         half::f16::from_f32(value).to_f32()

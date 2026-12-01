@@ -8,6 +8,7 @@
 //! nothing in this crate.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use luminal::egglog_utils::SerializedEGraph;
@@ -23,6 +24,7 @@ use luminal_reference::{CompileOptions, ReferenceBindings, ReferenceRuntime, Typ
 use luminal_torch_reference_runtime as runtime;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 use runtime::buffers::typed_buffer;
 use rustc_hash::FxHashMap;
 
@@ -372,7 +374,7 @@ impl CompiledGraph {
                 "no e-graph was kept: render_egraph() needs search(keep_egraph=True)",
             )
         })?;
-        ToDot::to_dot(&SerializedEGraph::from_serialized(egraph)).map_err(to_py)
+        ToDot::to_dot(&SerializedEGraph::from_compact(egraph)).map_err(to_py)
     }
 
     /// The LLIR graph search chose, as Graphviz DOT: the `luminal_llir`
@@ -547,9 +549,9 @@ fn bind(translation: &Translation) -> Result<(ReferenceBindings, Vec<i64>)> {
 /// Translate and load a program handed over in process: the JSON document
 /// of a PT2 archive, without the archive.
 #[pyfunction]
-fn compile_graph(program: &[u8]) -> PyResult<CompiledGraph> {
+fn compile_graph(py: Python<'_>, program: &[u8]) -> PyResult<CompiledGraph> {
     let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
-    load(&parsed)
+    load(py, &parsed)
 }
 
 /// The boundary of a program handed over in process, read off the program
@@ -570,9 +572,62 @@ fn boundary_plan(
     Ok((plan.input_rows(), plan.output_rows(), plan.written_rows()))
 }
 
-/// Translate a parsed program and load it on the reference runtime.
-fn load(parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<CompiledGraph> {
-    let translation = translate(parsed).map_err(to_py)?;
+fn probe_cpu_gelu_behavior(
+    py: Python<'_>,
+    torch: &Bound<'_, PyModule>,
+    dtype_name: &str,
+) -> PyResult<CpuGeluBehavior> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", torch.getattr(dtype_name)?)?;
+    let zero = torch.call_method("tensor", (0.0,), Some(&kwargs))?;
+    let positive_infinity = torch.call_method("tensor", (f64::INFINITY,), Some(&kwargs))?;
+    let negative_infinity = torch.call_method("tensor", (f64::NEG_INFINITY,), Some(&kwargs))?;
+    let smallest_negative = torch.call_method1("nextafter", (&zero, &negative_infinity))?;
+    let values = PyList::new(py, [&positive_infinity, &smallest_negative])?;
+    let values = torch.call_method1("stack", (values,))?;
+    let result = torch
+        .getattr("nn")?
+        .getattr("functional")?
+        .call_method1("gelu", (&values,))?;
+    let positive_infinity_is_nan = torch
+        .call_method1("isnan", (result.get_item(0)?,))?
+        .call_method0("item")?
+        .extract()?;
+    let negative_underflow = result.get_item(1)?;
+    let negative_underflow_is_zero =
+        negative_underflow.call_method0("item")?.extract::<f64>()? == 0.0;
+    let negative_underflow_has_sign = torch
+        .call_method1("signbit", (&negative_underflow,))?
+        .call_method0("item")?
+        .extract()?;
+    Ok(CpuGeluBehavior {
+        positive_infinity_is_nan,
+        preserves_negative_underflow_zero: negative_underflow_is_zero
+            && negative_underflow_has_sign,
+    })
+}
+
+fn cpu_gelu_semantics(py: Python<'_>) -> PyResult<CpuGeluSemantics> {
+    static SEMANTICS: OnceLock<CpuGeluSemantics> = OnceLock::new();
+    if let Some(semantics) = SEMANTICS.get() {
+        return Ok(*semantics);
+    }
+    let torch = py.import("torch")?;
+    let semantics = CpuGeluSemantics {
+        f16: probe_cpu_gelu_behavior(py, &torch, "float16")?,
+        bf16: probe_cpu_gelu_behavior(py, &torch, "bfloat16")?,
+        f32: probe_cpu_gelu_behavior(py, &torch, "float32")?,
+        f64: probe_cpu_gelu_behavior(py, &torch, "float64")?,
+    };
+    let _ = SEMANTICS.set(semantics);
+    Ok(*SEMANTICS.get().unwrap_or(&semantics))
+}
+
+/// Translate a parsed program and load it on the reference runtime. GELU
+/// keeps the edge semantics this process's PyTorch CPU kernels have.
+fn load(py: Python<'_>, parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<CompiledGraph> {
+    let translation =
+        translate_with_cpu_gelu_semantics(parsed, Some(cpu_gelu_semantics(py)?)).map_err(to_py)?;
     let bounds = luminal_pytorch_utils::symbol_bounds(&translation, parsed).map_err(to_py)?;
     let dims: DynMap = translation.dims.iter().map(|(k, v)| (*k, *v)).collect();
     let (bindings, output_buffers) = bind(&translation)

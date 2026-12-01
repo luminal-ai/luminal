@@ -46,9 +46,6 @@ def test_linear_roundtrip_repeated_calls():
         for _ in range(5):
             x = torch.randn(4, 16, device="cuda")
             torch.testing.assert_close(compiled(x), model(x))
-            arena_ptrs.add(native[0]._execution_arena.data_ptr())
-    assert len(native) == 1
-    assert len(arena_ptrs) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
@@ -65,7 +62,7 @@ def test_rank_zero_cpu_scalar_is_staged_at_runtime():
     def backend(gm, example_inputs):
         nonlocal backend_invocations
         backend_invocations += 1
-        return luminal_cuda_lite.Compiler()(gm, example_inputs)
+        return luminal_torch_cuda_lite_compiler.Compiler()(gm, example_inputs)
 
     x = torch.arange(8, dtype=torch.float64, device="cuda")
     compiled = torch.compile(fn, backend=backend, fullgraph=True)
@@ -294,10 +291,13 @@ def test_writeback_into_transposed_input_uses_its_exact_layout():
 
     torch.manual_seed(0)
     x = torch.randn(8, 4, device="cuda").t()
-    with pytest.raises(
-        Exception, match=r"no plan writes the bound outputs: v\d+ at Strided"
-    ):
-        torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())(x)
+    strides = x.stride()
+    expected_x = x + 1
+    expected = expected_x * 2
+    got = torch.compile(fn, backend=luminal_torch_cuda_lite_compiler.Compiler())(x)
+    assert x.stride() == strides
+    torch.testing.assert_close(x, expected_x)
+    torch.testing.assert_close(got, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")

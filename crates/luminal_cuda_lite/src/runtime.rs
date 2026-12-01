@@ -753,9 +753,17 @@ impl CudaRuntime {
         self.capacity_bounds = shape::SymbolBounds::from_ranges(capacity_bounds)?;
         self.bounds = bounds.clone();
         self.dims = profile_dims.clone();
-        self.device_budget_bytes = options.device_budget_bytes;
+        self.device_budget_bytes = Some(outcome.arena_budget_bytes);
+        self.intermediate_budget_bytes = Some(outcome.intermediate_budget_bytes);
         if options.keep_egraph {
             outcome.egraph = Some(serialized);
+        }
+        #[cfg(feature = "device")]
+        if let Some(coordinator) = collective_coordinator.as_mut() {
+            coordinator.finish(
+                self.device.as_ref().expect("device initialized").stream(),
+                &outcome.best_plan,
+            )?;
         }
         Ok(outcome)
     }

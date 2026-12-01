@@ -184,6 +184,36 @@ impl Translation {
     }
 }
 
+/// Observable IEEE-edge behavior of one PyTorch CPU GELU kernel.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuGeluBehavior {
+    pub positive_infinity_is_nan: bool,
+    pub preserves_negative_underflow_zero: bool,
+}
+
+/// PyTorch's selected CPU GELU behavior for every translated floating dtype.
+/// This is probed from the originating process because an ATen dispatch stub
+/// may fall back independently of the process-wide CPU capability label.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuGeluSemantics {
+    pub f16: CpuGeluBehavior,
+    pub bf16: CpuGeluBehavior,
+    pub f32: CpuGeluBehavior,
+    pub f64: CpuGeluBehavior,
+}
+
+impl CpuGeluSemantics {
+    pub(crate) fn for_dtype(self, dtype: DType) -> Option<CpuGeluBehavior> {
+        match dtype {
+            DType::F16 => Some(self.f16),
+            DType::Bf16 => Some(self.bf16),
+            DType::F32 => Some(self.f32),
+            DType::F64 => Some(self.f64),
+            _ => None,
+        }
+    }
+}
+
 /// The dtypes a torch op performs its math in: tensor operands meet at
 /// `common` (torch's TensorIterator common dtype, which for arithmetic is
 /// the declared result dtype) and the math runs at `compute`.
@@ -236,9 +266,6 @@ struct Translator<'a> {
     widened: HashMap<(NodeIndex, Discriminant<DType>), GraphTensor>,
     /// The runtime checks torch asserts in the graph, as read so far.
     checks: Vec<RuntimeCheck>,
-    /// The equalities among those checks, as `(lhs, rhs)`: each holds on
-    /// every call the plan accepts, because the plan checks it.
-    equalities: Vec<(IntExpr, IntExpr)>,
 }
 
 /// Read one dimension expression a caller stated in sympy's `srepr`
@@ -269,7 +296,17 @@ pub fn parse_dim_expr(translation: &Translation, expr: &str) -> Result<IntExpr> 
 
 /// Translate a parsed PT2 program into the recorder frontend.
 pub fn translate(parsed: &ParsedPT2) -> Result<Translation> {
-    errors_not_panics(|| translate_graph(parsed))
+    translate_with_cpu_gelu_semantics(parsed, None)
+}
+
+/// Translate with the CPU GELU edge semantics observed from the originating
+/// PyTorch process. They are part of the authored CPU operation's observable
+/// behavior and cannot be reconstructed reliably from host feature flags.
+pub fn translate_with_cpu_gelu_semantics(
+    parsed: &ParsedPT2,
+    cpu_gelu_semantics: Option<CpuGeluSemantics>,
+) -> Result<Translation> {
+    errors_not_panics(|| translate_graph(parsed, cpu_gelu_semantics))
 }
 
 /// Run `translate`, refusing as an error a translation that trips an
@@ -307,7 +344,10 @@ mod errors_not_panics_tests {
     }
 }
 
-fn translate_graph(parsed: &ParsedPT2) -> Result<Translation> {
+fn translate_graph(
+    parsed: &ParsedPT2,
+    cpu_gelu_semantics: Option<CpuGeluSemantics>,
+) -> Result<Translation> {
     let mut tensors: Vec<(&String, &TensorMeta)> = parsed
         .program
         .graph_module
@@ -346,7 +386,6 @@ fn translate_graph(parsed: &ParsedPT2) -> Result<Translation> {
         storage_geometries: HashMap::new(),
         widened: HashMap::new(),
         checks: Vec::new(),
-        equalities: Vec::new(),
     };
 
     let kinds: HashMap<String, InputKind> = parsed
@@ -715,6 +754,102 @@ impl Translator<'_> {
         )
     }
 
+    /// The value category of Python scalar dataflow. `item()` turns every
+    /// floating tensor value into a Python `float` (double) and every integer
+    /// value into a Python `int`; subsequent `_operator.*` nodes therefore do
+    /// not compute at the tensor's storage dtype.
+    fn python_scalar_input_dtype(&self, node: &Node) -> DType {
+        if node.inputs.iter().any(|input| {
+            input.arg.as_float().is_some()
+                || input
+                    .arg
+                    .as_value_name()
+                    .and_then(|name| self.values.get(name))
+                    .is_some_and(|value| is_float(value.dtype))
+        }) {
+            DType::F64
+        } else if node.inputs.iter().any(|input| {
+            input.arg.as_int().is_some()
+                || input
+                    .arg
+                    .as_value_name()
+                    .and_then(|name| self.values.get(name))
+                    .is_some_and(|value| value.dtype != DType::Bool)
+        }) {
+            DType::I64
+        } else {
+            DType::Bool
+        }
+    }
+
+    fn python_scalar_output_dtype(&self, node: &Node) -> Result<DType> {
+        let output = node
+            .outputs
+            .first()
+            .with_context(|| format!("{} has no scalar output", node.target))?;
+        if output.as_sym_float.is_some() {
+            Ok(DType::F64)
+        } else if output.as_sym_int.is_some() {
+            Ok(DType::I64)
+        } else if output.as_sym_bool.is_some() {
+            Ok(DType::Bool)
+        } else {
+            bail!("{} does not declare a scalar output", node.target)
+        }
+    }
+
+    fn python_scalar_binary(
+        &mut self,
+        node: &Node,
+        op: impl FnOnce(GraphTensor, GraphTensor) -> GraphTensor,
+    ) -> Result<GraphTensor> {
+        let dtype = self.python_scalar_output_dtype(node)?;
+        let lhs = self.scalar(&node.inputs[0], dtype)?;
+        let rhs = self.scalar(&node.inputs[1], dtype)?;
+        Ok(op(lhs, rhs))
+    }
+
+    fn python_scalar_comparison(
+        &mut self,
+        node: &Node,
+        op: impl FnOnce(GraphTensor, GraphTensor) -> GraphTensor,
+    ) -> Result<GraphTensor> {
+        let dtype = self.python_scalar_input_dtype(node);
+        let lhs = self.scalar(&node.inputs[0], dtype)?;
+        let rhs = self.scalar(&node.inputs[1], dtype)?;
+        Ok(op(lhs, rhs))
+    }
+
+    /// An arithmetic op's ATen `Scalar` as a rank-0 tensor of `dtype`: a
+    /// Python literal (`scalar`), or a symbolic integer, which export
+    /// records as a `SymInt` (`x.shape[0]`, `x.shape[0] + 1`). A symbolic
+    /// scalar IS its dimension expression: it is materialised as an `Int`
+    /// iota of that expression, the frontend's own `tensor * IntExpr`
+    /// spelling, and converted to `dtype` like an integer literal. The iota
+    /// is 32-bit, so a dimension beyond `i32` refuses at the iota rather
+    /// than wrapping. A `SymFloat` or `SymBool` has no dimension expression
+    /// and stays refused.
+    fn scalar_operand(&mut self, input: &NodeInput, dtype: DType) -> Result<GraphTensor> {
+        if input
+            .arg
+            .as_value_name()
+            .is_some_and(|name| self.values.contains_key(name))
+        {
+            return self.scalar(input, dtype);
+        }
+        if !matches!(input.arg, Argument::SymInt(_) | Argument::Expr(_)) {
+            return self.scalar(input, dtype);
+        }
+        let expr = self.resolve_arg_as_expression(&input.arg).ok_or_else(|| {
+            anyhow!(
+                "operand {:?}: cannot resolve its symbolic integer (arg: {:?})",
+                input.name,
+                input.arg
+            )
+        })?;
+        Ok(convert(self.cx.constant_i32(expr), dtype))
+    }
+
     /// The two operands of an elementwise arithmetic op, broadcast to a
     /// common shape. Export records a Python number in EITHER slot (`1 - x`
     /// decomposes to `sub.Tensor(1.0, x)`; the `.Scalar` overloads put it
@@ -1067,9 +1202,6 @@ impl Translator<'_> {
         if condition.as_num() == Some(1) {
             return;
         }
-        if let Some(sides) = self.asserted_equality(&node.inputs[0].arg) {
-            self.equalities.push(sides);
-        }
         let message = node
             .inputs
             .get(1)
@@ -1080,25 +1212,6 @@ impl Translator<'_> {
             .unwrap_or("Runtime assertion failed")
             .to_string();
         self.checks.push(RuntimeCheck { condition, message });
-    }
-
-    /// The two sides of a symbolic bool that is an equality, as torch
-    /// recorded it.
-    fn asserted_equality(&self, arg: &Argument) -> Option<(IntExpr, IntExpr)> {
-        let Argument::SymBool(value) = arg else {
-            return None;
-        };
-        let source = self.symbolic_value_source(&value.as_sym_bool.as_name)?;
-        sympy::parse_equality(source, &self.symbols, &self.ranges)
-    }
-
-    /// Whether the graph asserts `a == b` (in either order): then it holds
-    /// on every call the plan accepts.
-    pub(super) fn asserted_equal(&self, a: IntExpr, b: IntExpr) -> bool {
-        self.equalities.iter().any(|(lhs, rhs)| {
-            (util::same_dim(*lhs, a) && util::same_dim(*rhs, b))
-                || (util::same_dim(*lhs, b) && util::same_dim(*rhs, a))
-        })
     }
 
     fn dispatch(&mut self, node: &Node) -> Result<()> {
@@ -1446,7 +1559,10 @@ impl Translator<'_> {
             "sub.Tensor" | "sub.Scalar" => self.add_sub(&n[0], &n[1], alpha_input(n), true)?,
             // `rsub(self, other, alpha)` is `other - alpha * self`.
             "rsub.Tensor" | "rsub.Scalar" => self.add_sub(&n[1], &n[0], alpha_input(n), true)?,
-            "mul.Tensor" | "mul.Scalar" => self.binary(n, |a, b| a * b)?,
+            "mul.Tensor" | "mul.Scalar" => {
+                let (a, b) = self.arithmetic_operands(&n[0], &n[1])?;
+                self.torch_mul(a, b)
+            }
             // `true_divide` is torch's other name for `div` with no rounding
             // mode. torch's scalar-tensorify pass emits it after AOTAutograd
             // has applied the decomposition table (`x * (n / 2.0)`), so no
@@ -2016,8 +2132,8 @@ impl Translator<'_> {
         });
         let b = match alpha {
             Some(alpha) if !unit_alpha => {
-                let alpha = self.scalar(alpha, b.dtype)?.expand_rhs(b.dims());
-                b * alpha
+                let alpha = self.scalar_operand(alpha, b.dtype)?.expand_rhs(b.dims());
+                self.torch_mul(b, alpha)
             }
             _ => b,
         };

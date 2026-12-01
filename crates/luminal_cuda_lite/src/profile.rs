@@ -103,18 +103,11 @@ pub(crate) fn profile_candidate_external_at(
     arena_budget: Option<usize>,
 ) -> Result<Measurement, ProfileFailure> {
     // 1. PREPARE: compile + stage + one untimed run (warmup + validity).
-    let staged = prepare_candidate(device, plan, staged, shapes, arena_budget)
-        .map_err(ProfileFailure::Prepare)?;
-    let mut arena = CudaMemory::new(device.stream().clone(), device.slab_bytes())
-        .map_err(ProfileFailure::Prepare)?;
-    let mut staging = device
-        .allocate_staging(device.stats().staging_bytes)
-        .map_err(ProfileFailure::Prepare)?;
-    initialize_inputs(device, plan, &mut arena, &staged, &shapes.values)
-        .map_err(ProfileFailure::Prepare)?;
-    device
-        .execute(arena.arena(), &mut staging, &shapes.values)
-        .map_err(ProfileFailure::Prepare)?;
+    luminal::collective::ensure_local_profile(plan).map_err(ProfileFailure::Prepare)?;
+    let mut candidate =
+        PreparedCandidate::new(device, plan, staged, external_ptrs, shapes, arena_budget)
+            .map_err(ProfileFailure::Prepare)?;
+    candidate.run().map_err(ProfileFailure::Prepare)?;
 
     let total = trials.max(1);
     let mut sum = 0u128;
@@ -167,7 +160,7 @@ pub(crate) struct PreparedCandidate<'a> {
     external_ptrs: &'a FxHashMap<i64, crate::device::ExternalPtr>,
     shapes: &'a crate::symbolic::ShapeEnv,
     inputs: FxHashMap<i64, std::borrow::Cow<'a, HostBuffer>>,
-    arena: ProfilingMemory,
+    arena: CudaMemory,
     staging: crate::device::CudaStaging,
 }
 
@@ -182,7 +175,7 @@ impl<'a> PreparedCandidate<'a> {
         arena_budget: Option<usize>,
     ) -> anyhow::Result<Self> {
         let inputs = prepare_candidate(device, plan, staged, external_ptrs, shapes, arena_budget)?;
-        let mut arena = ProfilingMemory::new(device.stream().clone(), device.slab_bytes())?;
+        let mut arena = CudaMemory::new(device.stream().clone(), device.slab_bytes())?;
         let mut staging = device.allocate_staging(device.stats().staging_bytes)?;
         initialize_inputs(device, plan, &mut arena, &inputs, &shapes.values)?;
         device.prepare_external(arena.arena(), &mut staging, &shapes.values, external_ptrs)?;
@@ -310,7 +303,8 @@ pub(crate) fn warmup_candidate(
     shapes: &crate::symbolic::ShapeEnv,
     arena_budget: Option<usize>,
 ) -> anyhow::Result<()> {
-    let inputs = prepare_candidate(device, plan, inputs, shapes, arena_budget)?;
+    luminal::collective::ensure_local_profile(plan)?;
+    let inputs = prepare_candidate(device, plan, inputs, external_ptrs, shapes, arena_budget)?;
     let mut arena = CudaMemory::new(device.stream().clone(), device.slab_bytes())?;
     initialize_inputs(device, plan, &mut arena, &inputs, &shapes.values)?;
     let mut staging = device.allocate_staging(device.stats().staging_bytes)?;

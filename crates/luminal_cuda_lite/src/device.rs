@@ -718,8 +718,7 @@ impl CudaExecutable {
             Ok(())
         } else if capturing {
             let result = compiled.record_capture(
-                &installed.plan,
-                &installed.storage,
+                &installed.lowered,
                 dims,
                 self.stats.arena_base,
                 &external,
@@ -1549,8 +1548,7 @@ impl CompiledPlan {
     #[allow(clippy::too_many_arguments)]
     fn record_capture(
         &self,
-        plan: &CudaPlan,
-        storage: &ArenaPlan,
+        lowered: &LoweredProgram,
         dims: &DynMap,
         base: u64,
         external: &ExternalBuffers,
@@ -1573,8 +1571,8 @@ impl CompiledPlan {
                     bytes,
                     ..
                 } if *bytes != 0 => {
-                    let src = resolve(src_ref, plan, storage, base, external, dims)?;
-                    let dst = resolve(dst_ref, plan, storage, base, external, dims)?;
+                    let src = resolve(src_ref, lowered, base, external, dims)?;
+                    let dst = resolve(dst_ref, lowered, base, external, dims)?;
                     graph.copy(&deps, &copy_params(src, dst, *bytes, *kind))?
                 }
                 Action::Kernel {
@@ -1586,7 +1584,7 @@ impl CompiledPlan {
                 } if launch.enabled() => {
                     let mut args = args.clone();
                     for (arg, address) in args.iter_mut().zip(refs) {
-                        *arg = resolve(address, plan, storage, base, external, dims)?;
+                        *arg = resolve(address, lowered, base, external, dims)?;
                     }
                     let mut pointers: Vec<_> =
                         args.iter_mut().map(|p| (p as *mut u64).cast()).collect();

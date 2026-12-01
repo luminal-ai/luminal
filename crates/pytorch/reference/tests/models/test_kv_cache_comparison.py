@@ -24,7 +24,7 @@ def _capturing_backend(captured):
     return backend
 
 
-def test_kv_cache_decode_loop(monkeypatch):
+def test_kv_cache_decode_loop(device: torch.device, monkeypatch):
     """Full prefill -> decode loop through luminal with KV cache."""
     from transformers import LlamaConfig, LlamaForCausalLM
 

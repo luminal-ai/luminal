@@ -1360,11 +1360,11 @@ impl Translator<'_> {
             indexed.push(dim);
         }
 
-        let bshape = self.idx_broadcast_indices(&mut index_for_dim);
+        let bshape = self.idx_broadcast_indices(&mut index_for_dim)?;
         let (out_dims, block_start, basic) = idx_advanced_layout(&real.dims(), &indexed, &bshape);
         let plan = self.idx_advanced_plan(&out_dims, block_start, &basic, &index_for_dim);
-        let update_real = self.idx_broadcast_to(update_real.cast(real.dtype), &out_dims);
-        let update_imag = self.idx_broadcast_to(update_imag.cast(imag.dtype), &out_dims);
+        let update_real = self.idx_broadcast_to(update_real.cast(real.dtype), &out_dims)?;
+        let update_imag = self.idx_broadcast_to(update_imag.cast(imag.dtype), &out_dims)?;
         if accumulate {
             Ok((
                 self.idx_scatter_reduce(real, plan.clone(), update_real, IdxReduce::Sum, true)?,

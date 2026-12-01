@@ -36,6 +36,30 @@ def luminal_backend(gm, example_inputs, options=None):
     return _backend(example_inputs).Compiler(**(options or {}))(gm, example_inputs)
 
 
+def eager_or_skip_unsupported(model, *inputs):
+    """Establish the authored eager reference before compiling parity tests.
+
+    A selected device may not implement every dtype/op combination. Such a
+    program has no eager result for the backend to compare against; only
+    PyTorch's explicit capability errors are skips, while every other runtime
+    error remains a test failure.
+    """
+    try:
+        return model(*inputs)
+    except (NotImplementedError, RuntimeError) as error:
+        message = str(error).lower()
+        capability_errors = (
+            "not implemented",
+            "not supported",
+            "does not have a deterministic implementation",
+        )
+        if not any(marker in message for marker in capability_errors):
+            raise
+        pytest.skip(
+            f"eager PyTorch does not implement this operation on the selected device: {error}"
+        )
+
+
 class CompileCounter:
     """A ``torch.compile`` backend that counts the graphs Dynamo compiles and
     hands each one on to ``backend``.
@@ -356,42 +380,43 @@ def eager_at_full_precision(cuda: bool):
     Pinning eager to the highest precision and to deterministic algorithms
     makes the reference the accurate side, so a tolerance failure means a
     real divergence."""
-    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    matmul = torch.backends.cuda.matmul
     saved = (
         torch.get_float32_matmul_precision(),
         matmul.allow_tf32,
-        cudnn.allow_tf32,
-        cudnn.deterministic,
-        cudnn.benchmark,
-        [getattr(b, "fp32_precision", None) for b in (matmul, cudnn)],
+        getattr(matmul, "fp32_precision", None),
         torch.are_deterministic_algorithms_enabled(),
         torch.is_deterministic_algorithms_warn_only_enabled(),
     )
     torch.set_float32_matmul_precision("highest")
+    cudnn = contextlib.nullcontext()
     if cuda:
         matmul.allow_tf32 = False
-        cudnn.allow_tf32 = False
-        cudnn.deterministic = True
-        cudnn.benchmark = False
         # torch 2.9 added the per-backend spelling; set it where it exists so
         # the precision is stated in both vocabularies.
-        for backend in (matmul, cudnn):
-            if hasattr(backend, "fp32_precision"):
-                backend.fp32_precision = "ieee"
+        if hasattr(matmul, "fp32_precision"):
+            matmul.fp32_precision = "ieee"
+        flags = {
+            "enabled": True,
+            "allow_tf32": False,
+            "deterministic": True,
+            "benchmark": False,
+        }
+        if hasattr(torch.backends.cudnn, "fp32_precision"):
+            flags["fp32_precision"] = "ieee"
+        # Some tests freeze torch's global backend flags; cuDNN's scoped
+        # API is the supported way to set its policy after that point.
+        cudnn = torch.backends.cudnn.flags(**flags)
         torch.use_deterministic_algorithms(True)
     try:
-        yield
+        with cudnn:
+            yield
     finally:
-        precision, matmul_tf32, cudnn_tf32, deterministic, benchmark = saved[:5]
-        fp32, algorithms, warn_only = saved[5:]
+        precision, matmul_tf32, fp32, algorithms, warn_only = saved
         torch.use_deterministic_algorithms(algorithms, warn_only=warn_only)
-        for backend, value in zip((matmul, cudnn), fp32):
-            if value is not None:
-                backend.fp32_precision = value
+        if fp32 is not None:
+            matmul.fp32_precision = fp32
         matmul.allow_tf32 = matmul_tf32
-        cudnn.allow_tf32 = cudnn_tf32
-        cudnn.deterministic = deterministic
-        cudnn.benchmark = benchmark
         torch.set_float32_matmul_precision(precision)
 
 

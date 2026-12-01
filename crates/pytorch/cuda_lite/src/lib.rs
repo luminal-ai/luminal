@@ -104,9 +104,6 @@ pub struct CompiledGraph {
     /// spelled the way the caller spelled it. A writeback repeats the row of
     /// the input it mutates.
     output_layouts: Vec<(String, Vec<String>)>,
-    /// Runtime output slot by graph output name. Read-only aliases are
-    /// reconstructed by Python and deliberately have no runtime slot.
-    output_slots: HashMap<String, usize>,
     searched: bool,
     /// Current concrete value of every symbolic dim, seeded from the exported
     /// hints and updated from real input shapes as they are bound.
@@ -376,7 +373,7 @@ impl CompiledGraph {
     /// Search progress is logged on `luminal.search` (`TORCH_LOGS=luminal`).
     /// `keep_egraph` keeps the e-graph search explored, for
     /// `render_egraph`.
-    #[pyo3(signature = (generations = None, *, device_budget_bytes = None, max_intermediate_bytes = None, keep_egraph = false))]
+    #[pyo3(signature = (generations = None, *, device_budget_bytes = None, intermediate_budget_bytes = None, max_intermediate_bytes = None, keep_egraph = false))]
     fn search(
         &mut self,
         generations: Option<usize>,
@@ -410,7 +407,7 @@ impl CompiledGraph {
                 "no e-graph was kept: render_egraph() needs search(keep_egraph=True)",
             )
         })?;
-        ToDot::to_dot(&SerializedEGraph::from_serialized(egraph)).map_err(to_py)
+        ToDot::to_dot(&SerializedEGraph::from_compact(egraph)).map_err(to_py)
     }
 
     /// The LLIR graph search chose, as Graphviz DOT: the `luminal_llir`
@@ -756,9 +753,6 @@ impl CompiledGraph {
                 self.runtime.set_dim(symbol, value);
             }
         }
-        if self.searched {
-            self.runtime.ensure_capacity_for_dims()?;
-        }
         Ok(())
     }
 }
@@ -865,12 +859,13 @@ struct Boundary {
 /// its own buffer; every user-visible output is a fresh caller-owned device
 /// buffer at the layout the caller declared for it — eager's exact strides —
 /// except a writeback, which binds on the buffer of the input it mutates, at
-/// that input's layout. Read-only aliases are rebuilt as owner views by Python.
+/// that input's layout — two bindings naming one buffer id being the single
+/// spelling of aliasing.
 fn bind(
     translation: &Translation,
     input_layouts: &HashMap<String, DeclaredLayout>,
     output_layouts: &HashMap<String, DeclaredLayout>,
-    aliases: &HashMap<String, (String, i64)>,
+    aliases: &HashMap<String, String>,
 ) -> Result<Boundary> {
     // A row for a tensor argument no node reads states storage the program
     // never binds: it is not used. A row naming anything else that is not
@@ -939,7 +934,6 @@ fn bind(
                 // must say so.
                 bindings.declare(buffer, Access::ReadWrite, FreedBy::Caller);
                 bindings.output_on_with(output.tensor, buffer, layout.layout.clone());
-                output_slots.insert(output.graph_name.clone(), bindings.outputs().len() - 1);
                 (buffer, layout)
             }
             None => {
@@ -950,12 +944,13 @@ fn bind(
                     )
                 })?;
                 match aliases.get(&output.graph_name) {
-                    // Python reconstructs the authored view of `owner` after
-                    // execution. It is also a real runtime output obligation:
-                    // sharing a buffer never permits the compiler to omit the
-                    // aliased logical value's write. Its exact byte offset and
-                    // own element strides state the disjoint/interleaved view.
-                    Some((owner, offset)) => {
+                    // A user-visible output that shares its storage with an
+                    // earlier boundary tensor — a view of an input, of a
+                    // writeback, or of another output — is bound on THAT
+                    // tensor's buffer at its own layout. Aliasing has one
+                    // spelling, the same buffer id; the caller receives a
+                    // view of the tensor it already holds.
+                    Some(owner) => {
                         let buffer = if let Some(index) = translation
                             .inputs
                             .iter()
@@ -966,7 +961,7 @@ fn bind(
                             .outputs
                             .iter()
                             .position(|earlier| &earlier.graph_name == owner)
-                            .filter(|index| *index < output_buffers.len())
+                            && index < output_buffers.len()
                         {
                             output_buffers[index]
                         } else {
@@ -976,14 +971,7 @@ fn bind(
                                 output.graph_name
                             )
                         };
-                        bindings.output_on_with_offset_bytes(
-                            output.tensor,
-                            buffer,
-                            layout.layout.clone(),
-                            *offset,
-                        );
-                        output_slots
-                            .insert(output.graph_name.clone(), bindings.outputs().len() - 1);
+                        bindings.output_on_with(output.tensor, buffer, layout.layout.clone());
                         (buffer, layout.clone())
                     }
                     // Otherwise the caller's own fresh device allocation,
@@ -991,8 +979,6 @@ fn bind(
                     None => {
                         let buffer =
                             bindings.output_external_with(output.tensor, layout.layout.clone());
-                        output_slots
-                            .insert(output.graph_name.clone(), bindings.outputs().len() - 1);
                         (buffer, layout.clone())
                     }
                 }
@@ -1001,23 +987,6 @@ fn bind(
         output_buffers.push(buffer);
         output_declared.push(layout.layout.clone());
         spellings.push(layout.spelling());
-    }
-    // A program whose only results are read-only views still
-    // needs one extraction root. No work is required to produce those views;
-    // root the authored input value that owns their storage instead. Python
-    // returns the views themselves from the recorded boundary metadata.
-    if bindings.outputs().is_empty() {
-        let input = translation
-            .inputs
-            .first()
-            .context("an alias-only program has no graph input to root")?;
-        let layout = input_layouts.get(&input.graph_name).ok_or_else(|| {
-            anyhow!(
-                "alias-only root input {:?} has no declared boundary layout",
-                input.graph_name
-            )
-        })?;
-        bindings.output_on_with(input.tensor, input_buffers[0], layout.layout.clone());
     }
     luminal_pytorch_utils::declare(
         &mut bindings,
@@ -1041,8 +1010,7 @@ fn bind(
 /// expression over the exported program's symbols. A writeback takes no row —
 /// it writes the storage of the input it mutates, at that input's layout.
 /// `output_aliases` names each output that shares its storage with an earlier
-/// boundary tensor (`(output, owner, byte_offset)`). Aliases are reconstructed
-/// by Python and are not runtime outputs.
+/// boundary tensor (`(output, owner)`); it is bound on the owner's buffer.
 #[pyfunction]
 fn compile_graph(
     program: &[u8],
@@ -1085,10 +1053,7 @@ fn load(
     let dims: DynMap = translation.dims.iter().map(|(k, v)| (*k, *v)).collect();
     let inputs = layout_table(&translation, "input", &input_layouts).map_err(to_py)?;
     let outputs = layout_table(&translation, "output", &output_layouts).map_err(to_py)?;
-    let aliases: HashMap<String, (String, i64)> = output_aliases
-        .into_iter()
-        .map(|(output, owner, offset)| (output, (owner, offset)))
-        .collect();
+    let aliases: HashMap<String, String> = output_aliases.into_iter().collect();
     let boundary = bind(&translation, &inputs, &outputs, &aliases)
         .context("declaring the translated program's boundary")
         .map_err(to_py)?;
@@ -1105,7 +1070,6 @@ fn load(
         input_buffers: boundary.input_buffers,
         output_buffers: boundary.output_buffers,
         output_layouts: boundary.output_layouts,
-        output_slots: boundary.output_slots,
         searched: false,
         dims,
         bounds,
@@ -1324,7 +1288,6 @@ mod tests {
             input_buffers: boundary.input_buffers,
             output_buffers: boundary.output_buffers,
             output_layouts: boundary.output_layouts,
-            output_slots: boundary.output_slots,
             searched: false,
             bounds: SymbolBounds::exact(&dims).unwrap(),
             dims,
@@ -1786,7 +1749,7 @@ mod tests {
         )]
         .into();
         let err = compiled_with(translation, &layouts)
-            .run_search(Some(1), None, None, false)
+            .run_search(Some(1), None, None, None, false)
             .expect_err("no kernel writes a left-major destination");
         let text = format!("{err:#}");
         assert!(text.contains(&format!("v{out_value}")), "{text}");

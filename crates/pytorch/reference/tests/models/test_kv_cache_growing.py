@@ -19,7 +19,7 @@ from backend_test_utils import luminal_backend
 NUM_DECODE_STEPS = 5
 
 
-def test_kv_cache_growing(monkeypatch):
+def test_kv_cache_growing(device: torch.device, monkeypatch):
     """Multi-step prefill + decode loop showing KV cache growth."""
     from transformers import LlamaConfig, LlamaForCausalLM
 

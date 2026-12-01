@@ -359,8 +359,8 @@ impl ReferenceRuntime {
         &self.bounds
     }
 
-    /// The selected plan: what `search` chose, or what was loaded. For
-    /// inspection and rendering.
+    /// The selected plan: what `search` chose, or what was loaded, including
+    /// collective operation metadata. For inspection and rendering.
     pub fn plan(&self) -> Option<&BufferIrGraph<DecodedLayout>> {
         self.plan.as_ref()
     }
@@ -463,11 +463,6 @@ impl ReferenceRuntime {
             .ok_or_else(|| anyhow!("with_ops before load"))?;
         spec.ops = Some(ops);
         Ok(())
-    }
-
-    /// The currently selected plan, including collective operation metadata.
-    pub fn plan(&self) -> Option<&BufferIrGraph<DecodedLayout>> {
-        self.plan.as_ref()
     }
 
     /// Compile without executing the program. Use this for collective graphs:

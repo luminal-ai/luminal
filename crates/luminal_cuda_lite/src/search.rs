@@ -747,6 +747,7 @@ pub fn search_implementations(
     // choice.
     let mut ranked: Vec<(u128, Genome)> = Vec::new();
     let mut best: Option<Best> = None;
+    let mut memory_guide: Option<MemoryGuide> = None;
     // Live progress: `tracing` events on `luminal::search`, always; and
     // the terminal display (#391) on stderr (via the capture-aware
     // adapter, so test output stays clean, and never on a caller's

@@ -8,7 +8,7 @@ use luminal_cuda_lite::ops::cublaslt::accumulate_in_place::{
     CONSTRUCTOR as IN_PLACE, CublasLtAccumulateInPlace, CublasLtAccumulateInPlaceMatcher,
 };
 #[cfg(feature = "device")]
-use luminal_cuda_lite::ops::cublaslt::exec::LtScalars;
+use luminal_cuda_lite::ops::cublaslt::exec::{LtActivation, LtScalars};
 use luminal_cuda_lite::ops::cublaslt::out_of_place::{
     CONSTRUCTOR, CublasLtOutOfPlace, CublasLtOutOfPlaceMatcher, Scalars, WHITELIST,
 };

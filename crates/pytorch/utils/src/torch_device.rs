@@ -154,7 +154,7 @@ pub fn program_device(
         if let Some(device) = device_of(name)
             && device != expected
         {
-            if expected.kind == "cuda" && host_scalar_carriers.contains(name.as_str()) {
+            if expected.kind == "cuda" && host_scalar_carriers.contains(name) {
                 continue;
             }
             let producer = producers
@@ -276,7 +276,7 @@ mod tests {
             .sizes
             .clear();
 
-        let found = program_device(&parsed).unwrap();
+        let found = program_device_of(&parsed).unwrap();
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 
@@ -313,7 +313,7 @@ mod tests {
             ),
         ];
 
-        let found = program_device(&parsed).unwrap();
+        let found = program_device_of(&parsed).unwrap();
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 

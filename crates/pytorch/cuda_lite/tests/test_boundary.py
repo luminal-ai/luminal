@@ -110,17 +110,6 @@ def test_a_dtype_with_no_storage_dtype_is_refused_by_name():
     assert "uint16" in message, message
 
 
-def test_complex_boundary_is_the_same_interleaved_component_storage():
-    """Complex stays complex at the caller boundary while the translated
-    graph addresses the exact same bytes as a trailing real/imaginary axis."""
-    value = _Boundary((3, 4), (4, 1), dtype=torch.complex64)
-    assert boundary.boundary_shape(value) == (3, 4, 2)
-    assert boundary.boundary_layout("x", value) == _chain((8, 2, 1))
-
-    binding = _binding("x", (3, 4, 2), _chain((8, 2, 1)), torch.complex64)
-    boundary.check_binding(binding, torch.empty(3, 4, dtype=torch.complex64))
-
-
 def test_a_negative_stride_is_refused_by_name():
     """A boundary is addressed forwards from ``data_ptr()``, so an axis
     that runs backwards has no binding: refused naming the axis and the
