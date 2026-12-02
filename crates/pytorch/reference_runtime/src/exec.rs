@@ -375,10 +375,9 @@ mod tests {
     }
 
     fn floats(bytes: &[u8]) -> Vec<f32> {
-        bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_ne_bytes(chunk.try_into().unwrap()))
-            .collect()
+        let (words, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty(), "a whole number of f32s");
+        words.iter().map(|word| f32::from_ne_bytes(*word)).collect()
     }
 
     /// Elements are read row-major whatever the strides: a transposed view,
