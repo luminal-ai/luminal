@@ -1151,6 +1151,7 @@ mod tests {
         }];
         Translation {
             graph: cx,
+            collective_groups: Vec::new(),
             inputs,
             boundary: Default::default(),
             outputs,
@@ -1210,6 +1211,7 @@ mod tests {
             .fold(tensors[0] + 1., |acc, tensor| acc * *tensor);
         Translation {
             graph: cx,
+            collective_groups: Vec::new(),
             inputs: rows
                 .iter()
                 .zip(&tensors)
@@ -1718,6 +1720,7 @@ mod tests {
         let shape = vec![IntExpr::from(2i64), IntExpr::from(3i64)];
         let translation = Translation {
             graph: cx,
+            collective_groups: Vec::new(),
             inputs: vec![TranslatedInput {
                 graph_name: "x".to_string(),
                 parameter_name: None,

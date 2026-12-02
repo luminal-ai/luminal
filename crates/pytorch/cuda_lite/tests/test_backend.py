@@ -74,7 +74,9 @@ def test_rank_zero_cpu_scalar_is_staged_at_runtime():
     x = torch.arange(8, dtype=torch.float64, device="cuda")
     compiled = torch.compile(fn, backend=backend, fullgraph=True)
     for value in (0.25, -3.5):
-        scale = torch.tensor(value, dtype=torch.float64)
+        # On the CPU by name: a session that also collects utils/tests runs
+        # with CUDA as the default device.
+        scale = torch.tensor(value, dtype=torch.float64, device="cpu")
         torch.testing.assert_close(compiled(x, scale), fn(x, scale))
     assert backend_invocations == 1
 
