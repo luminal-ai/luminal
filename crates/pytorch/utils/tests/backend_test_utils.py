@@ -376,17 +376,23 @@ def torch_settings_restored():
 
 
 @contextlib.contextmanager
-def eager_at_full_precision(cuda: bool):
-    """Eager computes at full float32 and, on CUDA, with deterministic
+def eager_at_full_precision(cuda: bool, deterministic_algorithms: bool = False):
+    """Eager computes at full float32 and, on CUDA, with deterministic cuDNN
     kernels, for the length of the block; the settings are restored after.
 
     A comparison is only meaningful when both sides compute the same
     function. Eager defaults to TF32 matmuls on Ampere and later, which
     keeps ten mantissa bits and lands about three parts in a thousand from
     the true value, while the CUDA backend asks cuBLASLt for strict float32.
-    Pinning eager to the highest precision and to deterministic algorithms
-    makes the reference the accurate side, so a tolerance failure means a
-    real divergence."""
+    Pinning eager to the highest precision makes the reference the accurate
+    side, so a tolerance failure means a real divergence.
+
+    ``deterministic_algorithms`` also turns on
+    ``torch.use_deterministic_algorithms`` on CUDA, as the CUDA backend's
+    own tests do. The shared parity suite leaves it off: eager has no
+    deterministic CUDA kernel for some operations it compares (``put_``,
+    ``scatter_reduce``, ``index_reduce``, ``median``), and with it on eager
+    raises instead of computing the reference."""
     matmul = torch.backends.cuda.matmul
     saved = (
         torch.get_float32_matmul_precision(),
@@ -414,7 +420,8 @@ def eager_at_full_precision(cuda: bool):
         # Some tests freeze torch's global backend flags; cuDNN's scoped
         # API is the supported way to set its policy after that point.
         cudnn = torch.backends.cudnn.flags(**flags)
-        torch.use_deterministic_algorithms(True)
+        if deterministic_algorithms:
+            torch.use_deterministic_algorithms(True)
     try:
         with cudnn:
             yield

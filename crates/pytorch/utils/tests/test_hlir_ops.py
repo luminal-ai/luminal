@@ -3,7 +3,7 @@ from collections.abc import Callable
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import luminal_backend, selected_backend
+from backend_test_utils import luminal_backend
 from test_models import (
     AcoshTestModel,
     AcosTestModel,
@@ -3511,15 +3511,6 @@ def test_conv1d_bias(device: torch.device):
     assert torch.allclose(output, original, atol=1e-4)
 
 
-@pytest.mark.xfail(
-    selected_backend() == "cuda_lite",
-    reason=(
-        "LUM-830: the output is `x.transpose(0, 1) + position`, which eager "
-        "lays out column-major like its first operand; the CUDA backend "
-        "returns eager's layout and has no strided-destination write yet"
-    ),
-    strict=True,
-)
 def test_conv1d_floor_div_positional(device: torch.device):
     """Conv1d stride output uses floor division before positional add."""
     model: torch.nn.Module = Conv1dFloorDivPositionalModel().to(device)

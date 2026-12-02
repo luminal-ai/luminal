@@ -65,19 +65,9 @@ PROGRAMS = {
     ),
 }
 
+
 # Eager returns ``nonzero``'s result column-major, the graph after it inherits
 # that layout, and no CUDA kernel writes a column-major output.
-_COLUMN_MAJOR_OUTPUT = pytest.mark.xfail(
-    selected_backend() == "cuda_lite",
-    reason=(
-        "LUM-1587: the graph after an eager nonzero has a column-major output, "
-        "which the CUDA backend cannot write (LUM-830). "
-        "https://linear.app/luminalai/issue/LUM-1587"
-    ),
-    strict=True,
-)
-
-
 def _programs(marks=None):
     marks = marks or {}
     return [pytest.param(name, id=name, marks=marks.get(name, ())) for name in PROGRAMS]
@@ -103,7 +93,7 @@ def test_a_data_dependent_size_is_refused_by_name_under_fullgraph(device, name):
     assert "LUM-1580" in message, message
 
 
-@pytest.mark.parametrize("name", _programs({"nonzero": _COLUMN_MAJOR_OUTPUT}))
+@pytest.mark.parametrize("name", _programs())
 def test_torch_runs_a_data_dependent_op_in_eager_without_fullgraph(device, name):
     """With ``fullgraph=False`` the op never reaches the backend, and the
     function matches eager in values and shape."""

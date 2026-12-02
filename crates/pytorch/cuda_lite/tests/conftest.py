@@ -14,7 +14,7 @@ __all__ = ["torch_settings_restored"]
 
 @pytest.fixture(autouse=True)
 def deterministic_full_precision_eager(torch_settings_restored):
-    with eager_at_full_precision(cuda=True):
+    with eager_at_full_precision(cuda=True, deterministic_algorithms=True):
         yield
 
 
