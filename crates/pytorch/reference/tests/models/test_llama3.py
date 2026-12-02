@@ -10,7 +10,7 @@ from typing import Callable
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import luminal_backend, selected_backend
+from backend_test_utils import luminal_backend, selected_backend, resetting_dynamo
 from test_models import (
     CausalSelfAttentionModel,
     LlamaTransformerBlockModel,
@@ -395,14 +395,14 @@ def _run_hf_llama_bf16_error_within_fp32_floor(
     # strict-equality run flakes. A real miscompile collapses this toward 0.
     min_token_agreement = 0.9
 
-    prev_auto = torch._dynamo.config.automatic_dynamic_shapes
-    prev_cache = torch._dynamo.config.cache_size_limit
     torch._dynamo.reset()
-    torch._dynamo.config.automatic_dynamic_shapes = False
-    torch._dynamo.config.cache_size_limit = 8
-    try:
-        # Compile ONCE with the sequence dim dynamic; reuse for every length.
-        compiled = torch.compile(model, backend=luminal_backend)
+    with (
+        torch._dynamo.config.patch(cache_size_limit=8),
+        resetting_dynamo(),
+    ):
+        # Compile ONCE with the sequence dim dynamic (marked below) and
+        # everything else static; reuse for every length.
+        compiled = torch.compile(model, backend=luminal_backend, dynamic=False)
         first = torch.tensor([id_lists[0]], device=device)
         torch._dynamo.mark_dynamic(first, 1, min=min(lengths), max=max(lengths))
 
@@ -460,10 +460,6 @@ def _run_hf_llama_bf16_error_within_fp32_floor(
             f"luminal avg error {e_lum:.3e} exceeds {factor}x the bf16 floor "
             f"{e_bf16:.3e} (ratio {ratio:.2f})"
         )
-    finally:
-        torch._dynamo.config.automatic_dynamic_shapes = prev_auto
-        torch._dynamo.config.cache_size_limit = prev_cache
-        torch._dynamo.reset()
 
 
 @pytest.mark.skipif(

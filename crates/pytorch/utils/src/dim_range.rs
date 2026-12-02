@@ -340,6 +340,7 @@ mod tests {
         range_constraints.insert("s0".to_string(), constraint(Some(3), Some(64)));
         range_constraints.insert("4*s0".to_string(), constraint(Some(12), Some(256)));
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: crate::pt2_schema::Graph {
                     inputs: vec![tensor_ref("a")],
@@ -351,6 +352,8 @@ mod tests {
                     )],
                     tensor_values,
                     sym_int_values: HashMap::new(),
+                    sym_bool_values: HashMap::new(),
+                    sym_float_values: HashMap::new(),
                 },
                 signature: Signature {
                     input_specs: Vec::new(),
@@ -359,13 +362,7 @@ mod tests {
             },
             range_constraints,
         };
-        crate::pt2_parser::ParsedPT2 {
-            program,
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: "test".to_string(),
-            pt2_path: String::new(),
-        }
+        crate::pt2_parser::ParsedPT2 { program }
     }
 
     #[test]

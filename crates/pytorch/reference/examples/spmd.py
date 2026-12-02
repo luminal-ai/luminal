@@ -1,3 +1,8 @@
+"""A sharded matrix multiply on two CPU ranks: DTensor shards the
+contraction, and the compiled program runs the reduction DTensor inserts
+(an all_reduce) itself, on the ranks' Gloo process group. Run with
+``TORCH_LOGS=luminal`` to see each compiled graph."""
+
 import os
 import socket
 import tempfile
@@ -7,7 +12,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from luminal_reference import Compiler
+from luminal_torch_reference_compiler import Compiler
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
@@ -35,7 +40,7 @@ def worker(rank, rendezvous):
         x = distribute_tensor(full_x, mesh, [Shard(1)])
         weight = distribute_tensor(full_weight, mesh, [Shard(0)])
         compiled = torch.compile(
-            model, backend=Compiler(log=True), fullgraph=True, dynamic=True
+            model, backend=Compiler(), fullgraph=True, dynamic=True
         )
         with torch.no_grad():
             output = compiled(x, weight)

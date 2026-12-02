@@ -634,6 +634,52 @@ impl IntegerExpression {
         self == rhs || self.egglog_equal_saturating(rhs)
     }
 
+    /// Equality under the expression algebra and `facts`: each
+    /// dimension's interval, and the conditions that hold on every call
+    /// ([`crate::shape::DimFacts`]). With no facts this is
+    /// [`Self::egglog_equal`].
+    pub fn egglog_equal_under(
+        self,
+        rhs: impl Into<IntegerExpression>,
+        facts: &crate::shape::DimFacts,
+    ) -> bool {
+        let rhs = rhs.into();
+        if self.egglog_equal(rhs) {
+            return true;
+        }
+        if facts.is_empty() {
+            return false;
+        }
+        let vars = self.to_symbols().into_iter().chain(rhs.to_symbols());
+        let mut program = String::new();
+        program.push_str(&egglog_utils::base::base_expression_egglog_with_intervals());
+        program.push('\n');
+        program.push_str(&egglog_utils::base::base_cleanup_egglog());
+        program.push('\n');
+        program.push_str(crate::shape::facts::fact_rules_egglog());
+        program.push_str(&facts.egglog(vars));
+        program.push_str(&format!("(let expr_lhs {})\n", self.to_egglog()));
+        program.push_str(&format!("(let expr_rhs {})\n", rhs.to_egglog()));
+        program.push_str(
+            "(run-schedule
+                (repeat 6 (seq (saturate expr) interval_expr (saturate facts)))
+                (saturate base_cleanup)
+                (saturate cleanup)
+            )\n",
+        );
+        program.push_str("(check (= expr_lhs expr_rhs))\n");
+        let mut egraph = egglog::EGraph::default();
+        let commands = egraph
+            .parser
+            .get_program_from_string(None, &program)
+            .expect("failed to parse egglog program");
+        match egraph.run_program(commands) {
+            Ok(_) => true,
+            Err(egglog::Error::CheckError(_, _)) => false,
+            Err(err) => panic!("failed to run egglog program: {err}"),
+        }
+    }
+
     /// Run proper equality check inside egglog
     #[tracing::instrument(skip_all)]
     fn egglog_equal_saturating(self, rhs: IntegerExpression) -> bool {

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from luminal_reference import _torch_version
+from luminal_torch_common import _torch_version
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def test_accepts_supported_torch(monkeypatch, version, guard_path):
 def test_package_imports_enforce_minimum_before_native_loading():
     root = Path(__file__).resolve().parents[4]
     paths = [
+        root / "crates/pytorch/utils/python",
         root / "crates/pytorch/reference/python",
         root / "crates/pytorch/cuda_lite/python",
     ]
@@ -41,7 +42,7 @@ def test_package_imports_enforce_minimum_before_native_loading():
 import importlib
 import torch
 torch.__version__ = "2.13.0"
-for package in ("luminal_reference", "luminal_cuda_lite"):
+for package in ("luminal_torch_reference_compiler", "luminal_torch_cuda_lite_compiler"):
     try:
         importlib.import_module(package)
     except ImportError as error:

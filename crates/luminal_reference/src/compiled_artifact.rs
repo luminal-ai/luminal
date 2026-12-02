@@ -496,7 +496,9 @@ impl OpWire {
             ops::CosFunctionalDps,
             ops::SqrtFunctionalDps,
             ops::LessThanDps,
-            ops::SelectFunctionalDps
+            ops::SelectFunctionalDps,
+            ops::TanhFunctionalDps,
+            ops::HypotFunctionalDps
         );
         let (kind, payload) = if let Some(v) = any.downcast_ref::<ops::BitsToBoolsDps>() {
             ("ops::BitsToBoolsDps", serde_json::json!(v.width))
@@ -531,6 +533,13 @@ impl OpWire {
             (
                 "ops::WrappingLeftSequentialScanProdDps",
                 serde_json::json!(v.axis),
+            )
+        } else if let Some(v) = any.downcast_ref::<ops::PolygammaFunctionalDps>() {
+            ("ops::PolygammaFunctionalDps", serde_json::json!(v.order))
+        } else if let Some(v) = any.downcast_ref::<ops::RoundDecimalsFunctionalDps>() {
+            (
+                "ops::RoundDecimalsFunctionalDps",
+                serde_json::json!(v.decimals),
             )
         } else if let Some(v) = any.downcast_ref::<ops::IotaDps>() {
             ("ops::IotaDps", serde_json::to_value(&v.expr)?)
@@ -583,7 +592,9 @@ impl OpWire {
             ops::CosFunctionalDps,
             ops::SqrtFunctionalDps,
             ops::LessThanDps,
-            ops::SelectFunctionalDps
+            ops::SelectFunctionalDps,
+            ops::TanhFunctionalDps,
+            ops::HypotFunctionalDps
         );
         let kind = self.kind.as_str();
         let payload = self.payload;
@@ -635,6 +646,12 @@ impl OpWire {
                     axis: serde_json::from_value(payload)?,
                 })
             }
+            "ops::PolygammaFunctionalDps" => Box::new(ops::PolygammaFunctionalDps {
+                order: serde_json::from_value(payload)?,
+            }),
+            "ops::RoundDecimalsFunctionalDps" => Box::new(ops::RoundDecimalsFunctionalDps {
+                decimals: serde_json::from_value(payload)?,
+            }),
             "ops::IotaDps" => Box::new(ops::IotaDps {
                 expr: serde_json::from_value::<Option<IotaExpr>>(payload)?,
             }),
@@ -694,6 +711,66 @@ mod tests {
         follower.set_data(b.id, vec![4.; 4]);
         follower.execute().unwrap();
         assert_eq!(follower.get_f32(result.id).unwrap(), &vec![7.; 4]);
+    }
+
+    /// Every operation the runtime executes is one an artifact can hold:
+    /// these four were executable and not encodable, so a saved program
+    /// that used one could not be written.
+    #[test]
+    fn tanh_hypot_polygamma_and_round_decimals_round_trip_without_search() {
+        let mut graph = Graph::new();
+        let a = graph.tensor(vec![4], DType::F32);
+        let b = graph.tensor(vec![4], DType::F32);
+        let outputs = [a.tanh(), a.hypot(b), a.polygamma(1), a.round_decimals(2)];
+        let mut leader = ReferenceRuntime::load(&graph).unwrap();
+        let first = vec![0.5, 1.25, 2.0, 3.75];
+        let second = vec![1.0, -2.0, 0.5, 4.0];
+        let data = [
+            (a.id, TypedBuffer::F32(first.clone())),
+            (b.id, TypedBuffer::F32(second.clone())),
+        ]
+        .into_iter()
+        .collect();
+        leader
+            .search(
+                &Default::default(),
+                &Default::default(),
+                &data,
+                &crate::harness_search_options(),
+            )
+            .unwrap();
+        leader.set_data(a.id, first.clone());
+        leader.set_data(b.id, second.clone());
+        leader.execute().unwrap();
+        let expected: Vec<Vec<f32>> = outputs
+            .iter()
+            .map(|output| leader.get_f32(output.id).unwrap().clone())
+            .collect();
+        let output_buffers: Vec<_> = crate::ReferenceBindings::leaves(&graph.logical)
+            .outputs()
+            .iter()
+            .map(|output| output.buffer)
+            .collect();
+        let bytes = leader
+            .serialize_compiled(&[a.id, b.id], &output_buffers)
+            .unwrap();
+
+        let mut follower = ReferenceRuntime::default();
+        let ids: Vec<_> = outputs.iter().map(|output| output.id).collect();
+        follower
+            .deserialize_compiled(
+                &bytes,
+                &[a.id, b.id],
+                &ids,
+                crate::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
+            )
+            .unwrap();
+        follower.set_data(a.id, first);
+        follower.set_data(b.id, second);
+        follower.execute().unwrap();
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(follower.get_f32(output.id).unwrap(), &expected);
+        }
     }
 
     #[test]

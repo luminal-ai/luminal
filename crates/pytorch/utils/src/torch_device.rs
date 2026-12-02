@@ -1,6 +1,14 @@
 //! Torch's per-tensor `device`. A translated program lives on one device:
-//! its inputs must agree, and no value may sit anywhere else, which is how a
-//! device move inside the graph is refused.
+//! its inputs and outputs must agree on it.
+//!
+//! A value inside the graph may be on another device: torch builds
+//! `torch.tensor(n > 3, device="cuda")` as a CPU scalar copied to the
+//! device, and models build CPU scalars and move them. A translated
+//! program computes every value on its own device, and where an
+//! intermediate is computed does not change its value (the translator
+//! generates no random numbers in the graph; samples are inputs), so a
+//! move between devices inside the graph is the value itself. Only the
+//! boundary's device is a fact the caller sees.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -35,10 +43,13 @@ impl fmt::Display for TorchDevice {
     }
 }
 
-/// The one device the program's tensors live on, or `None` when the export
-/// states no device. Inputs that disagree, or any value on another device,
-/// are refused by name.
-pub fn program_device(parsed: &ParsedPT2) -> Result<Option<TorchDevice>> {
+/// The one device the program's boundary lives on, or `None` when the
+/// export states no device. Inputs that disagree, or an output on another
+/// device, are refused by name.
+pub fn program_device(
+    parsed: &ParsedPT2,
+    unread: &std::collections::HashSet<&str>,
+) -> Result<Option<TorchDevice>> {
     let graph = &parsed.program.graph_module.graph;
     let device_of = |name: &str| -> Option<TorchDevice> {
         graph
@@ -101,6 +112,10 @@ pub fn program_device(parsed: &ParsedPT2) -> Result<Option<TorchDevice>> {
         let Some(name) = input.value_name() else {
             continue;
         };
+        // An argument no node reads is never touched, wherever it lives.
+        if unread.contains(name) {
+            continue;
+        }
         let Some(device) = device_of(name) else {
             continue;
         };
@@ -131,21 +146,23 @@ pub fn program_device(parsed: &ParsedPT2) -> Result<Option<TorchDevice>> {
             }
         }
     }
-    let mut names: Vec<&String> = graph.tensor_values.keys().collect();
-    names.sort();
-    for name in names {
+    for name in graph
+        .outputs
+        .iter()
+        .filter_map(|output| output.value_name())
+    {
         if let Some(device) = device_of(name)
             && device != expected
         {
-            if expected.kind == "cuda" && host_scalar_carriers.contains(name.as_str()) {
+            if expected.kind == "cuda" && host_scalar_carriers.contains(name) {
                 continue;
             }
             let producer = producers
-                .get(name.as_str())
+                .get(name)
                 .map_or_else(|| "a graph input".to_string(), |t| format!("`{t}`"));
             bail!(
-                "tensor {name:?} ({producer}) is on {device} while the program is on {expected}; \
-                 moving tensors between devices is not translated"
+                "output {name:?} ({producer}) is on {device} while the program is on {expected}; \
+                 a program returns its outputs on the device it runs on"
             );
         }
     }
@@ -157,6 +174,11 @@ mod tests {
     use super::*;
     use crate::pt2_schema::{DimInt, DimSize, ExportedProgram, GraphModule, Signature, TensorMeta};
     use crate::translate::test_support::*;
+
+    /// The program's device with every argument read.
+    fn program_device_of(parsed: &ParsedPT2) -> Result<Option<TorchDevice>> {
+        program_device(parsed, &Default::default())
+    }
 
     fn device(kind: &str, index: Option<i64>) -> Device {
         Device {
@@ -183,6 +205,7 @@ mod tests {
         }
         ParsedPT2 {
             program: ExportedProgram {
+                collective_groups: Default::default(),
                 graph_module: GraphModule {
                     graph: crate::pt2_schema::Graph {
                         inputs: vec![tensor_ref("a"), tensor_ref("b")],
@@ -194,6 +217,8 @@ mod tests {
                         )],
                         tensor_values,
                         sym_int_values: std::collections::HashMap::new(),
+                        sym_bool_values: std::collections::HashMap::new(),
+                        sym_float_values: std::collections::HashMap::new(),
                     },
                     signature: Signature {
                         input_specs: Vec::new(),
@@ -202,28 +227,27 @@ mod tests {
                 },
                 range_constraints: std::collections::HashMap::new(),
             },
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: "test".to_string(),
-            pt2_path: String::new(),
         }
     }
 
     #[test]
     fn a_program_on_one_device_reports_it() {
         let cuda = || Some(device("cuda", Some(0)));
-        let found = program_device(&program([cuda(), cuda(), cuda()])).unwrap();
+        let found = program_device_of(&program([cuda(), cuda(), cuda()])).unwrap();
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 
     #[test]
     fn an_export_that_states_no_device_reports_none() {
-        assert_eq!(program_device(&program([None, None, None])).unwrap(), None);
+        assert_eq!(
+            program_device_of(&program([None, None, None])).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn inputs_on_different_devices_are_refused_by_name() {
-        let err = program_device(&program([
+        let err = program_device_of(&program([
             Some(device("cpu", None)),
             Some(device("cuda", Some(0))),
             None,
@@ -253,7 +277,7 @@ mod tests {
             .sizes
             .clear();
 
-        let found = program_device(&parsed).unwrap();
+        let found = program_device_of(&parsed).unwrap();
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 
@@ -290,13 +314,13 @@ mod tests {
             ),
         ];
 
-        let found = program_device(&parsed).unwrap();
+        let found = program_device_of(&parsed).unwrap();
         assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 
     #[test]
     fn two_cuda_indices_are_different_devices() {
-        let err = program_device(&program([
+        let err = program_device_of(&program([
             Some(device("cuda", Some(0))),
             Some(device("cuda", Some(1))),
             None,
@@ -309,7 +333,7 @@ mod tests {
     #[test]
     fn a_value_moved_to_another_device_is_refused_with_its_producer() {
         let cpu = || Some(device("cpu", None));
-        let err = program_device(&program([cpu(), cpu(), Some(device("cuda", Some(0)))]))
+        let err = program_device_of(&program([cpu(), cpu(), Some(device("cuda", Some(0)))]))
             .unwrap_err()
             .to_string();
         assert!(
@@ -318,6 +342,35 @@ mod tests {
                 && err.contains("cuda:0"),
             "{err}"
         );
+    }
+
+    /// `t = a + b` on the CPU between two CUDA tensors: the value is
+    /// computed on the program's device.
+    #[test]
+    fn a_value_inside_the_graph_may_be_on_another_device() {
+        let mut parsed = program([
+            Some(device("cuda", Some(0))),
+            Some(device("cuda", Some(0))),
+            Some(device("cuda", Some(0))),
+        ]);
+        let graph = &mut parsed.program.graph_module.graph;
+        let mut on_cpu = graph.tensor_values["y"].clone();
+        on_cpu.device = Some(device("cpu", None));
+        graph.tensor_values.insert("t".to_string(), on_cpu);
+        graph.nodes = vec![
+            node(
+                "torch.ops.aten.add.Tensor",
+                vec![tensor_input("self", "a"), tensor_input("other", "b")],
+                &["t"],
+            ),
+            node(
+                "torch.ops.aten.add.Tensor",
+                vec![tensor_input("self", "t"), tensor_input("other", "b")],
+                &["y"],
+            ),
+        ];
+        let found = program_device_of(&parsed).unwrap();
+        assert_eq!(found.map(|d| d.to_string()), Some("cuda:0".to_string()));
     }
 
     #[test]
@@ -332,7 +385,7 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(
-            err.contains("moving tensors between devices is not translated"),
+            err.contains("returns its outputs on the device it runs on"),
             "{err}"
         );
     }

@@ -9,6 +9,7 @@
 //! imports it.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crate::snapshot::compact::ClassId;
 use anyhow::{Result, anyhow};
@@ -68,9 +69,25 @@ impl std::io::Write for CaptureAwareStderr {
     }
 }
 
-/// Live search progress, re-expressing main's #391 three-state report
-/// (`Start` once, a permanent `Faster` per improvement, one transient
-/// `Slower x{n}`) for this branch's selection loop.
+/// The `tracing` target search progress is reported on. A subscriber
+/// that maps targets to logger names (`::` to `.`) delivers it to the
+/// logger `luminal.search`.
+pub const SEARCH_LOG_TARGET: &str = "luminal::search";
+
+/// Live search progress, in two forms.
+///
+/// EVENTS, always: every search reports itself as `tracing` events on
+/// [`SEARCH_LOG_TARGET`], whatever `search_log` says, so a subscriber
+/// (the PyTorch backends forward to Python `logging`) decides what is
+/// shown. INFO carries the baseline, each improvement and an
+/// end-of-search summary; DEBUG carries each candidate that did not
+/// improve. Events are plain text: no colour codes, no carriage
+/// returns.
+///
+/// THE TERMINAL DISPLAY, when it was given a sink (`search_log` /
+/// `SEARCH_LOG`): main's #391 three-state report (`Start` once, a
+/// permanent `Faster` per improvement, one transient `Slower x{n}`),
+/// re-expressed for this branch's selection loop.
 ///
 /// THE ONE DIVERGENCE from main: main draws progress bars under the
 /// report and walks the cursor up over them (`\x1b[1A` per bar row)
@@ -82,22 +99,52 @@ impl std::io::Write for CaptureAwareStderr {
 /// it, and ends with a newline, so improvements accumulate as
 /// scrollback exactly as on main.
 pub struct SearchProgress<W: std::io::Write> {
-    out: W,
+    /// The terminal display's sink; `None` reports events only.
+    out: Option<W>,
     /// The baseline has been announced.
     started: bool,
     /// Consecutive non-improving candidates since the last improvement.
     slower_since_faster: usize,
     /// A transient `Slower` line is currently on screen, unterminated.
     slower_line_visible: bool,
+    /// Candidates reported so far, the baseline included.
+    profiled: usize,
+    /// The best cost reported so far.
+    best_nanos: Option<u128>,
+    /// When reporting began: the summary's elapsed time.
+    began: Instant,
+    /// The summary has been reported.
+    finished: bool,
 }
 
 impl<W: std::io::Write> SearchProgress<W> {
+    /// Events, and the terminal display on `out`.
     pub fn new(out: W) -> Self {
+        Self::with_display(Some(out))
+    }
+
+    /// Events always; the terminal display only when `out` is given.
+    pub fn with_display(out: Option<W>) -> Self {
         Self {
             out,
             started: false,
             slower_since_faster: 0,
             slower_line_visible: false,
+            profiled: 0,
+            best_nanos: None,
+            began: Instant::now(),
+            finished: false,
+        }
+    }
+
+    /// One newly profiled candidate. The first is the baseline
+    /// ([`Self::start`]); every later one is reported against the best
+    /// ([`Self::report`]).
+    pub fn candidate(&mut self, improved: bool, nanos: u128) {
+        if self.started {
+            self.report(improved, nanos);
+        } else {
+            self.start(nanos);
         }
     }
 
@@ -109,50 +156,123 @@ impl<W: std::io::Write> SearchProgress<W> {
             return;
         }
         self.started = true;
+        self.profiled += 1;
+        self.best_nanos = Some(nanos);
+        tracing::info!(
+            target: SEARCH_LOG_TARGET,
+            "baseline {} (candidate {})",
+            display_nanos(nanos),
+            self.profiled
+        );
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
         let _ = writeln!(
-            self.out,
+            out,
             "   {:>6} {}",
             "Start".cyan().bold(),
             display_nanos(nanos)
         );
-        let _ = self.out.flush();
+        let _ = out.flush();
     }
 
     /// One profiled candidate after the baseline: a permanent `Faster`
     /// line carrying the new best, or the transient `Slower x{n}`
     /// counter (reset to zero by every improvement).
     pub fn report(&mut self, improved: bool, nanos: u128) {
-        let _ = write!(self.out, "\r\x1b[2K");
+        self.profiled += 1;
         if improved {
             self.slower_since_faster = 0;
+            match self.best_nanos.replace(nanos) {
+                Some(previous) => tracing::info!(
+                    target: SEARCH_LOG_TARGET,
+                    "faster {} (candidate {}, was {})",
+                    display_nanos(nanos),
+                    self.profiled,
+                    display_nanos(previous)
+                ),
+                None => tracing::info!(
+                    target: SEARCH_LOG_TARGET,
+                    "faster {} (candidate {})",
+                    display_nanos(nanos),
+                    self.profiled
+                ),
+            }
+        } else {
+            self.slower_since_faster += 1;
+            match self.best_nanos {
+                Some(best) => tracing::debug!(
+                    target: SEARCH_LOG_TARGET,
+                    "slower {} (candidate {}, best {}, x{})",
+                    display_nanos(nanos),
+                    self.profiled,
+                    display_nanos(best),
+                    self.slower_since_faster
+                ),
+                None => tracing::debug!(
+                    target: SEARCH_LOG_TARGET,
+                    "slower {} (candidate {}, x{})",
+                    display_nanos(nanos),
+                    self.profiled,
+                    self.slower_since_faster
+                ),
+            }
+        }
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
+        let _ = write!(out, "\r\x1b[2K");
+        if improved {
             self.slower_line_visible = false;
             let _ = writeln!(
-                self.out,
+                out,
                 "   {:>6} {}",
                 "Faster".green().bold(),
                 display_nanos(nanos)
             );
         } else {
-            self.slower_since_faster += 1;
             self.slower_line_visible = true;
             let _ = write!(
-                self.out,
+                out,
                 "   {:>6} x{}",
                 "Slower".yellow().bold(),
                 self.slower_since_faster
             );
         }
-        let _ = self.out.flush();
+        let _ = out.flush();
     }
 
-    /// End of search: clear a pending transient `Slower` line so it
-    /// does not survive as a half-written row.
+    /// End of search: report the summary once (candidates profiled,
+    /// elapsed time since this reporter was made, best cost), and clear
+    /// a pending transient `Slower` line so it does not survive as a
+    /// half-written row.
     pub fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let elapsed = self.began.elapsed().as_secs_f64();
+            let plural = if self.profiled == 1 { "" } else { "s" };
+            match self.best_nanos {
+                Some(best) => tracing::info!(
+                    target: SEARCH_LOG_TARGET,
+                    "finished: {} candidate{plural} profiled in {elapsed:.3} s, best {}",
+                    self.profiled,
+                    display_nanos(best)
+                ),
+                None => tracing::info!(
+                    target: SEARCH_LOG_TARGET,
+                    "finished: {} candidate{plural} profiled in {elapsed:.3} s, no plan",
+                    self.profiled
+                ),
+            }
+        }
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
         if self.slower_line_visible {
-            let _ = write!(self.out, "\r\x1b[2K");
+            let _ = write!(out, "\r\x1b[2K");
             self.slower_line_visible = false;
         }
-        let _ = self.out.flush();
+        let _ = out.flush();
     }
 }
 
@@ -224,6 +344,110 @@ mod progress_tests {
         // Faster/Start lines are permanent (newline-terminated); the
         // pending Slower line is not, and finish() clears it.
         assert!(raw.ends_with("\r\x1b[2K"), "{raw:?}");
+    }
+
+    /// Every event this thread emits: `(level, target, message)`.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<(Level, String, String)>>>);
+
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for Recorder {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            let metadata = event.metadata();
+            self.0.lock().unwrap().push((
+                *metadata.level(),
+                metadata.target().to_string(),
+                message.0,
+            ));
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    /// The events are reported whether or not there is a display, on
+    /// one target, as plain text: INFO for the baseline, improvements
+    /// and the summary, DEBUG for a candidate that did not improve.
+    #[test]
+    fn progress_reports_events_without_a_display() {
+        let recorder = Recorder::default();
+        tracing::subscriber::with_default(recorder.clone(), || {
+            let mut progress = SearchProgress::<Vec<u8>>::with_display(None);
+            progress.candidate(true, 4_000_000);
+            progress.candidate(false, 9_000_000);
+            progress.candidate(false, 8_000_000);
+            progress.candidate(true, 3_000_000);
+            progress.candidate(false, 5_000_000);
+            progress.finish();
+            // A second finish reports no second summary.
+            progress.finish();
+        });
+        let events = recorder.0.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .all(|(_, target, _)| target == "luminal::search"),
+            "{events:?}"
+        );
+        for (_, _, message) in &events {
+            assert!(
+                !message.contains('\x1b') && !message.contains('\r'),
+                "events are plain text: {message:?}"
+            );
+        }
+        let lines: Vec<(Level, &str)> = events
+            .iter()
+            .map(|(level, _, message)| (*level, message.as_str()))
+            .collect();
+        assert_eq!(
+            lines[..5],
+            [
+                (Level::INFO, "baseline 4.000 ms (candidate 1)"),
+                (
+                    Level::DEBUG,
+                    "slower 9.000 ms (candidate 2, best 4.000 ms, x1)"
+                ),
+                (
+                    Level::DEBUG,
+                    "slower 8.000 ms (candidate 3, best 4.000 ms, x2)"
+                ),
+                (Level::INFO, "faster 3.000 ms (candidate 4, was 4.000 ms)"),
+                (
+                    Level::DEBUG,
+                    "slower 5.000 ms (candidate 5, best 3.000 ms, x1)"
+                ),
+            ]
+        );
+        assert_eq!(lines.len(), 6, "one summary: {lines:?}");
+        let (level, summary) = lines[5];
+        assert_eq!(level, Level::INFO);
+        assert!(
+            summary.starts_with("finished: 5 candidates profiled in ")
+                && summary.ends_with(" s, best 3.000 ms"),
+            "{summary:?}"
+        );
     }
 }
 

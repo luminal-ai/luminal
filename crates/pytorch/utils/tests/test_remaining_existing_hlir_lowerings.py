@@ -8,6 +8,7 @@ from backend_test_utils import compile_for_test as luminal_compile
 from backend_test_utils import (
     eager_or_skip_unsupported,
     luminal_backend,
+    record_translated_targets,
     selected_backend,
 )
 
@@ -1070,27 +1071,14 @@ def test_fixed_shape_indexing_and_search_composites() -> None:
 
 
 def _backend_path(module: torch.nn.Module, monkeypatch, **compile_options):
-    """`torch.compile` through the luminal backend, the real two-stage path.
+    """`torch.compile` through the luminal backend, the real path.
 
-    Returns the compiled module and the ATen targets of every program handed
-    to the translator. Stage 1 is the undecomposed graph; a second attempt
-    appears only if stage 1 raised "unsupported ATen op". The list doubles as
-    a recompile guard: one entry per compilation.
+    Returns the compiled module and the ATen targets of every graph handed
+    to the translator: the graph as AOTAutograd decomposed it once, with the
+    ops the translator lowers itself left whole. The list doubles as a
+    recompile guard: one entry per compilation.
     """
-    attempts: list[set[str]] = []
-    save = torch.export.save
-
-    def recording_save(program, *args, **kwargs):
-        attempts.append(
-            {
-                str(node.target)
-                for node in program.graph.nodes
-                if node.op == "call_function"
-            }
-        )
-        return save(program, *args, **kwargs)
-
-    monkeypatch.setattr(torch.export, "save", recording_save)
+    attempts = record_translated_targets(monkeypatch)
     compiled = torch.compile(
         module, backend=luminal_backend, fullgraph=True, **compile_options
     )
@@ -1635,7 +1623,6 @@ class PoolingAndResize(torch.nn.Module):
             adaptive_values,
             adaptive_indices,
             max_backward,
-            torch.ops.aten.upsample_bilinear2d.vec(value, [7, 5], False, None),
             torch.ops.aten._upsample_bilinear2d_aa.default(
                 value, [2, 3], False, None, None
             ),
@@ -1650,6 +1637,20 @@ def test_pooling_and_bilinear_resize_composites() -> None:
     value = torch.randn(1, 2, 4, 5)
     module = PoolingAndResize()
     _check(module, value)
+
+
+class BilinearResize(torch.nn.Module):
+    def forward(self, value):
+        return torch.ops.aten.upsample_bilinear2d.vec(value, [7, 5], False, None)
+
+
+def test_bilinear_resize_composite() -> None:
+    # torch decomposes this op before any backend sees it, into two gathers
+    # per axis whose upper index is `floor(coordinate) + 1`: an Int64 add on
+    # a value cast from a float.
+    torch.manual_seed(1)
+    value = torch.randn(1, 2, 4, 5)
+    _check(BilinearResize(), value)
 
 
 class MaxPoolBackward(torch.nn.Module):
@@ -1907,23 +1908,10 @@ class PairwiseDistance(torch.nn.Module):
 
 
 def _check_pdist_real_path(monkeypatch, points, p) -> None:
-    """Compile through `torch.compile`'s two-stage backend and require that
-    stage 1 translated the undecomposed public or internal pdist spelling (no
-    stage-2 retry), so the pdist lowering itself is what runs."""
-    saved = []
-    save = torch.export.save
-
-    def recording_save(program, *args, **kwargs):
-        saved.append(
-            {
-                str(node.target)
-                for node in program.graph.nodes
-                if node.op == "call_function"
-            }
-        )
-        return save(program, *args, **kwargs)
-
-    monkeypatch.setattr(torch.export, "save", recording_save)
+    """Compile through `torch.compile` and require that the translator was
+    handed the undecomposed `_pdist_forward`, so the pdist lowering itself
+    is what runs."""
+    saved = record_translated_targets(monkeypatch)
     module = PairwiseDistance(p)
     actual = torch.compile(module, backend=luminal_backend)(points)
     assert len(saved) == 1

@@ -5,41 +5,17 @@ dependency enforces the same minimum during installation. On Linux/Windows,
 the configured CUDA wheel source is CUDA 13.0; the CUDA 12.8 index does not
 provide PyTorch 2.14 wheels.
 
-The PyTorch program, including DTensor placement and collective semantics, is
-authoritative. Region partitioning and runtime search preserve that program;
-they do not choose new dtypes, accumulator behavior, shards, placements, or
-collective order. If an exact local operation or distribution contract is not
-supported, compilation fails.
-
-## Run a minimal SPMD example
-
-From the repository root:
-
-```sh
-cd crates/pytorch/reference
-uv run --group dev maturin develop
-uv run python examples/spmd.py
-```
-
-[`examples/spmd.py`](examples/spmd.py) runs one inference-only sharded matrix
-multiply on two CPU ranks. It launches both ranks automatically, using a temporary
-file for rendezvous and the local loopback interface for Gloo communication
-(`lo0` on macOS, `lo` on Linux), without hostname discovery. It checks the result against dense PyTorch and prints
-the output and local shard shapes. Local computation executes through
-ReferenceRuntime, while PyTorch executes the collectives.
-
 ## Backend API
 
 Construct a compiler with its options, then pass that instance to PyTorch.
-Reference compilation uses AOTAutograd for inference, training, and DTensor:
+Reference compilation uses AOTAutograd for inference and training:
 
 ```python
 import torch
-from luminal_reference import Compiler
+from luminal_torch_reference_compiler import Compiler
 
 compiler = Compiler(
     search_iterations=10,
-    log=True,
     max_intermediate_bytes=2 * 1024**3,
     memory_budget_bytes=8 * 1024**3,
 )
@@ -48,28 +24,32 @@ with torch.no_grad():
     output = compiled(inputs)
 ```
 
-`log` defaults to `False`. When enabled, actual searches print `Start`,
-`Faster`, and `Slower` to stderr. `Start` appears after the first candidate finishes
-profiling, not when compilation begins. Cached graphs do not rerun search or print
-search progress. The existing core `SEARCH_LOG`/`LUMINAL_LOG` environment settings
-still take precedence when set.
+`TORCH_LOGS=luminal` logs one line per compiled AOT graph, with its phase, op
+count, dimension bounds and search time, for example
+`reference compiled the forward graph: 12 ops, s0 in [2, 16], searched in 0.41 s`,
+and the search's progress. Cached graphs do not rerun search or log it. See
+[Logs](../README.md#logs) for every name and artifact. The compiler keeps no
+reference to a compiled graph: PyTorch owns each one.
 
-The compiler exposes `graphs` (phase, FX source, collective targets) and `regions`
-(local shapes, ATen targets, execution count).
+AOTAutograd traces each graph once with a fixed decomposition table: the core
+ATen decompositions, minus the composites the translator lowers directly (for
+example `native_layer_norm`, `silu`, SDPA). The functional graph it produces is
+handed to the translator as it is; an operator outside both the table and the
+translator fails compilation by name.
 One compiler instance can compile multiple graphs. `Compiler` is the only public
 compilation entry point; pass it to `torch.compile`.
 
-CUDA users import `Compiler` from `luminal_cuda_lite`. It accepts `search_iterations`,
-`log`, `device_budget_bytes`, and `max_intermediate_bytes`; it retains the
-CUDA backend's existing compilation path.
+CUDA users import `Compiler` from `luminal_torch_cuda_lite_compiler`. It accepts `search_iterations`,
+`device_budget_bytes`, and `max_intermediate_bytes`, compiles
+through the same AOTAutograd adapter, and logs the same line per compiled graph.
 
 ## Named dimensions and application bucketing
 
 Each local program compiles over its PyTorch-declared bounds. Reuse `ShapeVar`
 objects to tie input axes together; the name is only diagnostic. Profiling uses
 the tracing or optimization hint, or a small valid size if neither exists.
-There is no implicit 4096 limit. `compiler.regions[i].bounds` reports the local
-exported symbol intervals. Data-dependent sizes remain unsupported.
+There is no implicit 4096 limit. Each graph's line under `TORCH_LOGS=luminal`
+reports its local symbol intervals. Data-dependent sizes remain unsupported.
 
 Applications can compile separate domains with isolated Dynamo caches and
 choose which callable to invoke:
@@ -77,7 +57,7 @@ choose which callable to invoke:
 ```python
 import torch
 from torch.fx.experimental.dynamic_spec import ShapeVar, ShapesSpec, TensorSpec
-from luminal_reference import Compiler
+from luminal_torch_reference_compiler import Compiler
 
 def model(x):
     return x.sin()
@@ -99,7 +79,7 @@ def dispatch(x):
 ```
 
 The application owns overlap/gap policy, dispatch, and each compiler's budget.
-The backend searches one domain per region. CUDA obtains intermediate scratch
+The backend searches one domain per graph. CUDA obtains intermediate scratch
 through PyTorch; its explicit static arena/capture mode remains available for
 one program. A GPU program must fit its entire declared domain; a reference
 program also checks its live memory budget at execution.
@@ -107,72 +87,133 @@ program also checks its live memory budget at execution.
 The [Whisper example](examples/whisper.py) uses separate decoder callables for
 short and long token sequences and dispatches at the application layer.
 
-## Initial SPMD contract
+## Collectives and SPMD
 
-Use one CPU process per rank, a Gloo process group, and a CPU `DeviceMesh`.
-DTensor placements specify the sharding plan and are immutable model semantics.
-AOTAutograd traces DTensor's
-local operations and creates the forward and backward programs. For example,
-with a one-dimensional mesh:
+A graph's collectives compile with it. PyTorch's functional collectives
+(`torch.ops._c10d_functional`: `all_reduce`, `all_gather_into_tensor`,
+`reduce_scatter_tensor`, `broadcast`, `all_to_all_single` with equal splits,
+and `wait_tensor`) are lowered onto Luminal's AllGather and local operations,
+so the compiled program communicates itself. A DTensor program works the same
+way: its AOT graphs are local computation with these collectives between, and
+DTensor's opaque process-group objects only pass through.
 
-```python
-from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+- When the graph is compiled, each process group a collective names is
+  resolved into its size and this rank's index in it.
+- A graph with collectives is compiled without profiling: profiling runs
+  candidates rank by rank, which could issue unmatched collectives. The plan
+  is selected deterministically, so every rank of a group runs the same plan
+  and computes the same values where DTensor replicates them.
+- While a call runs, each group the program names is bound to the caller's
+  own process group: every exchange is PyTorch's `all_gather` on that group,
+  over whatever backend it was created with (Gloo, for CPU tensors).
+- A graph called with DTensor arguments cannot be saved: torch's AOTAutograd
+  cache cannot pickle DTensor's metadata. Saving it is refused by name.
+- Uneven `all_to_all_single` splits are refused by name for now.
 
-# All ranks start with the same full tensors. Setup and optimizer stay eager.
-x = distribute_tensor(full_x, mesh, [Shard(1)]).requires_grad_()
-w = torch.nn.Parameter(distribute_tensor(full_w, mesh, [Shard(0)]))
+The CUDA backend does not run collectives yet (LUM-902) and refuses a graph
+that contains one.
 
-def model(x, w):
-    partial = x @ w
-    return partial.redistribute(placements=[Replicate()]).to_local()
+[`examples/spmd.py`](examples/spmd.py) runs a sharded matrix multiply on two
+CPU ranks with Gloo and checks it against dense PyTorch:
 
-compiled = torch.compile(model, backend=compiler, fullgraph=True, dynamic=True)
-compiled(x, w).square().sum().backward()
+```sh
+cd crates/pytorch/reference
+uv run --group dev maturin develop
+uv run python examples/spmd.py
 ```
 
-The backend partitions the AOT FX graph at communication boundaries. Every
-compute region goes through PT2 translation, egglog search, and ReferenceRuntime;
-there is no eager compute fallback. PyTorch executes functional collectives and
-`wait_tensor` in their original FX order. Communication does not enter Luminal's
-algebraic rewrites or reference plans. The process group and PyTorch own the
-collective algorithms, synchronization, and transport.
+Compilation uses synthetic tensors derived from local FakeTensor metadata and
+never reads fake storage. The search executes candidates on them, so they are
+data every program accepts: a floating-point tensor is ones, and an integer
+or boolean tensor is zeros, which is inside every indexed extent and selects
+nothing as a mask. Real parameters bind on every invocation.
 
-Compilation uses synthetic tensors derived from local FakeTensor metadata,
-never reads fake storage, and never executes a collective. Real parameters and
-shards bind on every invocation. The adapter preserves AOT output slots,
-constants, missing gradients, and forwarded inputs/opaque DTensor metadata.
+Each graph is handed to the Rust translator in process, as the JSON document
+of a PT2 program. No `ExportedProgram` is built and nothing is written to
+disk. PyTorch's own serializer writes the nodes; the inputs, the signature and
+the symbol ranges are written by the adapter, because PyTorch's serializer has
+no spelling for a symbolic float or bool as a graph input. The whole graph is
+written: every placeholder and every output leaf.
+
+The Rust side reads the graph's boundary off that document as slots. PyTorch
+calls a compiled graph with one value per placeholder and expects one value per
+output leaf, in order. A slot is one of those positions, and its kind is the
+type of the value: a tensor, an `int`, a `float`, a `bool`, or any other
+object. A call passes one value per slot, and nothing is dropped by type.
+
+- A tensor a node reads is bound to the caller's tensor. A tensor no node
+  reads keeps its slot and is never touched: nothing states or checks its
+  device, its layout or its storage.
+- A symbolic scalar is the expression PyTorch recorded for it. A node that
+  reads one reads that expression, and the call's value is not read. This is
+  how a bool saved for the backward graph (`x.shape[0] > 3`) is read.
+- An integer argument that is a symbol defines that symbol by value, as it
+  does for PyTorch; no tensor has to carry it. A negative value is refused by
+  the argument's name, because a symbol's value is unsigned in the runtimes
+  today.
+- A symbolic float has no expression the translator reads yet. A tensor op
+  that reads one is refused, naming the value and its expression.
+- An output slot is a tensor the program computes, the caller's own object for
+  a leaf that is an argument, a scalar evaluated from the call's sizes, or a
+  literal such as the `None` of a missing gradient.
+
+PyTorch asserts some conditions inside the graph (`_assert_scalar`). A
+declared range arrives this way and is also guarded by PyTorch before the
+graph is called. A check the user wrote, such as
+`torch._check(x.shape[0] != 5)`, is asserted nowhere else: the compiled
+program evaluates it at each call and raises PyTorch's own message. These
+checks are separate from binding. Set
+`luminal_torch_reference_runtime.Code.runtime_assertions = False`, on the
+class or on one compiled graph, to run without them.
+
+### Saving a compiled function
+
+Each compiler returns an `OutputCode`, the object PyTorch's AOT machinery
+holds for a compiled graph. That is what `torch.compile(...).aot_compile(...)`
+needs to save a compiled function and `torch.compiler.load_compiled_function`
+to load it.
+
+On the reference backend a compiled graph is a *code object*: plain bytes
+that hold the slot kinds, what a call does with each slot, the rows the
+program writes, the output leaves, the constants and the plan search
+selected. `luminal_torch_reference_runtime.Code` is that code object as the
+`OutputCode` PyTorch holds, and saving one writes its bytes. A loaded
+function builds its executable from those bytes and runs: nothing is parsed,
+translated or searched after a load, and the loading process imports only the
+runtime package. Forward, backward and inference graphs are all saved, and a
+dynamic dimension keeps working at new sizes.
+
+The CUDA runtime has no serialized form of a searched plan yet, so
+`aot_compile` on the CUDA backend is refused by name.
+
+Both backends keep input mutations in the graph
+(AOTAutograd's `keep_inference_input_mutations`), so a mutated input (a KV
+cache, a module buffer) is written in place on its own storage by the runtime
+rather than returned and copied back by AOTAutograd's epilogue.
 The reference binding copies computed outputs into independently owned tensors,
 so later forwards do not overwrite saved activations.
-
-When a multi-rank Gloo process group is active, each participating rank exports
-its local regions for an AOT compilation round. The group's rank zero searches
-each distinct region request and sends the selected reference plans to their owning
-ranks. Followers translate their local PT2 boundary metadata and install the
-received plans without saturation, extraction, search, or profiling. The plans
-include the complete dimension bounds and remap boundary slots to the follower's
-local graph values. The cache key keeps graph contents, declared bounds, constants,
-input specs, and compile options while ignoring process-local node provenance IDs.
-The compiler's
-`leader_compilations` count is positive only on the rank that actually searches.
-Artifact exchange and boundary synchronization use a separate Gloo process group,
-so they do not interleave with PyTorch's model collectives.
-Participating ranks must enter compilation rounds in the same order; a failed
-rank or process group must be restarted.
 
 Static and input-backed symbolic CPU shapes are supported in forward, backward,
 and inference, including input dimensions declared with `ShapesSpec`.
 Use `dynamic=True` or `torch._dynamo.mark_dynamic` to request
 symbolic dimensions; default PyTorch automatic dynamism is also supported.
-Shape-only scalar outputs are evaluated from runtime shape bindings. Saved scalar
-dimensions enter local PT2 graphs through zero-storage shape carriers, so backward
-does not need to retain an activation merely to recover its dimensions.
-PyTorch resolves communication shapes and split sizes on every invocation, while
-group membership, rank topology, and communication order stay fixed.
+Shape-only scalar outputs are evaluated from runtime shape bindings and returned
+in the Python type torch expects for the leaf: an `int`, a `float` or a `bool`.
+A saved size enters the backward graph as an integer argument, so backward does
+not need to retain an activation merely to recover its dimensions.
+
+A symbolic integer can be used wherever a Python integer can: as a count or an
+amount (`repeat`, `tile`, `pad`, `roll`, `full`, `topk`) and as a value in
+tensor arithmetic. Integer arithmetic on one follows torch: `//` floors and `%` takes
+the sign of the divisor. A comparison of symbolic integers (`x.shape[0] > 3`)
+is a symbolic bool, which reads as 1 or 0 where a program uses it as a number.
+A symbolic count or pad amount must be nonnegative on the whole declared range
+of its dimensions; one that may go negative is refused at compile time. A
+symbolic `k` for `topk` must likewise stay inside the sorted axis on that
+range. A symbolic exponent (`x ** n`) is not translated.
 
 Data-dependent unbacked dimensions and changing tensor rank are outside this
-contract. Shape-dependent branches may require separate guarded graphs. CUDA,
-communication overlap, coalesced collectives, and automatic sharding selection
-remain outside this scope. Unsupported local operations fail compilation.
+contract. Shape-dependent branches may require separate guarded graphs.
 The integration uses private PyTorch AOT/FX APIs; the end-to-end tests are the
 compatibility gate (validated on PyTorch 2.14.0).
 
@@ -205,20 +246,10 @@ compiler state, allocator overhead, and rank-sized kernel metadata are excluded.
 From the repository root:
 
 ```sh
-bash crates/pytorch/reference/run_tests.sh -q -k "aot or spmd or collectives or dynamic_shapes or symbolic_shapes"
+bash crates/pytorch/reference/run_tests.sh -q -k "aot or dynamic_shapes or symbolic_shapes"
 ```
 
-The two-rank Gloo test uses real DTensors and checks forward results, input and
-weight gradients, and optimizer updates against both eager DTensor and dense
-PyTorch, including two reductions interleaved with local computation. It asserts
-local shard dimensions and ReferenceRuntime execution in
-both AOT phases. Single-process tests also exercise two outstanding forwards
-before backward, output structure, and parameter rebinding.
-
-The three-rank collective test covers reductions, repeated
-execution, all-gather/reduce-scatter/all-to-all gradients, uneven and empty peer
-payloads, subgroups, and a singleton group.
-
-Dynamic tests assert graph reuse across changing sizes, including DTensor
-inference, collective gradients, symbolic all-to-all splits, and backward graphs
-that save only dimensions. The minimal SPMD example uses the default module backend.
+Single-process AOT tests exercise two outstanding forwards before backward,
+output structure, parameter rebinding, and the collective refusal. Dynamic tests
+assert graph reuse across changing sizes, including backward graphs that save
+only dimensions.

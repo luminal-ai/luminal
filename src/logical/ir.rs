@@ -439,6 +439,10 @@ pub struct LogicalGraph {
     /// Conditions on extents the recorder could not decide at build time
     /// (symbolic dims); rendered as facts the fixpoint invariants judge.
     contracts: Vec<Contract>,
+    /// What holds of the dimensions on every call, as the graph's source
+    /// states it: ranges, and conditions its author guarantees. Dimensions
+    /// are compared under these ([`crate::shape::DimFacts`]).
+    facts: crate::shape::DimFacts,
 }
 
 /// A condition on an extent, decided at saturation under the binding's
@@ -1249,6 +1253,23 @@ impl LogicalGraph {
     /// The recorded extent conditions.
     pub fn contracts(&self) -> &[Contract] {
         &self.contracts
+    }
+
+    /// State that `symbol` lies in `[min, max]` on every call.
+    pub fn bound_dimension(&mut self, symbol: crate::shape::Symbol, min: i64, max: i64) {
+        self.facts.bound(symbol, min, max);
+    }
+
+    /// State that `condition`, a 1-or-0 expression over the dimensions, is
+    /// 1 on every call: a guarantee of the graph's source (for PyTorch, a
+    /// condition it asserts in the program it traced), not checked here.
+    pub fn assume(&mut self, condition: IntExpr) {
+        self.facts.assume(condition);
+    }
+
+    /// The facts the dimensions satisfy on every call.
+    pub fn facts(&self) -> &crate::shape::DimFacts {
+        &self.facts
     }
 
     /// Annotate a value with a name (`LogicalTensorNamed`) so a runtime

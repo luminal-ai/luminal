@@ -27,7 +27,7 @@ def create_app(backend: str, local_project_dir: Path):
     LOCAL_PROJECT_DIR = Path(local_project_dir).resolve()
     PROJECT_DIR = "/root/luminal/crates/pytorch"
     VENV_PATH = f"/root/.cache/luminal/uv-project-environments/luminal-{backend}"
-    SRC_PATH = f"{PROJECT_DIR}/reference/python:{PROJECT_DIR}/cuda_lite/python:{PROJECT_DIR}/utils/tests:{PROJECT_DIR}"
+    SRC_PATH = f"{PROJECT_DIR}/utils/python:{PROJECT_DIR}/reference_runtime/python:{PROJECT_DIR}/reference/python:{PROJECT_DIR}/cuda_lite_runtime/python:{PROJECT_DIR}/cuda_lite/python:{PROJECT_DIR}/utils/tests:{PROJECT_DIR}"
     PROFILE_VOLUME_NAME = "luminal-pytest-profiling"
     PROFILE_VOLUME_PATH = "/root/pytest-profile-artifacts"
     PROFILE_LOCAL_DEFAULT_ROOT = "luminal_artifacts/pytest-profiling"
@@ -158,9 +158,13 @@ def create_app(backend: str, local_project_dir: Path):
             return
 
     def _build_extensions(env: dict[str, str]) -> None:
-        for extension in (
-            ("reference", "cuda_lite") if backend == "cuda_lite" else ("reference",)
-        ):
+        # A backend needs its own extensions and nothing from another one:
+        # its runtime, where it has one as a package of its own, then its
+        # compiler, which depends on that runtime.
+        for package in (f"{backend}_runtime", backend):
+            manifest = Path(f"{PROJECT_DIR}/{package}/Cargo.toml")
+            if not manifest.exists():
+                continue
             cmd = [
                 "uv",
                 "run",
@@ -171,7 +175,7 @@ def create_app(backend: str, local_project_dir: Path):
                 "maturin",
                 "develop",
                 "--manifest-path",
-                f"{PROJECT_DIR}/{extension}/Cargo.toml",
+                str(manifest),
                 "--profile",
                 "release",
             ]

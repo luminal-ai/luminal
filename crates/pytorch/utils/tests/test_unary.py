@@ -3,7 +3,7 @@ from typing import Callable
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import luminal_backend
+from backend_test_utils import luminal_backend, record_translated_targets
 from test_models import (
     AbsAllNegativeModel,
     AbsInExpressionModel,
@@ -164,18 +164,9 @@ _LOGIT_INPUT = (0.0, 1.0, 0.05, 0.2, 0.5, 0.7, 0.95, -0.5, 1.5, _NAN, _INF, -_IN
 
 
 def _compile_logit_real_path(monkeypatch, eps):
-    """Compile `torch.logit(x, eps)` through the real two-stage backend path,
-    recording the ATen targets of every program handed to the translator."""
-    translated = []
-    save = torch.export.save
-
-    def recording_save(program, *args, **kwargs):
-        translated.append(
-            {str(n.target) for n in program.graph.nodes if n.op == "call_function"}
-        )
-        return save(program, *args, **kwargs)
-
-    monkeypatch.setattr(torch.export, "save", recording_save)
+    """Compile `torch.logit(x, eps)` through the real backend path,
+    recording the ATen targets of every graph handed to the translator."""
+    translated = record_translated_targets(monkeypatch)
 
     def backend(gm, example_inputs):
         return luminal_backend(gm, example_inputs, options={"search_iterations": 1})
@@ -294,7 +285,7 @@ def test_sign_and_sgn_are_exact_at_ieee_edges(device, op, dtype):
     (torch.erf, torch.erfc, torch.nn.functional.gelu),
     ids=("erf", "erfc", "gelu"),
 )
-def test_erf_family_is_odd_through_an_exact_sign(stage_one_only, device, op):
+def test_erf_family_is_odd_through_an_exact_sign(device, op):
     """erf multiplies its magnitude by the core `sign()`, and gelu is built
     on erf. The old `x / (|x| + 1e-10)` was NaN at +-inf (inf / inf), so
     erf(+-inf), erfc(+-inf) and gelu(inf) were NaN."""
@@ -307,9 +298,7 @@ def test_erf_family_is_odd_through_an_exact_sign(stage_one_only, device, op):
 @pytest.mark.parametrize(
     "op", (torch.atan, torch.asinh, torch.asin), ids=("atan", "asinh", "asin")
 )
-def test_odd_inverse_functions_carry_the_input_sign_at_ieee_edges(
-    stage_one_only, device, op
-):
+def test_odd_inverse_functions_carry_the_input_sign_at_ieee_edges(device, op):
     """These lowerings compute a magnitude from |x| and copy the sign of x
     back on. Multiplying by an approximate sign gave NaN at +-inf and lost
     a tiny input (atan(1e-30) was ~1e-50)."""
@@ -334,9 +323,7 @@ def test_odd_inverse_functions_carry_the_input_sign_at_ieee_edges(
     ),
     ids=("float32", "float64", "int64", "empty"),
 )
-def test_angle_of_a_real_input_is_pi_below_zero_and_plus_zero_otherwise(
-    stage_one_only, device, x
-):
+def test_angle_of_a_real_input_is_pi_below_zero_and_plus_zero_otherwise(device, x):
     """Real torch.angle is pi for x < 0 (-inf and negative subnormals
     included), +0 for every other ordered value (both zeros: unlike
     atan2(0, -0.0) = pi), and NaN for NaN. It used to be 0 everywhere."""

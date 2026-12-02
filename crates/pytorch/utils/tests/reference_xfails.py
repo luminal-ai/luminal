@@ -52,10 +52,55 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         ),
     ),
     KnownFailure(
+        ticket="LUM-1100",
+        url="https://linear.app/luminalai/issue/LUM-1100/complex-tensor-inputs-fail-with-input-rank-differs-from-exported-rank",
+        reason=(
+            "complex inputs fail set_input with 'input rank differs from exported rank'"
+        ),
+        tests=(
+            "test_complex.py::test_abs_and_division_avoid_naive_overflow_and_underflow",
+            "test_complex.py::test_complex32_boundary_uses_f16_components",
+            "test_complex.py::test_complex_acos_acosh_branch_cuts_and_special_values[dtype0-component_dtype0-0.0002-2e-05]",
+            "test_complex.py::test_complex_acos_acosh_branch_cuts_and_special_values[dtype1-component_dtype1-1e-08-1e-10]",
+            "test_complex.py::test_complex_asin_asinh_avoid_cancellation",
+            "test_complex.py::test_complex_buffer_uses_component_storage_at_weight_boundary",
+            "test_complex.py::test_complex_components_and_shape_operations",
+            "test_complex.py::test_complex_ieee_special_values[dtype0-component_dtype0]",
+            "test_complex.py::test_complex_ieee_special_values[dtype1-component_dtype1]",
+            "test_complex.py::test_complex_predicate_aliases_lower_through_real_components",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[exp2]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[expm1]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[log10]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[log1p]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[log2]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[log]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[reciprocal]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[rsqrt]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[sigmoid]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[sin]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[sinh]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[sqrt]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[tan]",
+            "test_complex.py::test_complex_unary_aliases_lower_through_real_components[tanh]",
+            "test_complex.py::test_mixed_real_complex_and_real_scalars",
+            "test_constructors.py::test_full_like_supports_nonzero_complex_fill",
+            "test_straightforward_lowerings.py::test_addmv_and_addbmm_support_complex_coefficients",
+        ),
+    ),
+    KnownFailure(
         ticket="LUM-1101",
         url="https://linear.app/luminalai/issue/LUM-1101/complex-aten-ops-are-not-lowered-through-real-components-fft-prod",
         reason=("complex ATen op is not lowered through real components"),
         tests=(
+            "test_complex.py::test_complex_arithmetic_reductions_and_matmul[dtype0-0.0002-2e-05]",
+            "test_complex.py::test_complex_arithmetic_reductions_and_matmul[dtype1-1e-10-1e-12]",
+            "test_complex.py::test_complex_copy_aliases_materialize_every_output",
+            "test_complex.py::test_complex_empty_dimensions",
+            "test_complex.py::test_complex_power_and_scale_aliases_lower_through_real_components",
+            "test_complex.py::test_complex_scatter_aliases_preserve_duplicate_updates",
+            "test_complex.py::test_complex_split_with_sizes_preserves_all_outputs[dtype0]",
+            "test_complex.py::test_complex_split_with_sizes_preserves_all_outputs[dtype1]",
+            "test_complex.py::test_complex_split_with_sizes_preserves_all_outputs[dtype2]",
             "test_constructors.py::test_constant_pad_nd_preserves_typed_fill_and_ieee_values",
             "test_fft.py::test_c2r_ignores_dc_and_nyquist_imaginary_components",
             "test_fft.py::test_complex_one_dimensional_fft_family_even_and_odd_lengths",
@@ -69,6 +114,7 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_reduction.py::test_composed_complex_reductions_match_eager",
             "test_reduction.py::test_cumprod_complex_scalar_and_empty_inputs",
             "test_remaining_existing_hlir_lowerings.py::test_complex_movement_is_componentwise",
+            "test_straightforward_lowerings.py::test_copy_supports_broadcast_and_real_complex_conversions",
             "test_straightforward_lowerings.py::test_optional_index_put_accumulates_real_and_complex_duplicates",
         ),
     ),
@@ -80,6 +126,8 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "(the upsample lowering's coordinate-form gathers)"
         ),
         tests=(
+            "test_remaining_existing_hlir_lowerings.py::test_antialiased_bilinear_resize_float_and_uint8",
+            "test_writeback_mutations.py::test_writeback_metadata_exposed",
             "test_remaining_existing_hlir_lowerings.py::test_antialiased_bilinear_resize_float_and_uint8[dtype2]",
         ),
     ),
@@ -101,11 +149,21 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
         tests=(
             "test_constructors.py::test_full_preserves_dtype_and_literal_value",
             "test_constructors.py::test_scalar_tensor_is_typed_zero_dimensional",
-            "test_gather_scatter_dynamic.py::test_scatter_elements_dynamic_index_shape",
-            "test_gather_scatter_dynamic.py::test_scatter_nd_dynamic_data_shape",
-            "test_hlir_ops.py::test_int_index_put_scalar_src",
-            "test_ops_batch4.py::test_masked_scatter",
-            "test_ops_batch4.py::test_scatter",
+            "test_straightforward_lowerings.py::test_movement_lowerings_support_noncontiguous_real_and_complex_values",
+        ),
+    ),
+    KnownFailure(
+        ticket="LUM-1103",
+        url="https://linear.app/luminalai/issue/LUM-1103/runtime-scalar-outputs-item-local-scalar-dense-unbacked-symints",
+        reason=(
+            "runtime scalar outputs (item / _local_scalar_dense / unbacked symints) are unsupported on the reference AOT path"
+        ),
+        tests=(
+            "test_ops_batch5.py::test_sdpa_tensor_scale_stays_runtime_bound",
+            "test_dtype_boundary.py::test_item_scalar_dataflow_preserves_python_value_categories",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[bool]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[int32]",
+            "test_dtype_boundary.py::test_item_returns_exact_python_scalar[int64]",
         ),
     ),
     KnownFailure(
@@ -117,11 +175,7 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "test_dtype_boundary.py::test_arange_uses_exported_shape_and_declared_dtype[fractional-to-int]",
             "test_fft.py::test_stft_decomposition_uses_composed_r2c_lowering",
             "test_hlir_ops.py::test_onehot",
-            "test_hlir_ops.py::test_sdpa_gqa_causal_bf16_parity",
-            "test_hlir_ops.py::test_sdpa_gqa_fp32",
-            "test_reduction.py::test_scatter_and_index_reduce_accept_bounded_symbolic_update_extents",
-            "test_remaining_existing_hlir_lowerings.py::test_elementwise_composites_cover_ieee_edges",
-            "test_straightforward_lowerings.py::test_small_algebraic_aliases_use_existing_primitives",
+            "test_straightforward_lowerings.py::test_index_select_and_unfold_match_scalar_semantics",
         ),
     ),
     KnownFailure(
@@ -155,21 +209,8 @@ REFERENCE_KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             "frontend shape assertion panics through pyo3 instead of returning a translation error"
         ),
         tests=(
-            "test_hlir_ops.py::test_repeat_leading_and_tile",
-            "test_hlir_ops.py::test_repeat_leading_dims",
-            "test_reduction.py::test_scalar_log_softmax_preserves_ieee_behavior",
+            "test_llama3.py::test_hf_llama3_1b_bf16_error_within_fp32_floor",
             "test_tiny_llm.py::test_tiny_llm_dynamic_context_reuses_one_compile",
-        ),
-    ),
-    KnownFailure(
-        ticket="LUM-1108",
-        url="https://linear.app/luminalai/issue/LUM-1108/multi-process-collective-and-spmd-tests-are-flaky-on-the-python-native",
-        reason=(
-            "multi-process collective/SPMD test is flaky on the CI runner (timeout or one-element mismatch)"
-        ),
-        tests=(
-            "test_collectives.py::test_three_rank_collectives",
-            "test_spmd.py::test_two_rank_dtensor_training",
         ),
     ),
 )

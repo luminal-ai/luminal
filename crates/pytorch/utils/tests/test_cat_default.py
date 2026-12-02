@@ -2,7 +2,12 @@
 
 import pytest
 import torch
-from backend_test_utils import compile_for_test, selected_backend
+from backend_test_utils import (
+    _shapes_spec,
+    compile_for_test,
+    compiled_graphs,
+    selected_backend,
+)
 
 
 @pytest.mark.parametrize("sizes", [(3, 2), (0, 2), (3, 0), (0, 0)])
@@ -18,30 +23,42 @@ def test_cat_omitted_default_dimension(sizes):
     torch.testing.assert_close(actual, model(*inputs))
 
 
-def _compile_cat(model, inputs, *, dynamic_shapes=None):
-    # Default decompositions can remove empty operands and insert promotion casts.
-    # Keep aten.cat intact so these cases actually reach our translator.
+def _compile_cat(caplog, model, inputs, *, dynamic_shapes=None):
+    """Compile through the backend's own path, where ``aten.cat`` reaches
+    the translator whole. Every core decomposition would remove empty
+    operands and insert promotion casts first, and these cases are about
+    what the translator does with them."""
     import importlib
 
-    from backend_test_utils import selected_backend
-    from luminal_reference.export_utils import _drop_input_guards
+    compiler = importlib.import_module(
+        f"luminal_torch_{selected_backend()}_compiler"
+    ).Compiler()
+    graphs = compiled_graphs(caplog)
+    shapes = (
+        {"dynamic_shapes": _shapes_spec(model, inputs, dynamic_shapes)}
+        if dynamic_shapes
+        else {"dynamic": False}
+    )
+    compiled = torch.compile(
+        model, backend=compiler, fullgraph=True, isolate_recompiles=True, **shapes
+    )
 
-    program = torch.export.export(
-        model, inputs, dynamic_shapes=dynamic_shapes, strict=False
-    )
-    _drop_input_guards(program)
-    program = program.run_decompositions({})
-    assert any(
-        node.target == torch.ops.aten.cat.default for node in program.graph.nodes
-    )
-    backend = importlib.import_module(f"luminal_{selected_backend()}.backend")
-    return backend.compile_exported(program, inputs, search_iterations=1)
+    def run(*args):
+        result = compiled(*args)
+        assert any("aten.cat.default" in graph["ops"] for graph in graphs), (
+            "aten.cat was decomposed before it reached the translator"
+        )
+        return (result,)
+
+    return run
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("axis", [2, -2])
 @pytest.mark.parametrize("empty_position", [0, 1, 2])
-def test_cat_rank_one_empty_with_higher_rank_tensors(dtype, axis, empty_position):
+def test_cat_rank_one_empty_with_higher_rank_tensors(
+    caplog, dtype, axis, empty_position
+):
     class Model(torch.nn.Module):
         def forward(self, a, b, empty):
             if dtype.is_complex:
@@ -61,14 +78,14 @@ def test_cat_rank_one_empty_with_higher_rank_tensors(dtype, axis, empty_position
         # Keep the backend boundary real while testing complex ATen lowering.
         inputs = tuple(torch.view_as_real(v) for v in inputs)
     model = Model()
-    compiled = _compile_cat(model, inputs)
+    compiled = _compile_cat(caplog, model, inputs)
     (actual,) = compiled(*inputs)
     torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("empty_shape", [(0,), (2, 0)])
 @pytest.mark.parametrize("empty_first", [True, False])
-def test_cat_empty_operand_promotes_result(empty_shape, empty_first):
+def test_cat_empty_operand_promotes_result(caplog, empty_shape, empty_first):
     class Model(torch.nn.Module):
         def forward(self, empty, value):
             values = [empty, value] if empty_first else [value, empty]
@@ -79,7 +96,7 @@ def test_cat_empty_operand_promotes_result(empty_shape, empty_first):
         torch.arange(6, dtype=torch.int32).reshape(2, 3),
     )
     model = Model()
-    compiled = _compile_cat(model, inputs)
+    compiled = _compile_cat(caplog, model, inputs)
     (actual,) = compiled(*inputs)
     torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
 
@@ -107,7 +124,7 @@ def test_cat_empty_operand_promotes_result(empty_shape, empty_first):
     ],
 )
 def test_cat_symbolic_operand_survives_across_lengths(
-    dtype, symbolic_first, runtime_zero
+    caplog, dtype, symbolic_first, runtime_zero
 ):
     class Model(torch.nn.Module):
         def forward(self, a, b):
@@ -127,6 +144,7 @@ def test_cat_symbolic_operand_survives_across_lengths(
 
     model = Model()
     compiled = _compile_cat(
+        caplog,
         model,
         inputs_for(2),
         dynamic_shapes=(

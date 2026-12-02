@@ -762,8 +762,17 @@ impl Translator<'_> {
         for (name, value) in &subgraph.graph.sym_int_values {
             sym_int_values.insert(name.clone(), value.clone());
         }
+        let mut sym_bool_values = main_graph.sym_bool_values.clone();
+        for (name, value) in &subgraph.graph.sym_bool_values {
+            sym_bool_values.insert(name.clone(), value.clone());
+        }
+        let mut sym_float_values = main_graph.sym_float_values.clone();
+        for (name, value) in &subgraph.graph.sym_float_values {
+            sym_float_values.insert(name.clone(), value.clone());
+        }
         let merged = ParsedPT2 {
             program: ExportedProgram {
+                collective_groups: Default::default(),
                 graph_module: GraphModule {
                     graph: PtGraph {
                         inputs: Vec::new(),
@@ -771,6 +780,8 @@ impl Translator<'_> {
                         nodes: Vec::new(),
                         tensor_values,
                         sym_int_values,
+                        sym_bool_values,
+                        sym_float_values,
                     },
                     signature: Signature {
                         input_specs: Vec::new(),
@@ -779,10 +790,6 @@ impl Translator<'_> {
                 },
                 range_constraints: std::collections::HashMap::new(),
             },
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: String::new(),
-            pt2_path: String::new(),
         };
         let leaked: &'static ParsedPT2 = Box::leak(Box::new(merged));
         let previous = std::mem::replace(&mut self.parsed, leaked);
@@ -833,6 +840,7 @@ mod tests {
 
     fn tensor_ref(name: &str) -> TensorRef {
         TensorRef {
+            as_custom_obj: None,
             as_tensor: Some(TensorName {
                 name: name.to_string(),
             }),
@@ -899,6 +907,7 @@ mod tests {
             );
         }
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: Graph {
                     inputs: inputs.iter().map(|name| tensor_ref(name)).collect(),
@@ -906,6 +915,8 @@ mod tests {
                     nodes: vec![node],
                     tensor_values,
                     sym_int_values: HashMap::new(),
+                    sym_bool_values: HashMap::new(),
+                    sym_float_values: HashMap::new(),
                 },
                 signature: Signature {
                     input_specs: Vec::new(),
@@ -914,13 +925,7 @@ mod tests {
             },
             range_constraints: HashMap::new(),
         };
-        ParsedPT2 {
-            program,
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: "test".to_string(),
-            pt2_path: String::new(),
-        }
+        ParsedPT2 { program }
     }
 
     fn node(target: &str, inputs: Vec<NodeInput>) -> Node {
@@ -1372,6 +1377,8 @@ mod tests {
                 }],
                 tensor_values: inner_values,
                 sym_int_values: HashMap::new(),
+                sym_bool_values: HashMap::new(),
+                sym_float_values: HashMap::new(),
             },
         };
         let wrap_node = Node {

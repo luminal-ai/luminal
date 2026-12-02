@@ -1,25 +1,31 @@
-//! Python bindings for the reference-backend PyTorch package.
+//! The reference backend's compiler, as a Python extension.
 //!
-//! The split is deliberate: `luminal_pytorch_utils` owns parsing and
-//! translation; this crate owns the reference runtime behind a pyo3 class.
-//! The future `luminal_cuda_lite` package reuses the same utils and swaps
-//! the runtime.
+//! This crate is the COMPILER half: `luminal_pytorch_utils` parses and
+//! translates a program, the reference runtime searches for a plan, and the
+//! result is handed over as a code object's bytes
+//! (`luminal_torch_reference_runtime::Code`). A call does not run here: the
+//! runtime crate builds every executable from those bytes, and depends on
+//! nothing in this crate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use luminal::egglog_utils::SerializedEGraph;
 use luminal::layout_ir::{Access, FreedBy};
-use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol};
+use luminal::prelude::{DType, DynMap, IntExpr, NodeIndex, Symbol, egraph_serialize};
+use luminal::visualization::ToDot;
 
 use luminal_pytorch_utils::{
     CpuGeluBehavior, CpuGeluSemantics, InputKind, TorchDType, Translation,
     translate_with_cpu_gelu_semantics,
 };
 use luminal_reference::{CompileOptions, ReferenceBindings, ReferenceRuntime, TypedBuffer};
+use luminal_torch_reference_runtime as runtime;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use runtime::buffers::typed_buffer;
 use rustc_hash::FxHashMap;
 
 use luminal::shape::SymbolBounds;
@@ -33,7 +39,6 @@ fn to_py(err: anyhow::Error) -> PyErr {
 
 fn kind_name(kind: &InputKind) -> &'static str {
     match kind {
-        InputKind::Parameter { .. } => "parameter",
         InputKind::Buffer { .. } => "buffer",
         InputKind::UserInput { .. } => "user_input",
     }
@@ -45,163 +50,28 @@ fn torch_code(dtype: DType) -> Result<u32> {
         .code())
 }
 
-fn typed_buffer(dtype: DType, bytes: &[u8]) -> Result<TypedBuffer> {
-    macro_rules! prim {
-        ($t:ty, $variant:ident) => {{
-            ensure!(
-                bytes.len().is_multiple_of(std::mem::size_of::<$t>()),
-                "{dtype:?} input is {} bytes, not a multiple of {}",
-                bytes.len(),
-                std::mem::size_of::<$t>()
-            );
-            TypedBuffer::$variant(
-                bytes
-                    .chunks_exact(std::mem::size_of::<$t>())
-                    .map(|c| <$t>::from_ne_bytes(c.try_into().unwrap()))
-                    .collect(),
-            )
-        }};
-    }
-    Ok(match dtype {
-        DType::F32 => prim!(f32, F32),
-        DType::F64 => prim!(f64, F64),
-        DType::Int => prim!(i32, I32),
-        DType::I64 => prim!(i64, I64),
-        DType::I8 => prim!(i8, I8),
-        DType::U8 => TypedBuffer::U8(bytes.to_vec()),
-        DType::I16 => prim!(i16, I16),
-        DType::Bool => TypedBuffer::bool8(bytes.to_vec())?,
-        // Narrow floats stage as CODES (storage only; the translator
-        // computes them in F32). Every bit pattern is a legal code.
-        DType::F16 => {
-            ensure!(
-                bytes.len().is_multiple_of(2),
-                "F16 input is {} bytes, not even",
-                bytes.len()
-            );
-            TypedBuffer::F16(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| half::f16::from_bits(u16::from_ne_bytes(*c)))
-                    .collect(),
-            )
-        }
-        DType::Bf16 => {
-            ensure!(
-                bytes.len().is_multiple_of(2),
-                "Bf16 input is {} bytes, not even",
-                bytes.len()
-            );
-            TypedBuffer::Bf16(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| half::bf16::from_bits(u16::from_ne_bytes(*c)))
-                    .collect(),
-            )
-        }
-        DType::F8E4M3FN => TypedBuffer::F8E4M3FN(
-            bytes
-                .iter()
-                .map(|b| float8::F8E4M3::from_bits(*b))
-                .collect(),
-        ),
-        DType::F8E5M2 => TypedBuffer::F8E5M2(
-            bytes
-                .iter()
-                .map(|b| float8::F8E5M2::from_bits(*b))
-                .collect(),
-        ),
-        DType::F8E4M3FNUZ => TypedBuffer::F8E4M3FNUZ(
-            bytes
-                .iter()
-                .map(|b| luminal_reference::narrow_float::F8E4M3FNUZ(*b))
-                .collect(),
-        ),
-        DType::F8E5M2FNUZ => TypedBuffer::F8E5M2FNUZ(
-            bytes
-                .iter()
-                .map(|b| luminal_reference::narrow_float::F8E5M2FNUZ(*b))
-                .collect(),
-        ),
-        other => bail!("reference backend does not support {other:?} inputs yet"),
-    })
-}
-
-/// A compiled reference-backend graph with its boundary tables.
-#[pyclass(unsendable)]
+/// One compilation in progress: the translated program and the reference
+/// runtime searching for its plan. This is the compiler's working state,
+/// not a compiled graph a caller holds: the product is the bytes
+/// [`Self::code`] returns, and nothing here is in them.
+#[pyclass]
 pub struct CompiledGraph {
-    translation: std::rc::Rc<Translation>,
+    translation: Translation,
     runtime: ReferenceRuntime,
     /// The buffer each output was bound on, parallel to
     /// `translation.outputs`.
     output_buffers: Vec<i64>,
-    /// Output values bound on more than one buffer: reading those by
-    /// tensor is ambiguous, so they are read by buffer instead.
-    shared_outputs: HashSet<NodeIndex>,
     staged: HashMap<String, TypedBuffer>,
-    dirty: HashSet<String>,
     searched: bool,
+    /// The memory budget the search ran under; a code object carries it.
+    memory_budget_bytes: usize,
     /// Current concrete value of every symbolic dim, seeded from the exported
     /// hints and updated from real input shapes as they are bound.
     dims: DynMap,
     bounds: SymbolBounds,
-}
-
-/// Solve a boundary extent `a * symbol + b = value` exactly. Never bind
-/// every symbol to the whole extent: e.g. the size of `3*s` is not `s`.
-fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> {
-    use luminal::shape::Term;
-    let mut symbols = expr.to_symbols();
-    symbols.sort();
-    symbols.dedup();
-    if symbols.is_empty() {
-        ensure!(
-            expr.to_usize() == Some(value),
-            "input extent {value} does not match {expr:?}"
-        );
-        return Ok(None);
-    }
-    ensure!(
-        symbols.len() == 1,
-        "cannot bind multivariate input extent {expr:?}"
-    );
-    let mut stack: Vec<(i128, i128)> = Vec::new();
-    for term in expr.terms.read().iter() {
-        match term {
-            Term::Num(n) => stack.push((0, i128::from(*n))),
-            Term::Var(_) => stack.push((1, 0)),
-            op => {
-                let (a, b) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
-                let (c, d) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
-                let pair = match op {
-                    Term::Add => a.checked_add(c).zip(b.checked_add(d)),
-                    Term::Sub => a.checked_sub(c).zip(b.checked_sub(d)),
-                    Term::Mul if c == 0 => a.checked_mul(d).zip(b.checked_mul(d)),
-                    Term::Mul if a == 0 => c.checked_mul(b).zip(d.checked_mul(b)),
-                    Term::Div if c == 0 && d != 0 && a % d == 0 && b % d == 0 => {
-                        Some((a / d, b / d))
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| {
-                    anyhow!("input extent {expr:?} is not a supported affine dimension")
-                })?;
-                stack.push(pair);
-            }
-        }
-    }
-    let (scale, offset) = stack.pop().ok_or_else(|| anyhow!("empty extent"))?;
-    let numerator = value as i128 - offset;
-    ensure!(
-        scale > 0 && numerator >= 0 && numerator % scale == 0,
-        "input extent {value} violates {expr:?}"
-    );
-    let root = usize::try_from(numerator / scale)?;
-    Ok(Some((symbols[0], root)))
+    /// The e-graph search explored, when `search(keep_egraph=True)` kept
+    /// it for `render_egraph`.
+    egraph: Option<egraph_serialize::EGraph>,
 }
 
 /// Resolve a symbolic recorder shape to concrete extents. Literals and
@@ -220,24 +90,6 @@ fn resolve_shape(shape: &[IntExpr], dims: &DynMap) -> Vec<usize> {
 
 #[pymethods]
 impl CompiledGraph {
-    /// A new binding of the selected program, with no native compilation.
-    fn fork(&self) -> PyResult<Self> {
-        if !self.searched {
-            return Err(PyRuntimeError::new_err("search before fork"));
-        }
-        Ok(Self {
-            translation: self.translation.clone(),
-            runtime: self.runtime.fork().map_err(to_py)?,
-            output_buffers: self.output_buffers.clone(),
-            shared_outputs: self.shared_outputs.clone(),
-            staged: HashMap::new(),
-            dirty: HashSet::new(),
-            dims: self.dims.clone(),
-            bounds: self.bounds.clone(),
-            searched: true,
-        })
-    }
-
     #[getter]
     fn input_names(&self) -> Vec<String> {
         self.translation
@@ -302,15 +154,6 @@ impl CompiledGraph {
     }
 
     #[getter]
-    fn output_shapes(&self) -> Vec<Vec<usize>> {
-        self.translation
-            .outputs
-            .iter()
-            .map(|output| resolve_shape(&output.shape, &self.dims))
-            .collect()
-    }
-
-    #[getter]
     fn output_mutations(&self) -> Vec<Option<String>> {
         self.translation
             .outputs
@@ -371,7 +214,47 @@ impl CompiledGraph {
         }
         let buffer = typed_buffer(dtype, bytes).map_err(to_py)?;
         self.staged.insert(name.to_string(), buffer);
-        self.dirty.insert(name.to_string());
+        Ok(())
+    }
+
+    /// The program's arguments, in call order: `(kind, graph name, read,
+    /// symbol)`. A call passes one value per row. `read` says whether the
+    /// program reads the argument, and `symbol` is the dimension an integer
+    /// argument defines.
+    #[getter]
+    fn input_slots(&self) -> Vec<(String, String, bool, Option<String>)> {
+        self.translation.boundary.input_rows()
+    }
+
+    /// The messages of the runtime checks the program carries.
+    #[getter]
+    fn runtime_assertions(&self) -> Vec<String> {
+        self.translation
+            .boundary
+            .checks
+            .iter()
+            .map(|check| check.message.clone())
+            .collect()
+    }
+
+    /// The program's output leaves, in order: `(kind, source, index)`.
+    /// `source` is `"program"` (index: the output row), `"input"` (index:
+    /// the argument slot), `"expression"` or `"literal"`.
+    #[getter]
+    fn output_slots(&self) -> Vec<(String, String, Option<usize>)> {
+        self.translation.boundary.output_rows()
+    }
+
+    /// Bind one integer argument by value. An argument that is a symbol
+    /// defines that symbol for the call; before `search` the value is the
+    /// profiling value, afterward it is the execution value.
+    fn bind_int(&mut self, name: &str, value: i64) -> PyResult<()> {
+        if let Some((symbol, value)) = self.translation.int_binding(name, value).map_err(to_py)? {
+            self.dims.insert(symbol, value);
+            if self.searched {
+                self.runtime.set_dim(symbol, value);
+            }
+        }
         Ok(())
     }
 
@@ -412,95 +295,25 @@ impl CompiledGraph {
             .collect()
     }
 
+    /// Each dimension's declared range by symbol name, in name order:
+    /// `(min, max)`, with `max` `None` when torch gave no upper bound.
     #[getter]
-    fn dim_bounds(&self) -> HashMap<String, (usize, usize)> {
-        self.translation
-            .symbols
-            .iter()
-            .map(|(name, symbol)| {
-                let range = self
-                    .bounds
-                    .get(symbol)
-                    .expect("translated dimension bounds");
-                (name.clone(), (range.min(), range.max()))
-            })
-            .collect()
-    }
-
-    /// The selected reference program and its declared dimension bounds.
-    fn serialize_compiled(&self) -> PyResult<Vec<u8>> {
-        if !self.searched {
-            return Err(PyRuntimeError::new_err(
-                "search() must run before serialization",
-            ));
-        }
-        let inputs: Vec<_> = self
-            .translation
-            .inputs
-            .iter()
-            .map(|input| input.tensor)
-            .collect();
-        self.runtime
-            .serialize_compiled(&inputs, &self.output_buffers)
-            .map_err(to_py)
-    }
-
-    /// Install leader-selected plans without running search on this rank.
-    #[pyo3(signature = (artifact, *, memory_budget_bytes = None))]
-    fn load_compiled(
-        &mut self,
-        artifact: &[u8],
-        memory_budget_bytes: Option<usize>,
-    ) -> PyResult<()> {
-        if self.searched {
-            return Err(PyRuntimeError::new_err("compiled plan already installed"));
-        }
-        let inputs: Vec<_> = self
-            .translation
-            .inputs
-            .iter()
-            .map(|input| input.tensor)
-            .collect();
-        let outputs: Vec<_> = self
-            .translation
-            .outputs
-            .iter()
-            .map(|output| output.tensor)
-            .collect();
-        for (&symbol, &value) in &self.dims {
-            self.runtime.set_dim(symbol, value);
-        }
-        self.output_buffers = self
-            .runtime
-            .deserialize_compiled(
-                artifact,
-                &inputs,
-                &outputs,
-                memory_budget_bytes
-                    .unwrap_or(luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES),
-            )
-            .map_err(to_py)?;
-        let mut by_tensor: HashMap<NodeIndex, HashSet<i64>> = HashMap::new();
-        for (output, &buffer) in self.translation.outputs.iter().zip(&self.output_buffers) {
-            by_tensor.entry(output.tensor).or_default().insert(buffer);
-        }
-        self.shared_outputs = by_tensor
-            .into_iter()
-            .filter(|(_, buffers)| buffers.len() > 1)
-            .map(|(tensor, _)| tensor)
-            .collect();
-        self.searched = true;
-        Ok(())
+    fn dim_bounds(&self) -> BTreeMap<String, (usize, Option<usize>)> {
+        luminal_pytorch_utils::declared_bounds(&self.translation, &self.bounds)
     }
 
     /// Saturate and search. Every input must be staged first.
-    #[pyo3(signature = (generations = None, *, max_intermediate_bytes = None, memory_budget_bytes = None, search_log = false))]
+    ///
+    /// Search progress is logged on `luminal.search` (`TORCH_LOGS=luminal`).
+    /// `keep_egraph` keeps the e-graph search explored, for
+    /// `render_egraph`.
+    #[pyo3(signature = (generations = None, *, max_intermediate_bytes = None, memory_budget_bytes = None, keep_egraph = false))]
     fn search(
         &mut self,
         generations: Option<usize>,
         max_intermediate_bytes: Option<usize>,
         memory_budget_bytes: Option<usize>,
-        search_log: bool,
+        keep_egraph: bool,
     ) -> PyResult<()> {
         if self.searched {
             return Err(PyRuntimeError::new_err("search() already completed"));
@@ -528,100 +341,190 @@ impl CompiledGraph {
         if let Some(bytes) = memory_budget_bytes {
             options.memory_budget_bytes = bytes;
         }
-        options.search_log = search_log;
-        let search = || -> PyResult<()> {
+        options.keep_egraph = keep_egraph;
+        self.memory_budget_bytes = options.memory_budget_bytes;
+        // A program that communicates is compiled, not searched: profiling
+        // runs candidates rank by rank, and ranks that ran different
+        // candidates, or stopped at different ones, would issue unmatched
+        // collectives. Compiling selects a plan deterministically, so every
+        // rank of a group selects the same one.
+        if !self.translation.collective_groups.is_empty() {
             self.runtime
+                .compile(&self.bounds, &self.dims)
+                .map_err(to_py)?;
+            self.searched = true;
+            return Ok(());
+        }
+        let search = || -> PyResult<Option<egraph_serialize::EGraph>> {
+            let outcome = self
+                .runtime
                 .search(&self.bounds, &self.dims, &data, &options)
                 .map_err(to_py)?;
-            Ok(())
+            Ok(outcome.egraph)
         };
-        luminal_reference::search::with_interrupt_check(
+        let egraph = luminal_reference::search::with_interrupt_check(
             || Python::attach(|py| py.check_signals().map_err(anyhow::Error::from)),
             search,
         )?;
+        self.egraph = egraph;
         self.searched = true;
         Ok(())
     }
 
-    fn execute(&mut self) -> PyResult<()> {
-        if !self.searched {
-            return Err(PyRuntimeError::new_err(
-                "search() must run before execute()",
-            ));
-        }
-        let updates: Vec<_> = self
-            .translation
-            .inputs
-            .iter()
-            .filter(|input| self.dirty.contains(&input.graph_name))
-            .map(|input| {
-                (
-                    input.tensor,
-                    self.staged.get(&input.graph_name).unwrap().clone(),
-                )
-            })
-            .collect();
-        for (tensor, buffer) in updates {
-            self.runtime.set_data(tensor, buffer);
-        }
-        self.dirty.clear();
-        luminal_reference::search::with_interrupt_check(
-            || Python::attach(|py| py.check_signals().map_err(anyhow::Error::from)),
-            || self.runtime.execute().map_err(to_py),
-        )
+    /// The HLIR graph the ATen graph was translated to, as Graphviz DOT:
+    /// the `luminal_hlir` artifact. Available as soon as the graph is
+    /// compiled, before or after `search`.
+    fn render_hlir(&self) -> PyResult<String> {
+        ToDot::to_dot(&self.translation.graph.logical).map_err(to_py)
     }
 
-    /// Raw bytes of one output, in its native storage width.
-    fn output_bytes(&self, index: usize) -> PyResult<Vec<u8>> {
-        let output = self
-            .translation
-            .outputs
-            .get(index)
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no output at {index}")))?;
-        // A value bound on two buffers has no unambiguous read by tensor:
-        // take the buffer THIS output was bound on.
-        let by_buffer = self.shared_outputs.contains(&output.tensor);
-        let buffer = self.output_buffers[index];
-        macro_rules! read {
-            ($by_tensor:ident, $by_id:ident) => {
-                if by_buffer {
-                    self.runtime.get_buffer(buffer).and_then(|b| b.$by_id())
-                } else {
-                    self.runtime.$by_tensor(output.tensor)
-                }
-            };
+    /// Whether an e-graph was kept to render: a search asked to keep it
+    /// did. A graph that communicates is compiled without one.
+    #[getter]
+    fn has_egraph(&self) -> bool {
+        self.egraph.is_some()
+    }
+
+    /// The e-graph search explored, as Graphviz DOT: the `luminal_egraph`
+    /// artifact. Only after `search(keep_egraph=True)`.
+    fn render_egraph(&self) -> PyResult<String> {
+        let egraph = self.egraph.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "no e-graph was kept: render_egraph() needs search(keep_egraph=True)",
+            )
+        })?;
+        ToDot::to_dot(&SerializedEGraph::from_compact(egraph)).map_err(to_py)
+    }
+
+    /// The LLIR graph search chose, as Graphviz DOT: the `luminal_llir`
+    /// artifact. This is the selected plan, bufferized, as the code object
+    /// carries it. Only after `search`.
+    fn render_llir(&self) -> PyResult<String> {
+        let plan = self
+            .runtime
+            .plan()
+            .filter(|_| self.searched)
+            .ok_or_else(|| PyRuntimeError::new_err("render_llir() needs search() first"))?;
+        ToDot::to_dot(plan).map_err(to_py)
+    }
+
+    /// The compiled graph as a code object's bytes: everything a call needs
+    /// and nothing the compiler needed. `leaves` is the output leaf table
+    /// the shared frontend states, as JSON.
+    ///
+    /// This is the compiler's product. The runtime
+    /// (`luminal_torch_reference_runtime`) builds every executable from
+    /// these bytes, in this process or after a save and a load.
+    fn code(&self, leaves: &str) -> PyResult<Vec<u8>> {
+        if !self.searched {
+            return Err(PyRuntimeError::new_err(
+                "search() must run before a code object exists",
+            ));
         }
-        let bytes = match output.dtype {
-            DType::F32 => as_bytes(read!(get_f32, as_f32).map_err(to_py)?),
-            DType::F64 => as_bytes(read!(get_f64, as_f64).map_err(to_py)?),
-            DType::Int => as_bytes(read!(get_i32, as_i32).map_err(to_py)?),
-            DType::I64 => as_bytes(read!(get_i64, as_i64).map_err(to_py)?),
-            DType::I8 => as_bytes(read!(get_i8, as_i8).map_err(to_py)?),
-            DType::U8 => as_bytes(read!(get_u8, as_u8).map_err(to_py)?),
-            DType::I16 => as_bytes(read!(get_i16, as_i16).map_err(to_py)?),
-            DType::Bool => read!(get_bool8, as_bool8).map_err(to_py)?.to_vec(),
-            // Narrow floats read back as their codes, in storage width.
-            DType::F16 => as_bytes(read!(get_f16, as_f16).map_err(to_py)?),
-            DType::Bf16 => as_bytes(read!(get_bf16, as_bf16).map_err(to_py)?),
-            DType::F8E4M3FN => as_bytes(read!(get_f8e4m3, as_f8e4m3).map_err(to_py)?),
-            DType::F8E5M2 => as_bytes(read!(get_f8e5m2, as_f8e5m2).map_err(to_py)?),
-            DType::F8E4M3FNUZ => as_bytes(read!(get_f8e4m3fnuz, as_f8e4m3fnuz).map_err(to_py)?),
-            DType::F8E5M2FNUZ => as_bytes(read!(get_f8e5m2fnuz, as_f8e5m2fnuz).map_err(to_py)?),
-            other => {
-                return Err(PyRuntimeError::new_err(format!(
-                    "reference backend cannot read {other:?} outputs yet"
-                )));
-            }
-        };
-        Ok(bytes)
+        self.build_code(leaves)
+            .and_then(|code| code.to_bytes())
+            .map_err(to_py)
     }
 }
 
-fn as_bytes<T>(values: &[T]) -> Vec<u8> {
-    unsafe {
-        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
-            .to_vec()
+impl CompiledGraph {
+    fn build_code(&self, leaves: &str) -> Result<runtime::Code> {
+        let translation = &self.translation;
+        let boundary = &translation.boundary;
+        let inputs: Vec<NodeIndex> = translation
+            .inputs
+            .iter()
+            .map(|input| input.tensor)
+            .collect();
+        let saved = self
+            .runtime
+            .serialize_compiled(&inputs, &self.output_buffers)?;
+        // The buffer each input is staged on is the saved plan's own.
+        let input_buffers =
+            luminal_reference::compiled_artifact::deserialize(&saved)?.input_buffers;
+
+        let inputs = translation
+            .inputs
+            .iter()
+            .zip(&input_buffers)
+            .map(|(input, buffer)| {
+                // A constant the program holds was staged at compile time;
+                // its elements go into the code object.
+                let constant = match &input.kind {
+                    InputKind::UserInput { .. } => None,
+                    InputKind::Buffer { .. } => {
+                        let staged = self.staged.get(&input.graph_name).ok_or_else(|| {
+                            anyhow!("constant {:?} was never staged", input.graph_name)
+                        })?;
+                        Some(runtime::buffers::buffer_bytes(input.dtype, staged)?.to_vec())
+                    }
+                };
+                Ok(runtime::Input {
+                    name: input.graph_name.clone(),
+                    dtype: runtime::buffers::torch_dtype(input.dtype)?,
+                    shape: input.shape.clone(),
+                    buffer: *buffer,
+                    constant,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = translation
+            .outputs
+            .iter()
+            .zip(&self.output_buffers)
+            .map(|(output, buffer)| {
+                let writes_back = output
+                    .mutation_target
+                    .as_ref()
+                    .map(|target| {
+                        boundary
+                            .argument(target)
+                            .map(|(slot, _)| slot)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "output {:?} writes back into {target:?}, which is not an \
+                                     argument",
+                                    output.graph_name
+                                )
+                            })
+                    })
+                    .transpose()?;
+                Ok(runtime::Row {
+                    name: output.graph_name.clone(),
+                    dtype: runtime::buffers::torch_dtype(output.dtype)?,
+                    shape: output.shape.clone(),
+                    buffer: *buffer,
+                    writes_back,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(runtime::Code {
+            boundary: luminal_pytorch_utils::boundary::code_boundary(translation, leaves)?,
+            inputs,
+            rows,
+            memory_budget_bytes: self.memory_budget_bytes,
+            plan: Some(serde_json::from_slice(&saved).context("nesting the saved plan")?),
+            collective_groups: translation.collective_groups.clone(),
+        })
     }
+}
+
+/// The code object of a graph that computes nothing: it forwards arguments,
+/// sizes and constants. There is no plan and no slot is read by a program.
+#[pyfunction]
+fn forwarding_code(program: &[u8], leaves: &str) -> PyResult<Vec<u8>> {
+    let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
+    runtime::Code {
+        boundary: luminal_pytorch_utils::boundary::forwarding_boundary(&parsed, leaves)
+            .map_err(to_py)?,
+        inputs: Vec::new(),
+        rows: Vec::new(),
+        memory_budget_bytes: luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
+        plan: None,
+        collective_groups: Vec::new(),
+    }
+    .to_bytes()
+    .map_err(to_py)
 }
 
 /// The reference runtime's boundary for a translated program: every
@@ -662,6 +565,32 @@ fn bind(translation: &Translation) -> Result<(ReferenceBindings, Vec<i64>)> {
         output_buffers.push(buffer);
     }
     Ok((bindings, output_buffers))
+}
+
+/// Translate and load a program handed over in process: the JSON document
+/// of a PT2 archive, without the archive.
+#[pyfunction]
+fn compile_graph(py: Python<'_>, program: &[u8]) -> PyResult<CompiledGraph> {
+    let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
+    load(py, &parsed)
+}
+
+/// The boundary of a program handed over in process, read off the program
+/// alone: `(arguments, output leaves, written tensors)`. See
+/// `CompiledGraph.input_slots` and `output_slots` for the first two rows;
+/// a written tensor is `(graph name, mutation target, returned)`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn boundary_plan(
+    program: &[u8],
+) -> PyResult<(
+    Vec<(String, String, bool, Option<String>)>,
+    Vec<(String, String, Option<usize>)>,
+    Vec<(String, Option<String>, bool)>,
+)> {
+    let parsed = luminal_pytorch_utils::parse_program(program).map_err(to_py)?;
+    let plan = luminal_pytorch_utils::boundary::plan(&parsed).map_err(to_py)?;
+    Ok((plan.input_rows(), plan.output_rows(), plan.written_rows()))
 }
 
 fn probe_cpu_gelu_behavior(
@@ -715,41 +644,29 @@ fn cpu_gelu_semantics(py: Python<'_>) -> PyResult<CpuGeluSemantics> {
     Ok(*SEMANTICS.get().unwrap_or(&semantics))
 }
 
-/// Parse, translate, and load a `.pt2` on the reference runtime.
-#[pyfunction]
-fn compile(py: Python<'_>, pt2_path: &str) -> PyResult<CompiledGraph> {
-    let parsed = luminal_pytorch_utils::parse_pt2(pt2_path)
-        .with_context(|| format!("parsing {pt2_path}"))
-        .map_err(to_py)?;
+/// Translate a parsed program and load it on the reference runtime. GELU
+/// keeps the edge semantics this process's PyTorch CPU kernels have.
+fn load(py: Python<'_>, parsed: &luminal_pytorch_utils::ParsedPT2) -> PyResult<CompiledGraph> {
     let translation =
-        translate_with_cpu_gelu_semantics(&parsed, Some(cpu_gelu_semantics(py)?)).map_err(to_py)?;
-    let bounds = luminal_pytorch_utils::symbol_bounds(&translation, &parsed).map_err(to_py)?;
+        translate_with_cpu_gelu_semantics(parsed, Some(cpu_gelu_semantics(py)?)).map_err(to_py)?;
+    let bounds = luminal_pytorch_utils::symbol_bounds(&translation, parsed).map_err(to_py)?;
     let dims: DynMap = translation.dims.iter().map(|(k, v)| (*k, *v)).collect();
     let (bindings, output_buffers) = bind(&translation)
         .context("binding the translated program's boundary")
         .map_err(to_py)?;
-    let mut buffers_of: HashMap<NodeIndex, HashSet<i64>> = HashMap::new();
-    for (output, &buffer) in translation.outputs.iter().zip(&output_buffers) {
-        buffers_of.entry(output.tensor).or_default().insert(buffer);
-    }
-    let shared_outputs = buffers_of
-        .into_iter()
-        .filter(|(_, buffers)| buffers.len() > 1)
-        .map(|(tensor, _)| tensor)
-        .collect();
     let runtime = ReferenceRuntime::load_with(&translation.graph, bindings)
         .context("loading the translated graph on the reference runtime")
         .map_err(to_py)?;
     Ok(CompiledGraph {
-        translation: std::rc::Rc::new(translation),
+        translation,
         runtime,
         output_buffers,
-        shared_outputs,
         staged: HashMap::new(),
-        dirty: HashSet::new(),
         searched: false,
+        memory_budget_bytes: luminal_reference::runtime::DEFAULT_MEMORY_BUDGET_BYTES,
         dims,
         bounds,
+        egraph: None,
     })
 }
 
@@ -763,10 +680,78 @@ fn _torch_dtype_codes() -> HashMap<&'static str, u32> {
 
 #[pymodule]
 fn _luminal(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Rust `tracing` events (search progress on `luminal::search`) go to
+    // Python `logging`, on the logger named after the target. This
+    // extension links its own `tracing`, so it installs its own
+    // subscriber; one already set is left in place.
+    luminal_pytorch_utils::logs::install();
     m.add_class::<CompiledGraph>()?;
     m.add_function(wrap_pyfunction!(_torch_dtype_codes, m)?)?;
-    m.add_function(wrap_pyfunction!(compile, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(boundary_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(forwarding_code, m)?)?;
+    // Test hooks for the shared slot readers and writers; no call path
+    // goes through them.
+    luminal_torch_slots::debug::add_to(m)?;
     Ok(())
+}
+
+/// Solve a declared extent `a * symbol + b = value` exactly, to bind an
+/// example input's shape during search. Never bind every symbol to the
+/// whole extent: the size of `3*s` is not `s`.
+///
+/// An extent that is not affine in one symbol (`s // 3`, `s * s`, `s * t`)
+/// does not determine it, and binds nothing: another argument states the
+/// symbol (a backward graph receives the size it divides as an integer), and
+/// a symbol no argument states is refused where the boundary is checked.
+fn bind_extent(expr: &IntExpr, value: usize) -> Result<Option<(Symbol, usize)>> {
+    use luminal::shape::Term;
+    let mut symbols = expr.to_symbols();
+    symbols.sort();
+    symbols.dedup();
+    if symbols.is_empty() {
+        ensure!(
+            expr.to_usize() == Some(value),
+            "input extent {value} does not match {expr:?}"
+        );
+        return Ok(None);
+    }
+    if symbols.len() != 1 {
+        return Ok(None);
+    }
+    let mut stack: Vec<(i128, i128)> = Vec::new();
+    for term in expr.terms.read().iter() {
+        match term {
+            Term::Num(n) => stack.push((0, i128::from(*n))),
+            Term::Var(_) => stack.push((1, 0)),
+            op => {
+                let (a, b) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
+                let (c, d) = stack.pop().ok_or_else(|| anyhow!("malformed extent"))?;
+                let pair = match op {
+                    Term::Add => a.checked_add(c).zip(b.checked_add(d)),
+                    Term::Sub => a.checked_sub(c).zip(b.checked_sub(d)),
+                    Term::Mul if c == 0 => a.checked_mul(d).zip(b.checked_mul(d)),
+                    Term::Mul if a == 0 => c.checked_mul(b).zip(d.checked_mul(b)),
+                    Term::Div if c == 0 && d != 0 && a % d == 0 && b % d == 0 => {
+                        Some((a / d, b / d))
+                    }
+                    _ => None,
+                };
+                let Some(pair) = pair else {
+                    return Ok(None);
+                };
+                stack.push(pair);
+            }
+        }
+    }
+    let (scale, offset) = stack.pop().ok_or_else(|| anyhow!("empty extent"))?;
+    let numerator = value as i128 - offset;
+    ensure!(
+        scale > 0 && numerator >= 0 && numerator % scale == 0,
+        "input extent {value} violates {expr:?}"
+    );
+    let root = usize::try_from(numerator / scale)?;
+    Ok(Some((symbols[0], root)))
 }
 
 #[cfg(test)]
@@ -781,7 +766,10 @@ mod dimension_tests {
         assert_eq!(bind_extent(&(3 * s - 3), 18).unwrap(), Some((symbol, 7)));
         assert_eq!(bind_extent(&(2 * s + 1), 9).unwrap(), Some((symbol, 4)));
         assert!(bind_extent(&(3 * s), 19).is_err());
-        assert!(bind_extent(&(s * s), 9).is_err());
         assert!(bind_extent(&IntExpr::from(4), 5).is_err());
+        // Not affine in one symbol: binds nothing, refuses nothing.
+        assert_eq!(bind_extent(&(s * s), 9).unwrap(), None);
+        assert_eq!(bind_extent(&(s / 3), 2).unwrap(), None);
+        assert_eq!(bind_extent(&(s * IntExpr::from('t')), 6).unwrap(), None);
     }
 }

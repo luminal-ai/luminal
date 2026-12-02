@@ -82,7 +82,11 @@ impl ToDot for crate::egglog_utils::SerializedEGraph {
         let mut enodes: Vec<_> = self.enodes.iter().collect();
         enodes.sort_by_key(|(node, _)| node.to_string());
         for (node, (_, children)) in enodes {
-            let src = node_ids[node];
+            // An e-node whose class has no class data was given no
+            // cluster above, so it has no box to draw edges from.
+            let Some(&src) = node_ids.get(node) else {
+                continue;
+            };
             for child in children {
                 // Children outside the retained snapshot (stripped classes)
                 // simply have no cluster to point at.

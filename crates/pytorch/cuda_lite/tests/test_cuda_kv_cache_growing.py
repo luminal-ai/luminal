@@ -1,7 +1,9 @@
 import pytest
 import torch
+from backend_test_utils import resetting_dynamo
 import torch._dynamo
-from luminal_cuda_lite import Compiler
+from luminal_torch_cuda_lite_compiler import Compiler
+
 from reference.tests.models.test_kv_cache_growing import NUM_DECODE_STEPS
 
 luminal_backend = Compiler()
@@ -22,14 +24,12 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
         backend_invocations.append((gm, example_inputs))
         return Compiler(**(options or {}))(gm, example_inputs)
 
-    prev_auto = torch._dynamo.config.automatic_dynamic_shapes
-    prev_cache_limit = torch._dynamo.config.cache_size_limit
-    prev_recompile_limit = torch._dynamo.config.recompile_limit
-    torch._dynamo.config.automatic_dynamic_shapes = True
-    torch._dynamo.config.cache_size_limit = 16
-    torch._dynamo.config.recompile_limit = 16
-
-    try:
+    with (
+        torch._dynamo.config.patch(
+            automatic_dynamic_shapes=True, cache_size_limit=16, recompile_limit=16
+        ),
+        resetting_dynamo(),
+    ):
         model = (
             LlamaForCausalLM(
                 LlamaConfig(
@@ -80,11 +80,6 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
             "Expected prefill/static decode/dynamic decode traces only once each, "
             f"got {len(backend_invocations)} backend invocations"
         )
-    finally:
-        torch._dynamo.config.automatic_dynamic_shapes = prev_auto
-        torch._dynamo.config.cache_size_limit = prev_cache_limit
-        torch._dynamo.config.recompile_limit = prev_recompile_limit
-        torch._dynamo.reset()
 
 
 @pytest.mark.skipif(
@@ -92,7 +87,7 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
     reason="R1 full-width 1-layer is too memory-heavy for CPU reference backend",
 )
 @pytest.mark.slow
-def test_kv_cache_growing_r1_mla(device: torch.device):
+def test_kv_cache_growing_r1_mla(device: torch.device, monkeypatch):
     """Growing-cache decode loop on DeepSeek-R1 (MLA + decoupled RoPE), 1 layer.
 
     Exercises MLA: q_lora / kv_lora low-rank projections, decoupled RoPE split
@@ -106,8 +101,7 @@ def test_kv_cache_growing_r1_mla(device: torch.device):
     """
     from transformers import AutoConfig, DeepseekV3ForCausalLM
 
-    torch._dynamo.config.cache_size_limit = NUM_DECODE_STEPS + 2
-    torch._dynamo.config.automatic_dynamic_shapes = False
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
 
     # Release any memory accumulated by previous tests in the same pytest
     # process — full-width R1 instantiation needs ~3 GB and the test runner's
@@ -130,7 +124,8 @@ def test_kv_cache_growing_r1_mla(device: torch.device):
     config.intermediate_size = 512
     config.max_position_embeddings = 128
     model = DeepseekV3ForCausalLM(config).eval().to(dtype=torch.float32, device=device)
-    compiled = torch.compile(model, backend=luminal_backend)
+    # Static: each new cache length compiles its own graph.
+    compiled = torch.compile(model, backend=luminal_backend, dynamic=False)
 
     input_ids = torch.tensor([[1, 2, 3, 4]], device=device)
 

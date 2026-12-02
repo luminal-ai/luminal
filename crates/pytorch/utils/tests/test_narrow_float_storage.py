@@ -79,7 +79,7 @@ EXACT_OPS = (
 
 @pytest.mark.parametrize("dtype", NARROW)
 @pytest.mark.parametrize("fn", EXACT_OPS)
-def test_exact_ops_on_narrow_storage_match_bitwise(stage_one_only, fn, dtype):
+def test_exact_ops_on_narrow_storage_match_bitwise(fn, dtype):
     model = Unary(fn)
     x = _values(dtype)
     compiled = torch.compile(model, backend=luminal_backend, fullgraph=True)
@@ -90,9 +90,7 @@ def test_exact_ops_on_narrow_storage_match_bitwise(stage_one_only, fn, dtype):
 @pytest.mark.parametrize(
     "target", (torch.int8, torch.int16, torch.uint8, torch.int32, torch.int64)
 )
-def test_narrow_float_to_integer_truncates_the_stored_value(
-    stage_one_only, dtype, target
-):
+def test_narrow_float_to_integer_truncates_the_stored_value(dtype, target):
     model = Unary(lambda x: x.to(target))
     finite = _values(dtype)
     finite = finite[torch.isfinite(finite) & (finite.abs() < 100)]
@@ -112,7 +110,7 @@ def test_narrow_float_to_integer_truncates_the_stored_value(
         pytest.param(torch.float64, id="float64"),
     ),
 )
-def test_abs_clears_the_sign_of_negative_zero(stage_one_only, dtype):
+def test_abs_clears_the_sign_of_negative_zero(dtype):
     """A float's magnitude clears its sign bit at every width."""
     model = Unary(torch.abs)
     x = torch.tensor([-0.0, 0.0, -1.5, float("-inf")], dtype=dtype)
@@ -155,9 +153,7 @@ ORDERING_OPS = (
 
 @pytest.mark.parametrize("dtype", NARROW)
 @pytest.mark.parametrize("fn,exact_tie_indices", ORDERING_OPS)
-def test_ordering_ops_on_narrow_storage_match_bitwise(
-    stage_one_only, fn, exact_tie_indices, dtype
-):
+def test_ordering_ops_on_narrow_storage_match_bitwise(fn, exact_tie_indices, dtype):
     """Sorting, selecting and comparing preserve values exactly. Stable and
     deterministic operations also preserve indices exactly; unstable ordering
     operations may choose any source index within an equal-value tie."""
@@ -218,7 +214,7 @@ ACCUMULATING_OPS = (
 
 @pytest.mark.parametrize("dtype", NARROW)
 @pytest.mark.parametrize("fn", ACCUMULATING_OPS)
-def test_accumulations_into_narrow_storage_round_each_step(stage_one_only, fn, dtype):
+def test_accumulations_into_narrow_storage_round_each_step(fn, dtype):
     """Each accumulation step computes in F32 and rounds to the storage
     dtype, as torch's sequential CPU kernels do."""
     model = Accumulate(fn)
@@ -231,7 +227,7 @@ def test_accumulations_into_narrow_storage_round_each_step(stage_one_only, fn, d
 
 
 @pytest.mark.parametrize("dtype", NARROW)
-def test_histc_counts_into_narrow_storage(stage_one_only, dtype):
+def test_histc_counts_into_narrow_storage(dtype):
     model = Unary(lambda x: torch.histc(x, bins=4, min=0, max=3))
     x = torch.tensor([0.0, 1.0, 1.0, 3.0, 2.0, 1.0, 0.0], dtype=dtype)
     expected = eager_or_skip_unsupported(model, x)
@@ -250,7 +246,7 @@ def test_histc_counts_into_narrow_storage(stage_one_only, dtype):
         [float("nan"), 1.0, float("nan"), 2.0],
     ),
 )
-def test_max_pool_preserves_first_ties_and_last_nan(stage_one_only, dtype, values):
+def test_max_pool_preserves_first_ties_and_last_nan(dtype, values):
     model = Unary(lambda x: torch.nn.functional.max_pool1d(x, 4, return_indices=True))
     x = torch.tensor([[values]], dtype=dtype)
     actual = torch.compile(model, backend=luminal_backend, fullgraph=True)(x)

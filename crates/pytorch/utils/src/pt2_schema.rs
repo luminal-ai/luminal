@@ -1,7 +1,8 @@
 //! PT2 serialized model JSON schema types (torch 2.10+ format).
 //!
-//! The .pt2 ZIP archive contains `{name}/models/model.json` with this structure.
-//! We only model the subset needed for graph translation.
+//! The program a frontend hands over in process is the `model.json`
+//! document of a PT2 archive, without the archive. We only model the subset
+//! needed for graph translation.
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -11,6 +12,18 @@ pub struct ExportedProgram {
     pub graph_module: GraphModule,
     #[serde(default)]
     pub range_constraints: HashMap<String, RangeConstraint>,
+    /// The process groups the program's collectives name (their
+    /// `group_name`), as the compiling process resolved each.
+    #[serde(default)]
+    pub collective_groups: HashMap<String, CollectiveGroup>,
+}
+
+/// One process group a collective runs on: its size, and this rank's index
+/// in it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CollectiveGroup {
+    pub rank: usize,
+    pub size: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +51,14 @@ pub struct Graph {
     pub tensor_values: HashMap<String, TensorMeta>,
     #[serde(default)]
     pub sym_int_values: HashMap<String, serde_json::Value>,
+    /// Symbolic bool values by name: comparisons of symbolic integers
+    /// (`x.shape[0] > 3`), each carrying its sympy expression.
+    #[serde(default)]
+    pub sym_bool_values: HashMap<String, serde_json::Value>,
+    /// Symbolic float values by name (`x.shape[0] / 2.0`), each carrying
+    /// its sympy expression.
+    #[serde(default)]
+    pub sym_float_values: HashMap<String, serde_json::Value>,
 }
 
 /// A reference to a tensor by name (used in graph inputs/outputs).
@@ -53,6 +74,10 @@ pub struct TensorRef {
     pub as_sym_float: Option<ScalarName>,
     #[serde(default)]
     pub as_sym_bool: Option<ScalarName>,
+    /// A script object passed through the graph (a DTensor program's
+    /// process group): named, never read.
+    #[serde(default)]
+    pub as_custom_obj: Option<TensorName>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,6 +108,7 @@ impl TensorRef {
                     .as_ref()
                     .map(|value| value.as_name.as_str())
             })
+            .or_else(|| self.as_custom_obj.as_ref().map(|value| value.name.as_str()))
     }
 }
 
@@ -253,7 +279,76 @@ pub struct SubGraph {
     pub graph: Graph,
 }
 
+/// Every string under a `name` or `as_name` key: the value names an
+/// argument spelling this schema does not model refers to.
+fn names_in_json<'a>(value: &'a serde_json::Value, visit: &mut dyn FnMut(&'a str)) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                match value {
+                    serde_json::Value::String(name) if key == "name" || key == "as_name" => {
+                        visit(name)
+                    }
+                    other => names_in_json(other, visit),
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                names_in_json(value, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Argument {
+    /// Call `visit` with the name of every value this argument refers to:
+    /// a tensor, a symbolic scalar, each entry of a list, and whatever a
+    /// spelling this schema does not model names.
+    pub fn for_each_value_name<'a>(&'a self, visit: &mut dyn FnMut(&'a str)) {
+        match self {
+            Argument::Tensor(arg) => visit(&arg.as_tensor.name),
+            Argument::Tensors(arg) => {
+                for tensor in &arg.as_tensors {
+                    visit(&tensor.name);
+                }
+            }
+            Argument::OptionalTensors(arg) => {
+                for entry in &arg.as_optional_tensors {
+                    if let OptionalTensorEntry::Tensor(tensor) = entry {
+                        visit(&tensor.as_tensor.name);
+                    }
+                }
+            }
+            Argument::SymInt(arg) => visit(&arg.as_sym_int.as_name),
+            Argument::SymFloat(arg) => visit(&arg.as_sym_float.as_name),
+            Argument::SymBool(arg) => visit(&arg.as_sym_bool.as_name),
+            Argument::SymInts(arg) => {
+                for entry in &arg.as_sym_ints {
+                    if let SymIntEntry::Name(name) = entry {
+                        visit(&name.as_name);
+                    }
+                }
+            }
+            Argument::Graph(arg) => {
+                for node in &arg.as_graph.graph.nodes {
+                    for input in &node.inputs {
+                        input.arg.for_each_value_name(visit);
+                    }
+                }
+            }
+            Argument::Other(value) => names_in_json(value, visit),
+            Argument::Int(_)
+            | Argument::Float(_)
+            | Argument::Complex(_)
+            | Argument::Bool(_)
+            | Argument::Ints(_)
+            | Argument::Expr(_)
+            | Argument::ScalarType(_) => {}
+        }
+    }
+
     pub fn as_tensor_name(&self) -> Option<&str> {
         match self {
             Argument::Tensor(t) => Some(&t.as_tensor.name),
@@ -425,32 +520,38 @@ impl DimSize {
     }
 }
 
-/// Signature describing which inputs are parameters vs user inputs.
+/// What each graph input and each graph output is, positionally parallel
+/// to `graph.inputs` and `graph.outputs`.
 #[derive(Debug, Deserialize)]
 pub struct Signature {
     pub input_specs: Vec<InputSpec>,
     /// Output specs — distinguish real user outputs from the extra outputs
-    /// torch.export's functionalization appends for in-place input mutations
-    /// (e.g. HF StaticCache k/v updates, cumulative_length counters).
+    /// functionalization appends for in-place input mutations (e.g. HF
+    /// StaticCache k/v updates, cumulative_length counters).
     #[serde(default)]
     pub output_specs: Vec<OutputSpec>,
 }
 
-/// An output spec — tagged enum via JSON key. Both mutation kinds are
-/// modeled; user outputs (and anything else) fall through to `Other`.
-/// `{"user_input_mutation": {"arg": {...}, "user_input_name": "cache"}}`
-/// `{"buffer_mutation": {"arg": {...}, "buffer_name": "cache"}}`
+/// An output spec, keyed by its kind:
+/// `{"user_output": {"arg": {...}}}` or
+/// `{"user_input_mutation": {"arg": {...}, "user_input_name": "cache"}}`.
+///
+/// These are the only kinds a program handed over in process has. Any other
+/// kind is refused by name when the program is read, never read as a user
+/// output: a mutation of some other kind would otherwise be returned to the
+/// caller instead of written back.
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(rename_all = "snake_case")]
 pub enum OutputSpec {
-    UserInputMutation {
-        user_input_mutation: UserInputMutation,
-    },
-    BufferMutation {
-        buffer_mutation: BufferMutation,
-    },
-    #[allow(dead_code)] // Serde catch-all for untagged enum
-    Other(serde_json::Value),
+    UserOutput(UserOutput),
+    UserInputMutation(UserInputMutation),
+}
+
+/// A leaf the caller receives. `arg` is the leaf as torch spelled it: a
+/// tensor, a symbolic scalar, or a literal (`as_none`, `as_int`, ...).
+#[derive(Debug, Deserialize)]
+pub struct UserOutput {
+    pub arg: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -458,55 +559,26 @@ pub struct UserInputMutation {
     pub user_input_name: String,
 }
 
-/// A mutated module buffer, named by its FQN — the same name the matching
-/// `InputSpec::Buffer` carries, not the buffer's graph input name.
+/// An input spec, keyed by its kind:
+/// `{"user_input": {"arg": {...}}}` or
+/// `{"tensor_constant": {"arg": {"name": ...}, "tensor_constant_name": ...}}`.
+///
+/// These are the only kinds a program handed over in process has:
+/// AOTAutograd lifts a module's parameters and buffers into user inputs, so
+/// a lifted tensor constant is the only input the program holds. Any other
+/// kind is refused by name when the program is read, never read as a user
+/// input.
 #[derive(Debug, Deserialize)]
-pub struct BufferMutation {
-    pub buffer_name: String,
-}
-
-/// An input spec — tagged enum via JSON key.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(rename_all = "snake_case")]
 pub enum InputSpec {
-    Parameter(ParameterInput),
-    Buffer(BufferInput),
-    TensorConstant(TensorConstantInput),
-    UserInput(UserInputSpec),
-    #[allow(dead_code)] // Serde catch-all for untagged enum
-    Other(serde_json::Value),
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ParameterInput {
-    pub parameter: ParameterDetail,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ParameterDetail {
-    pub arg: ParameterArg,
-    pub parameter_name: String,
+    /// Boxed: an `Argument` is several times the size of the other variant.
+    UserInput(Box<UserInputDetail>),
+    TensorConstant(TensorConstantDetail),
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ParameterArg {
     pub name: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BufferInput {
-    pub buffer: BufferDetail,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BufferDetail {
-    pub arg: ParameterArg,
-    pub buffer_name: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TensorConstantInput {
-    pub tensor_constant: TensorConstantDetail,
 }
 
 #[derive(Debug, Deserialize)]
@@ -516,23 +588,6 @@ pub struct TensorConstantDetail {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct UserInputSpec {
-    pub user_input: UserInputDetail,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct UserInputDetail {
     pub arg: Argument,
-}
-
-/// Weights configuration from model_weights_config.json.
-#[derive(Debug, Deserialize)]
-pub struct WeightsConfig {
-    pub config: HashMap<String, WeightEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WeightEntry {
-    pub path_name: String,
-    pub tensor_meta: TensorMeta,
 }

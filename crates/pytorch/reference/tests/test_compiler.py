@@ -1,9 +1,11 @@
 """Public compiler configuration reaches AOT and the native reference search."""
 
+import logging
+
 import pytest
 import torch
-from luminal_reference import Compiler
-from luminal_reference.artifact_cache import clear_artifact_cache
+from backend_test_utils import compiled_graphs
+from luminal_torch_reference_compiler import Compiler
 
 
 class Model(torch.nn.Module):
@@ -16,38 +18,47 @@ def isolated_compiler(monkeypatch):
     monkeypatch.delenv("SEARCH_LOG", raising=False)
     monkeypatch.delenv("LUMINAL_LOG", raising=False)
     torch._dynamo.reset()
-    clear_artifact_cache()
     yield
     torch._dynamo.reset()
-    clear_artifact_cache()
 
 
-@pytest.mark.parametrize("logging", [None, False, True])
-def test_compiler_logging_and_aot(logging, capfd):
-    options = {} if logging is None else {"log": logging}
-    compiler = Compiler(**options)
+@pytest.mark.parametrize("logged", [False, True])
+def test_search_progress_is_logged_under_luminal(logged, capfd, caplog):
+    """The search streams its progress as records on ``luminal.search``,
+    which ``TORCH_LOGS=luminal`` switches on: the baseline, then a summary.
+    Switched off, nothing of it is formatted or printed."""
+    if logged:
+        caplog.set_level(logging.INFO, logger="luminal")
+    graphs = compiled_graphs(caplog)
     model = Model().eval()
     x = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
-    compiled = torch.compile(model, backend=compiler, fullgraph=True)
+    compiled = torch.compile(model, backend=Compiler(), fullgraph=True)
     with torch.no_grad():
         torch.testing.assert_close(compiled(x), model(x))
-    assert compiler.graphs
-    assert compiler.regions
-    assert ("Start" in capfd.readouterr().err) is (logging is True)
+    assert graphs
+    assert graphs[0]["ops"]
+
+    search = [r.getMessage() for r in caplog.records if r.name == "luminal.search"]
+    if logged:
+        assert search[0].startswith("baseline "), search
+        assert search[-1].startswith("finished: "), search
+    else:
+        assert search == []
+        assert "baseline" not in capfd.readouterr().err
 
 
 def test_only_compiler_is_public():
-    import luminal_reference
+    import luminal_torch_reference_compiler
 
-    assert luminal_reference.__all__ == ["Compiler"]
-    assert not callable(luminal_reference)
+    assert luminal_torch_reference_compiler.__all__ == ["Compiler"]
+    assert not callable(luminal_torch_reference_compiler)
     for removed in (
         "compile_model",
         "compile",
         "register_backend",
         "ReferenceAOTBackend",
     ):
-        assert not hasattr(luminal_reference, removed)
+        assert not hasattr(luminal_torch_reference_compiler, removed)
 
 
 def test_compiler_memory_budget_reaches_search():

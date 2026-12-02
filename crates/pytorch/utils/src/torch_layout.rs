@@ -126,6 +126,7 @@ mod tests {
             },
         );
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: crate::pt2_schema::Graph {
                     inputs: vec![tensor_ref("a")],
@@ -137,6 +138,8 @@ mod tests {
                     )],
                     tensor_values,
                     sym_int_values: HashMap::new(),
+                    sym_bool_values: HashMap::new(),
+                    sym_float_values: HashMap::new(),
                 },
                 signature: Signature {
                     input_specs: Vec::new(),
@@ -145,13 +148,7 @@ mod tests {
             },
             range_constraints: HashMap::new(),
         };
-        let parsed = crate::pt2_parser::ParsedPT2 {
-            program,
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: "test".to_string(),
-            pt2_path: String::new(),
-        };
+        let parsed = crate::pt2_parser::ParsedPT2 { program };
         let err = match crate::translate::translate(&parsed) {
             Ok(_) => panic!("a sparse tensor must refuse"),
             Err(err) => err.to_string(),

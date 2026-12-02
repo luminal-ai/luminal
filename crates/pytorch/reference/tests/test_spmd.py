@@ -1,14 +1,37 @@
-"""Real two-rank DTensor training through ReferenceRuntime and Gloo."""
+"""Real two-rank DTensor training through the reference backend and Gloo.
 
+A DTensor program's AOT graphs are local computation with PyTorch's
+functional collectives between: the reference backend compiles both into the
+program, which runs the collectives on the DTensor mesh's process group. What
+compiled is read off the compile's log records, in the worker process
+(``collect``).
+"""
+
+import logging
 import time
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from luminal_reference import Compiler
+from luminal_torch_reference_compiler import Compiler
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+
+def collect() -> list[dict]:
+    """The facts of every graph compiled from here on in this process."""
+    graphs: list[dict] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            if (graph := getattr(record, "luminal_graph", None)) is not None:
+                graphs.append(graph)
+
+    logger = logging.getLogger("luminal_torch_common")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(Collect())
+    return graphs
 
 
 def _worker(rank, rendezvous):
@@ -21,6 +44,7 @@ def _worker(rank, rendezvous):
         timeout=timedelta(seconds=120),
     )
     try:
+        graphs = collect()
         mesh = init_device_mesh("cpu", (2,))
         torch.manual_seed(83)
         full_weight = torch.randn(4, 3)
@@ -34,16 +58,17 @@ def _worker(rank, rendezvous):
         optimizers = [
             torch.optim.SGD([w], lr=0.01) for w in (weight, eager_weight, dense_weight)
         ]
-        backend = Compiler()
 
         def model(x, w):
             # Contracting shards produce Partial(sum); DTensor inserts the
-            # reduction when requesting a replicated output.
+            # reduction when a replicated output is requested.
             first = (x @ w).redistribute(placements=[Replicate()]).to_local()
             second = (x @ (w * 0.5)).redistribute(placements=[Replicate()]).to_local()
             return first.square() + second
 
-        compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
+        compiled = torch.compile(
+            model, backend=Compiler(), fullgraph=True, dynamic=False
+        )
         for _ in range(2):
             full_x = torch.randn(2, 4)
             x = distribute_tensor(full_x.clone(), mesh, [Shard(1)]).requires_grad_()
@@ -70,35 +95,19 @@ def _worker(rank, rendezvous):
                 optimizer.zero_grad()
             torch.testing.assert_close(weight.full_tensor(), dense_weight)
 
-        assert (backend.leader_compilations > 0) == (rank == 0)
-        assert {r.phase for r in backend.regions} == {"forward", "backward"}
-        assert all(r.executions >= 2 for r in backend.regions)
-        forward_shapes = {
-            shape
-            for r in backend.regions
-            if r.phase == "forward"
-            for shape in r.input_shapes
-        }
-        assert (2, 2) in forward_shapes and (2, 3) in forward_shapes
-        assert (2, 4) not in forward_shapes and (4, 3) not in forward_shapes
-        assert any("all_reduce" in op for g in backend.graphs for op in g.collectives)
-        assert any("wait_tensor" in op for g in backend.graphs for op in g.collectives)
-        assert (
-            sum(
-                "all_reduce" in op
-                for g in backend.graphs
-                if g.phase == "forward"
-                for op in g.collectives
-            )
-            == 2
-        )
-        dynamic_backend = Compiler()
+        # The forward's two reductions are part of its compiled program.
+        assert {g["phase"] for g in graphs} == {"forward", "backward"}, graphs
+        forward = [op for g in graphs if g["phase"] == "forward" for op in g["ops"]]
+        assert sum("all_reduce" in op for op in forward) == 2, forward
+
+        # A dynamic batch: one compile serves every batch size.
+        graphs.clear()
 
         def dynamic_model(x, w):
             return (x @ w).redistribute(placements=[Replicate()]).to_local()
 
         dynamic_compiled = torch.compile(
-            dynamic_model, backend=dynamic_backend, fullgraph=True, dynamic=True
+            dynamic_model, backend=Compiler(), fullgraph=True, dynamic=True
         )
         with torch.no_grad():
             for batch in (5, 7, 9):
@@ -107,11 +116,8 @@ def _worker(rank, rendezvous):
                 torch.testing.assert_close(
                     dynamic_compiled(sharded, weight), dense_input @ dense_weight
                 )
-        assert len(dynamic_backend.graphs) == 1
-        assert len(dynamic_backend.regions) == 1
-        assert dynamic_backend.regions[0].targets == ("aten.mm.default",)
-        assert dynamic_backend.leader_compilations == (1 if rank == 0 else 0)
-        assert all(region.executions == 3 for region in dynamic_backend.regions)
+        assert [g["phase"] for g in graphs] == ["inference"], graphs
+        assert any("all_reduce" in op for op in graphs[0]["ops"]), graphs
     finally:
         dist.destroy_process_group()
 

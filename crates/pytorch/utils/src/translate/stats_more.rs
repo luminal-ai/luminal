@@ -1429,6 +1429,7 @@ mod tests {
 
     fn tensor_ref(name: &str) -> TensorRef {
         TensorRef {
+            as_custom_obj: None,
             as_tensor: Some(TensorName {
                 name: name.to_string(),
             }),
@@ -1530,6 +1531,7 @@ mod tests {
             );
         }
         let program = ExportedProgram {
+            collective_groups: Default::default(),
             graph_module: GraphModule {
                 graph: Graph {
                     inputs: inputs.iter().map(|name| tensor_ref(name)).collect(),
@@ -1537,6 +1539,8 @@ mod tests {
                     nodes,
                     tensor_values,
                     sym_int_values: HashMap::new(),
+                    sym_bool_values: HashMap::new(),
+                    sym_float_values: HashMap::new(),
                 },
                 signature: Signature {
                     input_specs: Vec::new(),
@@ -1545,13 +1549,7 @@ mod tests {
             },
             range_constraints: HashMap::new(),
         };
-        let parsed = ParsedPT2 {
-            program,
-            constants_config: None,
-            weights_config: None,
-            archive_prefix: "test".to_string(),
-            pt2_path: String::new(),
-        };
+        let parsed = ParsedPT2 { program };
         crate::translate::translate(&parsed).is_ok()
     }
 

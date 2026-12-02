@@ -1,16 +1,15 @@
 """Translator batch 6: attention (SDPA) and upsample / resize."""
 
-import luminal_reference
+import luminal_torch_reference_compiler
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from luminal_reference.backend import _compile_local_graph
 
 
 def _check(model: nn.Module, *inputs: torch.Tensor, atol: float = 1e-4) -> None:
     torch.manual_seed(0)
     eager = model(*inputs)
-    compiled = torch.compile(model, backend=luminal_reference.Compiler())
+    compiled = torch.compile(model, backend=luminal_torch_reference_compiler.Compiler())
     out = compiled(*inputs)
     assert out.shape == eager.shape, f"{out.shape} != {eager.shape}"
     assert torch.allclose(out.to(torch.float32), eager.to(torch.float32), atol=atol), (
@@ -83,34 +82,25 @@ def test_sdpa_gqa() -> None:
     )
 
 
-def test_sdpa_tensor_scale_stays_runtime_bound() -> None:
+def test_sdpa_tensor_scale_stays_runtime_bound(monkeypatch) -> None:
+    """A scale read out of a tensor (`scale.item()`) is a value of each
+    call, not a constant of the compile."""
+    monkeypatch.setattr(torch._dynamo.config, "capture_scalar_outputs", True)
     torch.manual_seed(0)
-    q = torch.randn(2, 5, 8)
-    k = torch.randn(2, 5, 8)
-    v = torch.randn(2, 5, 8)
-    graph = torch.fx.Graph()
-    q_node = graph.placeholder("q")
-    k_node = graph.placeholder("k")
-    v_node = graph.placeholder("v")
-    scale_node = graph.placeholder("scale")
-    scale_item = graph.call_function(torch.ops.aten.item.default, (scale_node,))
-    attention = graph.call_function(
-        torch.ops.aten.scaled_dot_product_attention.default,
-        (q_node, k_node, v_node),
-        {"scale": scale_item},
-    )
-    graph.output((attention,))
-    module = torch.fx.GraphModule({}, graph)
-    compiled = _compile_local_graph(module, (q, k, v, torch.tensor(0.125)))
+    q, k, v = (torch.randn(2, 5, 8) for _ in range(3))
 
+    def attend(q, k, v, scale):
+        return F.scaled_dot_product_attention(q, k, v, scale=scale.item())
+
+    compiled = torch.compile(
+        attend, backend=luminal_torch_reference_compiler.Compiler(), fullgraph=True
+    )
     outputs = []
     for value in (0.125, 0.75):
         scale = torch.tensor(value)
-        (actual,) = compiled(q, k, v, scale)
-        expected = F.scaled_dot_product_attention(q, k, v, scale=scale.item())
-        torch.testing.assert_close(actual, expected)
+        actual = compiled(q, k, v, scale)
+        torch.testing.assert_close(actual, attend(q, k, v, scale))
         outputs.append(actual)
-
     assert not torch.equal(outputs[0], outputs[1])
 
 

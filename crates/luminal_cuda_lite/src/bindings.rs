@@ -187,8 +187,11 @@ impl BoundaryLayout {
     /// Prove that literal strided boundary coordinates never overlap. Sorting
     /// by stride makes the sufficient nested-span test independent of axis
     /// order, so transposed contiguous layouts are certified too. Symbolic
-    /// cases remain unproven rather than being guessed.
-    fn is_provably_injective(&self, dims: &[IntExpr]) -> bool {
+    /// strides are compared under the graph's facts (a stride torch spells
+    /// `7 * max(1, u)` is the dense `7 * u` once `u >= 1` is a fact);
+    /// symbolic cases they do not decide remain unproven rather than being
+    /// guessed.
+    fn is_provably_injective(&self, dims: &[IntExpr], facts: &luminal::shape::DimFacts) -> bool {
         let Self::Strided { strides } = self else {
             return false;
         };
@@ -207,7 +210,9 @@ impl BoundaryLayout {
         while !remaining.is_empty() {
             let Some(position) = remaining.iter().position(|&axis| {
                 strides[axis] == dense_span
-                    || strides[axis].simplify().egglog_equal(dense_span.simplify())
+                    || strides[axis]
+                        .simplify()
+                        .egglog_equal_under(dense_span.simplify(), facts)
             }) else {
                 break;
             };
@@ -816,7 +821,7 @@ impl CudaBindings {
             }
             if bound
                 .layout
-                .is_provably_injective(graph.value_dims(bound.value))
+                .is_provably_injective(graph.value_dims(bound.value), graph.facts())
             {
                 prefix.push_str(&format!(
                     "(set (injectivity-of {stem}_layout_tensor) (Injective))\n"

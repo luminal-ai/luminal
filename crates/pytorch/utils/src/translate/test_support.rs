@@ -21,6 +21,7 @@ pub(crate) const BFLOAT16: u32 = 13;
 
 pub(crate) fn tensor_ref(name: &str) -> TensorRef {
     TensorRef {
+        as_custom_obj: None,
         as_tensor: Some(TensorName {
             name: name.to_string(),
         }),
@@ -149,6 +150,7 @@ pub(crate) fn parsed_nodes(
         );
     }
     let program = ExportedProgram {
+        collective_groups: Default::default(),
         graph_module: GraphModule {
             graph: Graph {
                 inputs: inputs.iter().map(|name| tensor_ref(name)).collect(),
@@ -156,6 +158,8 @@ pub(crate) fn parsed_nodes(
                 nodes,
                 tensor_values,
                 sym_int_values: HashMap::new(),
+                sym_bool_values: HashMap::new(),
+                sym_float_values: HashMap::new(),
             },
             signature: Signature {
                 input_specs: Vec::new(),
@@ -164,11 +168,5 @@ pub(crate) fn parsed_nodes(
         },
         range_constraints: HashMap::new(),
     };
-    ParsedPT2 {
-        program,
-        constants_config: None,
-        weights_config: None,
-        archive_prefix: "test".to_string(),
-        pt2_path: String::new(),
-    }
+    ParsedPT2 { program }
 }
