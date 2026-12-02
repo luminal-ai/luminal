@@ -1708,15 +1708,13 @@ mod tests {
     }
 
     /// WHETHER A KERNEL WRITES THAT LAYOUT IS THE SEARCH'S QUESTION, and
-    /// today none writes a left-major destination: the answer is a search
-    /// that plans nothing and names the output and the layout it is bound
-    /// at, which is the text `search()` hands Python unchanged.
+    /// the kernels write a column-major destination: the search plans the
+    /// writeback at the layout the input is bound at.
     #[test]
-    fn a_writeback_the_kernels_cannot_write_is_named_by_the_search() {
+    fn a_writeback_into_a_column_major_input_is_planned() {
         let mut cx = Graph::new();
         let x = cx.named_tensor("x", vec![2usize, 3usize], DType::F32);
         let out = x + 1.;
-        let out_value = out.id.index();
         let shape = vec![IntExpr::from(2i64), IntExpr::from(3i64)];
         let translation = Translation {
             graph: cx,
@@ -1751,12 +1749,9 @@ mod tests {
             declared(BoundaryLayout::ColumnMajor, "column_major", &[]),
         )]
         .into();
-        let err = compiled_with(translation, &layouts)
+        compiled_with(translation, &layouts)
             .run_search(Some(1), None, None, None, false)
-            .expect_err("no kernel writes a left-major destination");
-        let text = format!("{err:#}");
-        assert!(text.contains(&format!("v{out_value}")), "{text}");
-        assert!(text.contains("ColumnMajor"), "{text}");
+            .expect("a column-major writeback is planned");
     }
 
     /// A SYMBOLIC STRIDE reaches the binding as the program's own dim: a
