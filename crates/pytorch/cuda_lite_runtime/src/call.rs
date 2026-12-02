@@ -118,6 +118,20 @@ pub fn span_bytes(info: &TensorInfo) -> usize {
     (1 + last) as usize * info.dtype.element_size()
 }
 
+/// Whether two element-stride lists lay `shape` out identically: every
+/// index of the shape is at the same offset under both. An axis of extent 1
+/// has the one index 0, so its stride never contributes; a tensor with no
+/// elements has no index at all. Every other axis must agree.
+pub fn same_layout(shape: &[i64], left: &[i64], right: &[i64]) -> bool {
+    left.len() == shape.len()
+        && right.len() == shape.len()
+        && (shape.contains(&0)
+            || shape
+                .iter()
+                .zip(left.iter().zip(right))
+                .all(|(&size, (a, b))| size == 1 || a == b))
+}
+
 /// Two bound tensors whose device storage overlaps are refused when either
 /// one is written through.
 ///
@@ -190,6 +204,18 @@ mod tests {
             },
             storage_offset: 0,
         }
+    }
+
+    /// Strides that differ only where they address nothing are one layout:
+    /// on an axis of extent 1, or anywhere in a tensor with no elements.
+    #[test]
+    fn strides_that_address_nothing_do_not_distinguish_layouts() {
+        assert!(same_layout(&[1, 0, 3], &[0, 3, 1], &[3, 3, 1]));
+        assert!(same_layout(&[0, 2], &[1, 0], &[2, 1]));
+        assert!(same_layout(&[1, 4], &[4, 1], &[7, 1]));
+        assert!(!same_layout(&[2, 3], &[1, 2], &[3, 1]));
+        assert!(!same_layout(&[1, 4], &[4, 2], &[4, 1]));
+        assert!(!same_layout(&[2], &[1, 1], &[1]));
     }
 
     /// Two views of one storage that do not overlap are bound apart, each

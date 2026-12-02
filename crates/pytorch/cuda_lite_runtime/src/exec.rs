@@ -359,7 +359,7 @@ mod device {
                     .strides_at(dims)
                     .with_context(|| format!("output {:?}", row.name))
                     .map_err(to_py)?;
-                if elected != strides {
+                if !call::same_layout(&shape, &elected, &strides) {
                     return Err(PyRuntimeError::new_err(format!(
                         "luminal_torch_cuda_lite_runtime: output {:?} is elected at element \
                          strides {elected:?}, and eager's are {strides:?}. This backend returns \
