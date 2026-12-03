@@ -89,25 +89,7 @@ impl ToDps for CastDps {
 
 impl LayoutIrOp for CastDps {}
 
-/// The CUDA lowering, colocated with its op. The conversion is driven
-/// by the buffer dtypes the plan annotated — the op carries no dtype
-/// field of its own.
-impl KernelOp for CastDps {
-    fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
-        // Only this conversion produces E4M3FN bytes. Keep FP8 out of
-        // cuda_type so generic arithmetic cannot interpret it as U8.
-        if ctx.operand_dtypes[0] == PlanDtype::F32 && ctx.dest_dtypes[0] == PlanDtype::F8E4M3FN {
-            let mut kernels = elementwise(
-                ctx,
-                "encode_e4m3fn(a[i])",
-                &["a"],
-                "const float* a",
-                "unsigned char",
-            )?;
-            // Reference cast contract: signed zero and NaN, round to nearest
-            // even, saturating overflow. Power-of-two scaling is exact for
-            // the normal range and cannot overflow for the subnormal branch.
-            const ENCODE: &str = r#"__device__ unsigned char encode_e4m3fn(float x) {
+const ENCODE_E4M3FN: &str = r#"__device__ unsigned char encode_e4m3fn(float x) {
     const unsigned sign = (__float_as_uint(x) >> 24) & 128u;
     if (isnan(x)) return sign | 127u;
     const float a = fabsf(x);
@@ -121,8 +103,69 @@ impl KernelOp for CastDps {
     return sign | ((unsigned)((e + 6) * 8 - 8) + __float2uint_rn(fraction * 16.0f));
 }
 "#;
+
+const ENCODE_E5M2: &str = r#"__device__ unsigned char encode_e5m2(float x) {
+    const unsigned sign = (__float_as_uint(x) >> 24) & 128u;
+    if (isnan(x)) return sign | 0x7eu;
+    const float a = fabsf(x);
+    // The tie above 57344 rounds up into the IEEE infinity code.
+    if (a >= 61440.0f) return sign | 0x7cu;
+    // Subnormals have spacing 2^-16. Rounding to 4 enters the normals.
+    if (a < 0x1p-14f) return sign | __float2uint_rn(a * 0x1p16f);
+    int e;
+    const float fraction = frexpf(a, &e);
+    // e - 1 is the unbiased exponent. A rounded significand of 8 carries.
+    return sign | ((unsigned)((e + 14) * 4 - 4) + __float2uint_rn(fraction * 8.0f));
+}
+"#;
+
+// Capture the sign from the source code before a CUDA conversion can
+// canonicalize a NaN. All other values widen exactly.
+const WIDEN_F16: &str = r#"__device__ float widen_f16(__half x) {
+    const unsigned bits = __half_as_ushort(x);
+    if ((bits & 0x7fffu) > 0x7c00u)
+        return __uint_as_float(((bits & 0x8000u) << 16) | 0x7fc00000u);
+    return __half2float(x);
+}
+"#;
+
+const WIDEN_BF16: &str = r#"__device__ float widen_bf16(__nv_bfloat16 x) {
+    const unsigned bits = __bfloat16_as_ushort(x);
+    if ((bits & 0x7fffu) > 0x7f80u)
+        return __uint_as_float(((bits & 0x8000u) << 16) | 0x7fc00000u);
+    return __bfloat162float(x);
+}
+"#;
+
+/// The CUDA lowering, colocated with its op. The conversion is driven
+/// by the buffer dtypes the plan annotated — the op carries no dtype
+/// field of its own.
+impl KernelOp for CastDps {
+    fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
+        // FP8 is byte storage here, outside the generic arithmetic type map.
+        let encoder = match ctx.dest_dtypes[0] {
+            PlanDtype::F8E4M3FN => Some(("encode_e4m3fn", ENCODE_E4M3FN)),
+            PlanDtype::F8E5M2 => Some(("encode_e5m2", ENCODE_E5M2)),
+            _ => None,
+        };
+        let source = match ctx.operand_dtypes[0] {
+            PlanDtype::F32 => Some(("a[i]", "")),
+            PlanDtype::F16 => Some(("widen_f16(a[i])", WIDEN_F16)),
+            PlanDtype::Bf16 => Some(("widen_bf16(a[i])", WIDEN_BF16)),
+            _ => None,
+        };
+        if let (Some((encode, encoder)), Some((read, widen))) = (encoder, source) {
+            let from = cuda_type(ctx.operand_dtypes[0])?;
+            let mut kernels = elementwise(
+                ctx,
+                &format!("{encode}({read})"),
+                &["a"],
+                &format!("const {from}* a"),
+                "unsigned char",
+            )?;
+            let helpers = format!("{widen}{encoder}");
             for kernel in &mut kernels {
-                kernel.source.insert_str(0, ENCODE);
+                kernel.source.insert_str(0, &helpers);
             }
             return Ok(kernels);
         }
