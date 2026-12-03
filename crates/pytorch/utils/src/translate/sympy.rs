@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::pt2_parser::SymDimMap;
 use crate::pt2_schema::RangeConstraint;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ExprBounds {
     pub(super) min: Option<i64>,
     pub(super) max: Option<i64>,
@@ -574,14 +574,71 @@ fn add_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
     }
 }
 
-fn mul_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
-    if lhs.min.unwrap_or(i64::MIN) >= 0 && rhs.min.unwrap_or(i64::MIN) >= 0 {
-        return ExprBounds {
-            min: checked_mul_opt(lhs.min, rhs.min),
-            max: checked_mul_opt(lhs.max, rhs.max),
-        };
+/// One end of an interval, which may be unbounded. Ends order as
+/// `NegInf < Finite(_) < PosInf`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    NegInf,
+    Finite(i64),
+    PosInf,
+}
+
+impl End {
+    fn lower(bounds: ExprBounds) -> Self {
+        bounds.min.map_or(End::NegInf, End::Finite)
     }
-    ExprBounds::default()
+
+    fn upper(bounds: ExprBounds) -> Self {
+        bounds.max.map_or(End::PosInf, End::Finite)
+    }
+
+    fn finite(self) -> Option<i64> {
+        match self {
+            End::Finite(value) => Some(value),
+            End::NegInf | End::PosInf => None,
+        }
+    }
+
+    fn signum(self) -> i64 {
+        match self {
+            End::NegInf => -1,
+            End::Finite(value) => value.signum(),
+            End::PosInf => 1,
+        }
+    }
+
+    /// The product of two ends. Every value an expression takes is finite,
+    /// so a zero end bounds its product by zero however large the other
+    /// operand grows (`0 · ∞ = 0`). A finite product past `i64` widens to
+    /// the infinity of its sign.
+    fn mul(self, other: Self) -> Self {
+        if let (End::Finite(lhs), End::Finite(rhs)) = (self, other)
+            && let Some(product) = lhs.checked_mul(rhs)
+        {
+            return End::Finite(product);
+        }
+        match self.signum() * other.signum() {
+            0 => End::Finite(0),
+            sign if sign > 0 => End::PosInf,
+            _ => End::NegInf,
+        }
+    }
+}
+
+/// `a * b` over intervals: multiplication is monotone in each operand once
+/// the other's sign is fixed, so the product ranges between the least and
+/// greatest products of the operands' ends.
+fn mul_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
+    let corners = [
+        End::lower(lhs).mul(End::lower(rhs)),
+        End::lower(lhs).mul(End::upper(rhs)),
+        End::upper(lhs).mul(End::lower(rhs)),
+        End::upper(lhs).mul(End::upper(rhs)),
+    ];
+    ExprBounds {
+        min: corners.iter().min().and_then(|end| end.finite()),
+        max: corners.iter().max().and_then(|end| end.finite()),
+    }
 }
 
 fn sub_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
@@ -591,16 +648,58 @@ fn sub_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
     }
 }
 
+/// The recorder's `a / b`, which truncates toward zero, over a positive
+/// divisor. The quotient grows with the dividend. A larger divisor moves it
+/// toward zero: a nonnegative dividend's quotient falls (to zero, if the
+/// divisor is unbounded) and a negative dividend's rises. Each end of the
+/// quotient is therefore the matching end of the dividend over whichever
+/// end of the divisor pushes it furthest from zero, or toward zero.
 fn div_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
-    let (Some(rhs_min), Some(rhs_max)) = (rhs.min, rhs.max) else {
+    let Some(rhs_min) = rhs.min.filter(|min| *min > 0) else {
         return ExprBounds::default();
     };
-    if rhs_min <= 0 || rhs_max <= 0 {
+    // `a / b` at the divisor nearest zero's quotient: the largest divisor,
+    // or, with none, a divisor past `|a|`.
+    let toward_zero = |dividend: i64| rhs.max.map_or(Some(0), |max| dividend.checked_div(max));
+    ExprBounds {
+        min: lhs.min.and_then(|min| {
+            if min >= 0 {
+                toward_zero(min)
+            } else {
+                min.checked_div(rhs_min)
+            }
+        }),
+        max: lhs.max.and_then(|max| {
+            if max >= 0 {
+                max.checked_div(rhs_min)
+            } else {
+                toward_zero(max)
+            }
+        }),
+    }
+}
+
+/// The recorder's `a ^/ b`: a truncated quotient, plus one when the
+/// division leaves a remainder. That is the ceiling of a nonnegative
+/// dividend over a positive divisor, which grows with the dividend and
+/// falls as the divisor grows (to one, or zero for a zero dividend, if the
+/// divisor is unbounded). A dividend that may be negative is given no
+/// bounds: there `^/` is not a ceiling.
+fn ceil_div_bounds(lhs: ExprBounds, rhs: ExprBounds) -> ExprBounds {
+    let (Some(lhs_min), Some(rhs_min)) = (lhs.min, rhs.min) else {
+        return ExprBounds::default();
+    };
+    if lhs_min < 0 || rhs_min <= 0 {
         return ExprBounds::default();
     }
+    let ceil =
+        |dividend: i64, divisor: i64| dividend / divisor + i64::from(dividend % divisor != 0);
     ExprBounds {
-        min: lhs.min.and_then(|lhs_min| lhs_min.checked_div(rhs_max)),
-        max: lhs.max.and_then(|lhs_max| lhs_max.checked_div(rhs_min)),
+        min: Some(
+            rhs.max
+                .map_or(i64::from(lhs_min > 0), |max| ceil(lhs_min, max)),
+        ),
+        max: lhs.max.map(|max| ceil(max, rhs_min)),
     }
 }
 
@@ -897,7 +996,12 @@ fn simplify_bound_expr(expr: IntExpr, sym_ranges: &FxHashMap<Symbol, ExprBounds>
                     (Term::CeilDiv, _, _) => normalize_expr(lhs.expr.ceil_div(rhs.expr)),
                     _ => unreachable!(),
                 };
-                stack.push(with_bounds(expr, div_bounds(lhs.bounds, rhs.bounds)));
+                let bounds = if term == Term::Div {
+                    div_bounds(lhs.bounds, rhs.bounds)
+                } else {
+                    ceil_div_bounds(lhs.bounds, rhs.bounds)
+                };
+                stack.push(with_bounds(expr, bounds));
             }
             Term::Mod => {
                 let lhs = stack.pop().unwrap();
@@ -1296,5 +1400,112 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(canonical_equal_expr(left, right, &possibly_empty), None);
+    }
+
+    fn interval(min: Option<i64>, max: Option<i64>) -> ExprBounds {
+        ExprBounds { min, max }
+    }
+
+    /// Each interval with ends in `-4..=4` or unbounded, as bounds.
+    fn small_intervals() -> Vec<ExprBounds> {
+        let ends = std::iter::once(None).chain((-4..=4).map(Some));
+        ends.clone()
+            .flat_map(|min| ends.clone().map(move |max| interval(min, max)))
+            .filter(|b| match (b.min, b.max) {
+                (Some(min), Some(max)) => min <= max,
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// The values of an interval, sampled from `-12..=12` where an end is
+    /// unbounded.
+    fn values(bounds: ExprBounds) -> std::ops::RangeInclusive<i64> {
+        bounds.min.unwrap_or(-12)..=bounds.max.unwrap_or(12)
+    }
+
+    /// A bounds rule is sound if every value its operation takes over two
+    /// intervals lies in the interval the rule returns. The operation is
+    /// core's own (`Term::as_op`), so the rule is checked against the
+    /// arithmetic the recorder's expressions evaluate with.
+    fn assert_rule_contains_every_value(
+        term: Term,
+        rule: fn(ExprBounds, ExprBounds) -> ExprBounds,
+    ) {
+        let op = term.as_op().unwrap();
+        for lhs in small_intervals() {
+            for rhs in small_intervals() {
+                let bounds = rule(lhs, rhs);
+                for a in values(lhs) {
+                    for b in values(rhs) {
+                        if b == 0 && term != Term::Mul {
+                            continue;
+                        }
+                        let Some(value) = op(a, b) else { continue };
+                        assert!(
+                            bounds.min.is_none_or(|min| min <= value)
+                                && bounds.max.is_none_or(|max| value <= max),
+                            "{term:?} of {a} in {lhs:?} and {b} in {rhs:?} is {value}, \
+                             outside {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interval_rules_contain_every_value_of_their_operation() {
+        assert_rule_contains_every_value(Term::Mul, mul_bounds);
+        assert_rule_contains_every_value(Term::Div, div_bounds);
+        assert_rule_contains_every_value(Term::CeilDiv, ceil_div_bounds);
+        assert_rule_contains_every_value(Term::Mod, mod_bounds);
+    }
+
+    #[test]
+    fn interval_rules_are_tight_at_their_ends() {
+        // A product of a negative constant flips its operand's interval.
+        assert_eq!(
+            mul_bounds(interval(Some(-1), Some(-1)), interval(Some(0), Some(7))),
+            interval(Some(-7), Some(0))
+        );
+        assert_eq!(
+            mul_bounds(interval(Some(-2), Some(3)), interval(Some(4), None)),
+            interval(None, None)
+        );
+        assert_eq!(
+            mul_bounds(interval(Some(0), Some(0)), interval(None, None)),
+            interval(Some(0), Some(0))
+        );
+        // A negative dividend is most negative over the smallest divisor.
+        assert_eq!(
+            div_bounds(interval(Some(-10), Some(10)), interval(Some(1), Some(5))),
+            interval(Some(-10), Some(10))
+        );
+        assert_eq!(
+            div_bounds(interval(Some(-10), Some(-3)), interval(Some(2), None)),
+            interval(Some(-5), Some(0))
+        );
+        // A ceiling rounds the largest dividend up.
+        assert_eq!(
+            ceil_div_bounds(interval(Some(0), Some(10)), interval(Some(3), Some(3))),
+            interval(Some(0), Some(4))
+        );
+        assert_eq!(
+            ceil_div_bounds(interval(Some(1), None), interval(Some(2), None)),
+            interval(Some(1), None)
+        );
+    }
+
+    #[test]
+    fn a_pad_up_to_a_multiple_is_proved_nonnegative() {
+        // Padding a length `s` past the next multiple of 8, as the CUDA
+        // growing KV cache test records it: `(8+(-1*((1+s)%8)))`. The
+        // remainder lies in [0, 7], so the pad lies in [1, 8].
+        let symbol = Symbol::try_new_dim("a").unwrap();
+        let length = IntExpr::from(symbol);
+        let pad = IntExpr::from(8) + IntExpr::from(-1) * ((IntExpr::from(1) + length) % 8);
+        let ranges: FxHashMap<_, _> = [(symbol, interval(Some(0), None))].into_iter().collect();
+        assert_eq!(bounds_of_expr(pad, &ranges), interval(Some(1), Some(8)));
     }
 }

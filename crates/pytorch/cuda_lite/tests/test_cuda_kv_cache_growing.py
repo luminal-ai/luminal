@@ -25,9 +25,7 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
         return Compiler(**(options or {}))(gm, example_inputs)
 
     with (
-        torch._dynamo.config.patch(
-            automatic_dynamic_shapes=True, cache_size_limit=16, recompile_limit=16
-        ),
+        torch._dynamo.config.patch(automatic_dynamic_shapes=True, recompile_limit=16),
         resetting_dynamo(),
     ):
         model = (
@@ -87,7 +85,8 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
     reason="R1 full-width 1-layer is too memory-heavy for CPU reference backend",
 )
 @pytest.mark.slow
-def test_kv_cache_growing_r1_mla(device: torch.device, monkeypatch):
+@torch._dynamo.config.patch(recompile_limit=NUM_DECODE_STEPS + 2)
+def test_kv_cache_growing_r1_mla(device: torch.device):
     """Growing-cache decode loop on DeepSeek-R1 (MLA + decoupled RoPE), 1 layer.
 
     Exercises MLA: q_lora / kv_lora low-rank projections, decoupled RoPE split
@@ -100,8 +99,6 @@ def test_kv_cache_growing_r1_mla(device: torch.device, monkeypatch):
     separately.
     """
     from transformers import AutoConfig, DeepseekV3ForCausalLM
-
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
 
     # Release any memory accumulated by previous tests in the same pytest
     # process — full-width R1 instantiation needs ~3 GB and the test runner's

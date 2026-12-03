@@ -358,11 +358,15 @@ def _settings():
 def torch_settings_restored():
     """Each test leaves torch's settings as it found them.
 
-    A test changes a setting by patching it (``monkeypatch``,
-    ``torch._dynamo.config.patch``), never by assigning it: an assigned
-    setting outlives the test and changes what later tests compile, and
-    which tests depends on their order (LUM-1855). Checked after every
-    other fixture of the test has torn down, so a patch has been undone."""
+    A test changes a setting by patching it, never by assigning it: an
+    assigned setting outlives the test and changes what later tests
+    compile, and which tests depends on their order (LUM-1855). A torch
+    config (``torch._dynamo.config``, ``torch._functorch.config``) is
+    patched with its own ``patch``, which restores aliases such as
+    ``cache_size_limit``; ``monkeypatch`` cannot restore one, since from
+    pytest 9.2 it undoes a setting kept outside ``__dict__`` by deleting
+    it. Checked after every other fixture of the test has torn down, so a
+    patch has been undone."""
     state, before = _settings()
     yield
     _, after = _settings()
@@ -445,12 +449,13 @@ def resetting_dynamo():
 
 
 @pytest.fixture(autouse=True)
-def reset_dynamo(torch_settings_restored, monkeypatch):
+def reset_dynamo(torch_settings_restored):
     """Each shared test runs under the suite's settings, patched for the
     test: one compile per frame, compile errors raised, and eager at full
     precision. Dynamo's caches are cleared after it."""
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 1)
-    monkeypatch.setattr(torch._dynamo.config, "suppress_errors", False)
-    with eager_at_full_precision(cuda=selected_backend() == "cuda_lite"):
+    with (
+        torch._dynamo.config.patch(recompile_limit=1, suppress_errors=False),
+        eager_at_full_precision(cuda=selected_backend() == "cuda_lite"),
+    ):
         yield
     torch._dynamo.reset()

@@ -397,7 +397,7 @@ def _run_hf_llama_bf16_error_within_fp32_floor(
 
     torch._dynamo.reset()
     with (
-        torch._dynamo.config.patch(cache_size_limit=8),
+        torch._dynamo.config.patch(recompile_limit=8),
         resetting_dynamo(),
     ):
         # Compile ONCE with the sequence dim dynamic (marked below) and
