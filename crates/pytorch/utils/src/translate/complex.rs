@@ -962,15 +962,20 @@ impl Translator<'_> {
                 })?;
                 self.store_complex(output_name, value);
             }
+            // The real slice, once per component and once on the backing,
+            // whose shape ends in the extent-2 component axis.
             "slice.Tensor" => {
                 let value = self.get_complex_input(node, 0)?;
                 let dim = normalize_dim(self.get_int_arg(node, 1).unwrap_or(0), value.real.rank());
+                let shape = self.first_output_shape(node)?;
+                let mut backing_shape = shape.clone();
+                backing_shape.push(2usize.into());
                 let backing = value
                     .backing
-                    .map(|backing| self.slice_complex_component(backing, node, dim))
+                    .map(|backing| self.slice_value(backing, node, dim, &backing_shape))
                     .transpose()?;
-                let mut value = value
-                    .try_map(|component| self.slice_complex_component(component, node, dim))?;
+                let mut value =
+                    value.try_map(|component| self.slice_value(component, node, dim, &shape))?;
                 value.backing = backing;
                 self.store_complex(output_name, value);
             }
@@ -2202,43 +2207,6 @@ impl Translator<'_> {
         }
         raw.push(2usize.into());
         Ok(value.expand(raw))
-    }
-
-    fn slice_complex_component(
-        &self,
-        value: GraphTensor,
-        node: &Node,
-        dim: usize,
-    ) -> Result<GraphTensor> {
-        let start = match node.inputs.get(2) {
-            Some(input) => {
-                let expr = self
-                    .resolve_arg_as_expression(&input.arg)
-                    .ok_or_else(|| anyhow!("slice start is not an expression"))?;
-                normalize_slice_bound(expr, value.dims()[dim])
-            }
-            None => IntExpr::from(0),
-        };
-        let end = match node.inputs.get(3) {
-            Some(input) => {
-                let expr = self
-                    .resolve_arg_as_expression(&input.arg)
-                    .ok_or_else(|| anyhow!("slice end is not an expression"))?;
-                match expr.as_num() {
-                    Some(v) if v < 0 => {
-                        normalize_slice_bound(IntExpr::from(-1i32), value.dims()[dim]) + 1
-                    }
-                    _ => normalize_slice_bound(expr, value.dims()[dim]),
-                }
-            }
-            None => value.dims()[dim],
-        };
-        let step = node.inputs.get(4).and_then(|i| i.arg.as_int()).unwrap_or(1);
-        anyhow::ensure!(step == 1, "complex slice step {step} != 1 is not ported");
-        let mut ranges: Vec<(IntExpr, IntExpr)> =
-            value.dims().iter().map(|d| (0.into(), *d)).collect();
-        ranges[dim] = (start, end);
-        Ok(value.slice(ranges))
     }
 
     fn select_complex_component(

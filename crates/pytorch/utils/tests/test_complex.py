@@ -85,6 +85,29 @@ def test_complex_components_and_shape_operations():
         _assert_close(result, reference, rtol=0, atol=0)
 
 
+class ComplexSlices(torch.nn.Module):
+    """Slices of a complex value, read and returned through real tensors."""
+
+    def forward(self, parts):
+        value = torch.view_as_complex(parts)
+        return (
+            value[:, :-2].abs(),
+            value[:, -3:-1].abs(),
+            value[:, 1::2].abs(),
+            value[:, -100:100].abs(),
+        )
+
+
+def test_complex_slices_read_endpoints_and_steps_as_real_slices_do():
+    """A negative end counts from the axis's end, out-of-range endpoints
+    clamp, and a step strides, exactly as for a real tensor."""
+    parts = torch.randn(3, 7, 2)
+    expected = ComplexSlices()(parts)
+    actual = _compile_and_run(ComplexSlices(), parts)
+    for result, reference in zip(actual, expected):
+        _assert_close(result, reference)
+
+
 class ComplexSplitWithSizes(torch.nn.Module):
     def forward(self, value):
         return tuple(torch.ops.aten.split_with_sizes.default(value, [1, 3, 2], -1))
