@@ -143,7 +143,8 @@ impl Translator<'_> {
         for axis in 0..rank - 2 {
             let dim = if ad[axis].to_usize() == Some(1) {
                 bd[axis]
-            } else if bd[axis].to_usize() == Some(1) || util::same_dim(ad[axis], bd[axis]) {
+            } else if bd[axis].to_usize() == Some(1) || util::same_dim(&self.cx, ad[axis], bd[axis])
+            {
                 ad[axis]
             } else {
                 anyhow::bail!("triangular solve batch dimensions do not broadcast")

@@ -387,3 +387,66 @@ fn a_scalar_assertion_is_a_runtime_check() {
         "a check over a symbol the call did not bind is not evaluated"
     );
 }
+
+/// torch never unifies SDPA's key and value lengths: its meta function does
+/// not, and eager torch checks them inside the kernel on each call. The
+/// translator requires two symbolic lengths equal the same way, as a runtime
+/// check, and the value contraction is compared under that fact.
+#[test]
+fn attention_requires_symbolic_key_and_value_lengths_equal_on_every_call() {
+    use crate::pt2_schema::{DimExpr, DimSize, ExprValue, IntArg, RangeConstraint};
+    let mut parsed = parsed_nodes(
+        vec![node(
+            "torch.ops.aten.scaled_dot_product_attention.default",
+            vec![
+                tensor_input("query", "q"),
+                tensor_input("key", "k"),
+                tensor_input("value", "v"),
+                scalar_float("dropout_p", 0.0),
+                scalar_bool("is_causal", false),
+                scalar_float("scale", 1.0),
+            ],
+            &["out"],
+        )],
+        &[
+            ("q", FLOAT, &[1, 1, 4, 8]),
+            ("k", FLOAT, &[1, 1, 5, 8]),
+            ("v", FLOAT, &[1, 1, 5, 8]),
+            ("out", FLOAT, &[1, 1, 4, 8]),
+        ],
+        &["q", "k", "v"],
+        &["out"],
+    );
+    let length = |symbol: &str| {
+        DimSize::Expr(DimExpr {
+            as_expr: ExprValue {
+                expr_str: format!(
+                    "Add(Symbol('{symbol}', integer=True, positive=True), Integer(1))"
+                ),
+                hint: Some(Box::new(Argument::Int(IntArg { as_int: 5 }))),
+            },
+        })
+    };
+    let values = &mut parsed.program.graph_module.graph.tensor_values;
+    values.get_mut("k").unwrap().sizes[2] = length("s53");
+    values.get_mut("v").unwrap().sizes[2] = length("s40");
+    for symbol in ["s53", "s40"] {
+        parsed.program.range_constraints.insert(
+            symbol.to_string(),
+            RangeConstraint {
+                min_val: Some(1),
+                max_val: Some(64),
+            },
+        );
+    }
+
+    let translation = crate::translate::translate(&parsed).expect("translates");
+    let messages: Vec<&str> = translation
+        .boundary
+        .checks
+        .iter()
+        .map(|check| check.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].starts_with("SDPA: key length"), "{messages:?}");
+}
