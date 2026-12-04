@@ -2,6 +2,13 @@ import pytest
 import torch
 from backend_test_utils import resetting_dynamo
 import torch._dynamo
+from torch.fx.experimental.dynamic_spec import (
+    ObjectSpec,
+    SeqSpec,
+    ShapesSpec,
+    ShapeVar,
+    TensorSpec,
+)
 from luminal_torch_cuda_lite_compiler import Compiler
 
 from reference.tests.models.test_kv_cache_growing import NUM_DECODE_STEPS
@@ -25,7 +32,7 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
         return Compiler(**(options or {}))(gm, example_inputs)
 
     with (
-        torch._dynamo.config.patch(automatic_dynamic_shapes=True, recompile_limit=16),
+        torch._dynamo.config.patch(recompile_limit=16),
         resetting_dynamo(),
     ):
         model = (
@@ -44,7 +51,37 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
             .eval()
             .cuda()
         )
-        compiled = torch.compile(model, backend=counting_backend, fullgraph=True)
+        # The CUDA backend plans memory for the largest sizes a program is
+        # compiled for, so the cache length is declared dynamic with the
+        # model's positions as its maximum. transformers wraps `forward` in a
+        # `(*args, **kwargs)` decorator, so the cache is a `**kwargs` entry.
+        config = model.config
+        cache_length = ShapeVar(
+            "cache_length", min=1, max=config.max_position_embeddings
+        )
+        cached = TensorSpec(
+            [
+                1,
+                config.num_key_value_heads,
+                cache_length,
+                config.hidden_size // config.num_attention_heads,
+            ]
+        )
+        layers = [
+            ObjectSpec({"keys": cached, "values": cached})
+        ] * config.num_hidden_layers
+        compiled = torch.compile(
+            model,
+            backend=counting_backend,
+            fullgraph=True,
+            dynamic_shapes=ShapesSpec(
+                {
+                    "**kwargs": {
+                        "past_key_values": ObjectSpec({"layers": SeqSpec(layers)})
+                    }
+                }
+            ),
+        )
 
         ref_cache = DynamicCache(config=model.config)
         out_cache = DynamicCache(config=model.config)
@@ -74,9 +111,9 @@ def test_dynamic_kv_cache_torch_compile_matches_reference_and_reuses_decode_grap
                     use_cache=True,
                 )
 
-        assert len(backend_invocations) == 3, (
-            "Expected prefill/static decode/dynamic decode traces only once each, "
-            f"got {len(backend_invocations)} backend invocations"
+        assert len(backend_invocations) == 2, (
+            "Expected one prefill graph and one decode graph reused at every "
+            f"cache length, got {len(backend_invocations)} backend invocations"
         )
 
 
