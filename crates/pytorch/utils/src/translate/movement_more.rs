@@ -749,18 +749,11 @@ impl Translator<'_> {
             "constant_pad_nd changed dtype from {:?} to {dtype:?}",
             x.dtype
         );
+        // An amount of either sign is read as torch reads it: a negative one
+        // crops. The lowering below pads and crops alike, so a symbolic
+        // amount needs no sign. torch asserts the output size nonnegative
+        // in the program it traces, which is a runtime check here.
         let raw = self.get_int_exprs_arg(node, 1)?;
-        // A literal amount states its own sign (a negative one crops). A
-        // symbolic amount is a pad only if it is never negative, which the
-        // program's dimension ranges must prove.
-        for amount in &raw {
-            anyhow::ensure!(
-                amount.as_num().is_some() || self.provably_nonnegative(*amount),
-                "constant_pad_nd pads by `{amount}`, which the program's dimension \
-                 ranges do not prove nonnegative; cropping by a symbolic amount is \
-                 not translated"
-            );
-        }
         let rank = x.rank();
         // ATen lists the last dimension first: [last_left, last_right, ...].
         let mut pairs: Vec<(IntExpr, IntExpr)> = Vec::new();
@@ -987,21 +980,11 @@ impl Translator<'_> {
             .unwrap_or(-1);
         let dim = normalize_dim(raw_dim, rank);
         // torch refuses a `k` outside `0..=size`. A literal states its own
-        // sign; a symbolic `k` must be kept inside the axis by the program's
-        // dimension ranges (torch's own check narrows them when it traces
-        // the call), or the slice below would read past the sorted axis.
-        match k.as_num() {
-            Some(literal) => {
-                anyhow::ensure!(literal >= 0, "topk k must be nonnegative, got {literal}")
-            }
-            None => {
-                let size = x.dims()[dim];
-                anyhow::ensure!(
-                    self.provably_nonnegative(k) && self.provably_nonnegative(size - k),
-                    "topk `k` = `{k}` is not proved to lie within the axis of size `{size}` \
-                     by the program's dimension ranges"
-                );
-            }
+        // sign. For a symbolic `k`, torch narrows the dimension ranges or
+        // asserts the bound in the program it traces, which is a runtime
+        // check here, so every call that runs keeps `k` inside the axis.
+        if let Some(literal) = k.as_num() {
+            anyhow::ensure!(literal >= 0, "topk k must be nonnegative, got {literal}");
         }
         let largest = self
             .named_bool_arg(node, "largest")

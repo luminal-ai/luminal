@@ -91,18 +91,6 @@ impl Translator<'_> {
         }
     }
 
-    /// Whether torch's range constraints prove a dimension expression
-    /// nonnegative for every call the program admits.
-    pub(super) fn provably_nonnegative(&self, expr: IntExpr) -> bool {
-        if let Some(value) = expr.as_num() {
-            return value >= 0;
-        }
-        let symbols = super::sympy::symbol_bounds(&self.symbols, &self.ranges);
-        super::sympy::bounds_of_expr(expr, &symbols)
-            .min
-            .is_some_and(|min| min >= 0)
-    }
-
     pub(super) fn resolve_arg_as_expression(&self, arg: &Argument) -> Option<IntExpr> {
         if let Some(v) = arg.as_int() {
             return Some(IntExpr::from(v));

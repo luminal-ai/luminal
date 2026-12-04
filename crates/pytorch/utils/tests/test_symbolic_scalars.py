@@ -130,29 +130,33 @@ def test_symbolic_scalar_matches_eager(device, name, source):
     )
 
 
-def test_a_symbolic_pad_that_may_crop_is_refused(device):
-    """torch crops by a negative pad. A literal states its sign; a symbolic
-    amount that the declared range lets go negative is refused by name
-    rather than padded by whatever it evaluates to."""
+def test_a_symbolic_pad_that_may_crop_matches_eager(device):
+    """torch crops by a negative pad. A symbolic amount the declared range
+    lets go negative pads where it is positive and crops where it is
+    negative, on one compiled graph, as eager does."""
 
     def program(t, u):
         return F.pad(t, (0, u.shape[0] - 3))
 
     size = ShapeVar("n", min=LOW, max=HIGH, optimization_hint=4)
+    counter = CompileCounter(_compiler())
     compiled = torch.compile(
         program,
-        backend=_compiler(),
+        backend=counter,
         dynamic_shapes=ShapesSpec(params={"u": TensorSpec([size])}),
     )
-    with pytest.raises(Exception, match="do not prove nonnegative"):
-        compiled(torch.randn(4, 3, device=device), torch.zeros(4, device=device))
+    t = torch.randn(4, 3, device=device)
+    for n in range(LOW, HIGH + 1):
+        u = torch.zeros(n, device=device)
+        _assert_matches_eager(compiled(t, u), program(t, u), f"n={n}")
+    assert counter.count == 1, f"compiled {counter.count} graphs"
 
 
-def test_a_symbolic_topk_k_not_kept_inside_the_axis_is_refused(device):
+def test_a_symbolic_topk_k_is_checked_on_each_call(device):
     """torch refuses a ``k`` larger than the axis. Here ``k`` is half of one
     dynamic size and the axis is another, so no dimension range relates
-    them; the translation is refused by name rather than slicing the sorted
-    axis by whatever ``k`` evaluates to."""
+    them: torch asserts it in the program, and each call is checked. A call
+    torch accepts matches eager; one it refuses is refused."""
 
     def program(t, u):
         return t.topk(u.shape[0] // 2, dim=0).values
@@ -166,8 +170,17 @@ def test_a_symbolic_topk_k_not_kept_inside_the_axis_is_refused(device):
             params={"t": TensorSpec([rows, 3]), "u": TensorSpec([size])}
         ),
     )
-    with pytest.raises(Exception, match="not proved to lie within the axis"):
-        compiled(torch.randn(4, 3, device=device), torch.zeros(4, device=device))
+    for rows_value, n in [(4, 4), (4, 8), (8, 12), (2, 4)]:
+        t = torch.randn(rows_value, 3, device=device)
+        u = torch.zeros(n, device=device)
+        _assert_matches_eager(
+            compiled(t, u), program(t, u), f"rows={rows_value}, n={n}"
+        )
+    t, u = torch.randn(2, 3, device=device), torch.zeros(12, device=device)
+    with pytest.raises(RuntimeError):
+        program(t, u)
+    with pytest.raises(Exception, match="Runtime assertion failed"):
+        compiled(t, u)
 
 
 def test_an_integer_argument_is_bound_by_value(device):
