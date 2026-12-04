@@ -106,7 +106,7 @@ def test_hf_llama38b_mark_dynamic_seq_dim_before_compile(device: torch.device, c
     torch._dynamo.reset()
 
     with (
-        torch._dynamo.config.patch(cache_size_limit=8),
+        torch._dynamo.config.patch(recompile_limit=8),
         resetting_dynamo(),
     ):
         config = AutoConfig.from_pretrained("NousResearch/Meta-Llama-3.1-8B-Instruct")

@@ -27,7 +27,18 @@ def create_app(backend: str, local_project_dir: Path):
     LOCAL_PROJECT_DIR = Path(local_project_dir).resolve()
     PROJECT_DIR = "/root/luminal/crates/pytorch"
     VENV_PATH = f"/root/.cache/luminal/uv-project-environments/luminal-{backend}"
-    SRC_PATH = f"{PROJECT_DIR}/utils/python:{PROJECT_DIR}/reference_runtime/python:{PROJECT_DIR}/reference/python:{PROJECT_DIR}/cuda_lite_runtime/python:{PROJECT_DIR}/cuda_lite/python:{PROJECT_DIR}/utils/tests:{PROJECT_DIR}"
+    # Only the selected backend's packages are importable. The image builds
+    # no other backend's extensions, so another backend's sources on the
+    # path would import partway and fail, rather than be absent.
+    SRC_PATH = ":".join(
+        [
+            f"{PROJECT_DIR}/utils/python",
+            f"{PROJECT_DIR}/{backend}_runtime/python",
+            f"{PROJECT_DIR}/{backend}/python",
+            f"{PROJECT_DIR}/utils/tests",
+            PROJECT_DIR,
+        ]
+    )
     PROFILE_VOLUME_NAME = "luminal-pytest-profiling"
     PROFILE_VOLUME_PATH = "/root/pytest-profile-artifacts"
     PROFILE_LOCAL_DEFAULT_ROOT = "luminal_artifacts/pytest-profiling"

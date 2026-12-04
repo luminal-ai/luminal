@@ -163,7 +163,7 @@ fn insert_unit_axes(mut t: GraphTensor, declared: &[IntExpr]) -> Option<GraphTen
     let dims = t.dims();
     let mut matched = 0;
     for (axis, extent) in declared.iter().enumerate() {
-        if matched < dims.len() && same_dim(*extent, dims[matched]) {
+        if matched < dims.len() && same_dim(t.graph(), *extent, dims[matched]) {
             matched += 1;
         } else if extent.to_usize() == Some(1) {
             t = t.expand_dim(axis, 1usize);
@@ -229,27 +229,44 @@ impl Translator<'_> {
         // gives each placeholder its own SymInt — unify so matmul
         // dim-equality checks hold. The recorder has no mutable ShapeTracker,
         // so re-view the tensor when the dims differ but have equal extents;
-        // when they already compare equal this is a no-op.
+        // when they already compare equal this is a no-op. Symbolic extents
+        // torch never unified (its meta function does not; eager torch
+        // checks them inside the kernel, on each call) are required equal
+        // the same way: a runtime check, and a fact the contractions below
+        // are compared under.
         if key.rank() == q_ndim && value.rank() == q_ndim {
             let q_head_dim = query.dims()[q_ndim - 1];
             let k_head_dim = key.dims()[q_ndim - 1];
-            if !same_dim(q_head_dim, k_head_dim)
-                && let (Some(q), Some(k)) = (q_head_dim.to_usize(), k_head_dim.to_usize())
-            {
-                anyhow::ensure!(q == k, "SDPA: query/key head_dim mismatch ({q} vs {k})");
-                let mut target = key.dims();
-                target[q_ndim - 1] = q_head_dim;
-                key = util::reshape_tensor(key, &target);
+            if !same_dim(&self.cx, q_head_dim, k_head_dim) {
+                if let (Some(q), Some(k)) = (q_head_dim.to_usize(), k_head_dim.to_usize()) {
+                    anyhow::ensure!(q == k, "SDPA: query/key head_dim mismatch ({q} vs {k})");
+                    let mut target = key.dims();
+                    target[q_ndim - 1] = q_head_dim;
+                    key = util::reshape_tensor(key, &target);
+                } else {
+                    self.require_on_every_call(
+                        q_head_dim.gte(k_head_dim) * k_head_dim.gte(q_head_dim),
+                        format!(
+                            "SDPA: query head_dim ({q_head_dim}) and key head_dim \
+                             ({k_head_dim}) differ"
+                        ),
+                    );
+                }
             }
             let k_seq = key.dims()[q_ndim - 2];
             let v_seq = value.dims()[q_ndim - 2];
-            if !same_dim(k_seq, v_seq)
-                && let (Some(k), Some(v)) = (k_seq.to_usize(), v_seq.to_usize())
-            {
-                anyhow::ensure!(k == v, "SDPA: key/value seq mismatch ({k} vs {v})");
-                let mut target = value.dims();
-                target[q_ndim - 2] = k_seq;
-                value = util::reshape_tensor(value, &target);
+            if !same_dim(&self.cx, k_seq, v_seq) {
+                if let (Some(k), Some(v)) = (k_seq.to_usize(), v_seq.to_usize()) {
+                    anyhow::ensure!(k == v, "SDPA: key/value seq mismatch ({k} vs {v})");
+                    let mut target = value.dims();
+                    target[q_ndim - 2] = k_seq;
+                    value = util::reshape_tensor(value, &target);
+                } else {
+                    self.require_on_every_call(
+                        k_seq.gte(v_seq) * v_seq.gte(k_seq),
+                        format!("SDPA: key length ({k_seq}) and value length ({v_seq}) differ"),
+                    );
+                }
             }
         }
 
@@ -299,7 +316,9 @@ impl Translator<'_> {
         // broadcasts them, so a mismatch there IS grouped-query attention.
         let fused = node.target.contains("_scaled_dot_product_");
         let enable_gqa = self.named_bool_arg(node, "enable_gqa").unwrap_or(fused);
-        if enable_gqa && q_ndim >= 3 && !same_dim(query.dims()[q_ndim - 3], key.dims()[q_ndim - 3])
+        if enable_gqa
+            && q_ndim >= 3
+            && !same_dim(&self.cx, query.dims()[q_ndim - 3], key.dims()[q_ndim - 3])
         {
             let h_axis = q_ndim - 3;
             let h_q = query.dims()[h_axis]
@@ -321,7 +340,7 @@ impl Translator<'_> {
                 .merge_dims(h_axis, h_axis + 1);
         } else if q_ndim >= 3 {
             anyhow::ensure!(
-                same_dim(query.dims()[q_ndim - 3], key.dims()[q_ndim - 3]),
+                same_dim(&self.cx, query.dims()[q_ndim - 3], key.dims()[q_ndim - 3]),
                 "SDPA: query/key head counts differ ({:?} vs {:?}) without enable_gqa",
                 query.dims()[q_ndim - 3],
                 key.dims()[q_ndim - 3]
@@ -491,7 +510,7 @@ impl Translator<'_> {
             let axis = lse.rank() - 1;
             let rows = lse.dims()[axis];
             let extent = *declared.last()?;
-            if !same_dim(rows, extent) {
+            if !same_dim(&self.cx, rows, extent) {
                 if let (Some(rows), Some(extent)) = (rows.to_usize(), extent.to_usize())
                     && extent < rows
                 {

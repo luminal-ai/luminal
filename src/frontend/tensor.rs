@@ -100,11 +100,13 @@ impl GraphTensor {
     /// ([`crate::shape::DimFacts`]).
     pub(crate) fn dims_agree(&self, rhs: &GraphTensor) -> bool {
         let (a, b) = (self.dims(), rhs.dims());
-        let facts = self.graph().logical.facts();
-        a.len() == b.len()
-            && a.iter()
-                .zip(&b)
-                .all(|(x, y)| x == y || x.egglog_equal_under(*y, facts))
+        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| self.extents_agree(*x, *y))
+    }
+
+    /// Whether two extents are equal on every call, under the facts the
+    /// graph states ([`crate::logical::LogicalGraph::extents_agree`]).
+    pub(crate) fn extents_agree(&self, left: IntExpr, right: IntExpr) -> bool {
+        self.graph().logical.extents_agree(left, right)
     }
 
     /// The tensor's rank — the public shape surface is dims()/rank()
@@ -174,5 +176,83 @@ impl Debug for GraphTensor {
             .map(|d| d.resolve_vars(&self.graph().dyn_map))
             .collect();
         writeln!(f, "Tensor with Shape: {shape:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    /// A graph whose dimensions `a` and `b` are distinct symbols that the
+    /// graph states are equal on every call, and the extents `a + 1` and
+    /// `b + 1` that only that fact makes equal.
+    fn graph_stating_a_equals_b(state_it: bool) -> (Graph, IntExpr, IntExpr) {
+        let mut cx = Graph::new();
+        let (a, b) = (IntExpr::from('a'), IntExpr::from('b'));
+        if state_it {
+            cx.logical.assume(a.gte(b) * b.gte(a));
+        }
+        (cx, a + 1, b + 1)
+    }
+
+    /// One fact gives every shape check the same answer: an elementwise op,
+    /// a matmul contraction, a concat, an expand and a split all accept
+    /// extents the graph states are equal.
+    #[test]
+    fn every_shape_check_accepts_extents_a_fact_makes_equal() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(true);
+        let x = cx.tensor(vec![a1], DType::F32);
+        let y = cx.tensor(vec![b1], DType::F32);
+        assert_eq!((x + y).dims(), vec![a1]);
+
+        let lhs = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let rhs = cx.tensor(vec![b1, IntExpr::from(3)], DType::F32);
+        assert_eq!(lhs.matmul(rhs).dims(), vec![IntExpr::from(2), 3.into()]);
+
+        let top = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let bottom = cx.tensor(vec![IntExpr::from(3), b1], DType::F32);
+        let joined = top.concat_along(bottom, 0);
+        assert_eq!(joined.dims()[1], a1);
+
+        let source = cx.tensor(vec![a1], DType::F32);
+        assert_eq!(
+            source.expand(vec![b1]).id,
+            source.id,
+            "an equal axis is no broadcast"
+        );
+
+        // `c` is stated to be `4b`, so it splits into rows of 4.
+        let c = IntExpr::from('c');
+        cx.logical
+            .assume(c.gte(IntExpr::from('b') * 4) * (IntExpr::from('b') * 4).gte(c));
+        let split = cx.tensor(vec![c], DType::F32).split_dims(0, 4);
+        assert_eq!(split.rank(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly divisible")]
+    fn split_refuses_an_extent_no_fact_makes_divisible() {
+        let (mut cx, _, _) = graph_stating_a_equals_b(false);
+        let _ = cx
+            .tensor(vec![IntExpr::from('c')], DType::F32)
+            .split_dims(0, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "matmul contract dim mismatch")]
+    fn matmul_refuses_extents_no_fact_makes_equal() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let lhs = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let rhs = cx.tensor(vec![b1, IntExpr::from(3)], DType::F32);
+        let _ = lhs.matmul(rhs);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-concatenated dimensions must match")]
+    fn concat_refuses_extents_no_fact_makes_equal() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let top = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let bottom = cx.tensor(vec![IntExpr::from(3), b1], DType::F32);
+        let _ = top.concat_along(bottom, 0);
     }
 }

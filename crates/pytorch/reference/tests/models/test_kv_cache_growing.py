@@ -19,14 +19,12 @@ from backend_test_utils import luminal_backend
 NUM_DECODE_STEPS = 5
 
 
-def test_kv_cache_growing(device: torch.device, monkeypatch):
+# One compile for prefill and one per decode cache size: automatic dynamic
+# shapes off, so each new cache length compiles afresh.
+@torch._dynamo.config.patch(recompile_limit=NUM_DECODE_STEPS + 2)
+def test_kv_cache_growing(device: torch.device):
     """Multi-step prefill + decode loop showing KV cache growth."""
     from transformers import LlamaConfig, LlamaForCausalLM
-
-    # One compile for prefill and one per decode cache size: automatic
-    # dynamic shapes off, so each new cache length compiles afresh. Set for
-    # this test only: later tests rely on torch's defaults (LUM-1855).
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", NUM_DECODE_STEPS + 2)
 
     config = LlamaConfig(
         hidden_size=64,
