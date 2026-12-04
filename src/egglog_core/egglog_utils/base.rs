@@ -727,10 +727,14 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             div(add(mul(v("?x"), num(v("?n"))), num(v("?r"))), num(v("?n"))),
             v("?x"),
         )
+        // `/` truncates, so this holds only for a nonnegative dividend:
+        // at x = -1, (-4 + 1) / 4 is 0, not -1.
         .when(vec![
             pgte(v("?n"), i64(1)),
             pgte(v("?r"), i64(0)),
             plt(v("?r"), v("?n")),
+            peq(v("?lo"), interval_lower(v("?x"))),
+            pgte(v("?lo"), i64(0)),
         ])
         .ruleset("expr"),
     );
@@ -818,10 +822,14 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             modd(add(mul(v("?x"), num(v("?n"))), num(v("?r"))), num(v("?n"))),
             num(v("?r")),
         )
+        // `%` truncates, so this holds only for a nonnegative dividend:
+        // at x = -1, (-4 + 1) % 4 is -3, not 1.
         .when(vec![
             pgte(v("?n"), i64(1)),
             pgte(v("?r"), i64(0)),
             plt(v("?r"), v("?n")),
+            peq(v("?lo"), interval_lower(v("?x"))),
+            pgte(v("?lo"), i64(0)),
         ])
         .ruleset("expr"),
     );
@@ -1094,6 +1102,18 @@ fn base_expression_egglog_impl(use_interval_analysis: bool) -> String {
             add(div(v("a"), v("b")), v("c")),
             div(add(v("a"), mul(v("c"), v("b"))), v("b")),
         )
+        // `/` truncates: a/b + c = (a + c*b)/b only when both dividends lie
+        // on one side of zero (at a = -1, b = 2, c = 1 the left is 1 and the
+        // right 0). A positive divisor and nonnegative a and c keep both
+        // dividends nonnegative.
+        .when(vec![
+            peq(v("?lo_a"), interval_lower(v("a"))),
+            pgte(v("?lo_a"), i64(0)),
+            peq(v("?lo_b"), interval_lower(v("b"))),
+            pgte(v("?lo_b"), i64(1)),
+            peq(v("?lo_c"), interval_lower(v("c"))),
+            pgte(v("?lo_c"), i64(0)),
+        ])
         .ruleset("expr"),
     );
     p.add_rule(rewrite("add-sub-cancel", add(v("a"), sub(v("b"), v("a"))), v("b")).ruleset("expr"));
