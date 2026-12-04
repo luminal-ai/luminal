@@ -243,8 +243,37 @@ impl Translator<'_> {
 
     pub(super) fn translate_slice(&mut self, node: &Node) -> Result<GraphTensor> {
         let x = self.operand(&node.inputs[0])?;
+        let dim = normalize_dim(self.get_int_arg(node, 1)?, x.rank());
+        let shape = self.first_output_shape(node)?;
+        self.slice_value(x, node, dim, &shape)
+    }
+
+    /// The shape torch records for a node's first output.
+    pub(super) fn first_output_shape(&self, node: &Node) -> Result<Vec<IntExpr>> {
+        let name = Self::tensor_output_names(node)
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("`{}` has no output metadata", node.target))?;
+        self.tensor_meta_to_shape(self.tensor_meta(&name)?)
+    }
+
+    /// `aten.slice` of `x` along `dim` (already normalized), whose result
+    /// has `shape`. Any tensor the node's arguments slice can be read with
+    /// it: a complex value's components and its real backing (whose
+    /// `shape` ends in the extent-2 component axis) take the same slice.
+    pub(super) fn slice_value(
+        &mut self,
+        x: GraphTensor,
+        node: &Node,
+        dim: usize,
+        shape: &[IntExpr],
+    ) -> Result<GraphTensor> {
         let rank = x.rank();
-        let dim = normalize_dim(self.get_int_arg(node, 1)?, rank);
+        anyhow::ensure!(
+            shape.len() == rank,
+            "slice of a rank-{rank} tensor recorded a rank-{} result",
+            shape.len()
+        );
         let start = match node.inputs.get(2) {
             Some(input) if !matches!(&input.arg, crate::pt2_schema::Argument::Other(value) if value.get("as_none").is_some()) =>
             {
@@ -255,50 +284,29 @@ impl Translator<'_> {
             }
             _ => IntExpr::from(0),
         };
-        let end = match node.inputs.get(3) {
-            Some(input) if !matches!(&input.arg, crate::pt2_schema::Argument::Other(value) if value.get("as_none").is_some()) =>
-            {
-                let expr = self
-                    .resolve_arg_as_expression(&input.arg)
-                    .ok_or_else(|| anyhow::anyhow!("slice end is not an expression"))?;
-                // Negative ATen endpoints are relative to the axis extent;
-                // -1 excludes the final element, it is not an open-end sentinel.
-                util::normalize_slice_bound(expr, x.dims()[dim])
-            }
-            _ => x.dims()[dim],
-        };
         let ranges = super::sympy::sym_char_ranges(&crate::pt2_parser::SymDimMap {
             sym_to_symbol: self.symbols.clone(),
             ranges: self.ranges.clone(),
         });
         let start =
             super::sympy::simplify_expr_with_ranges(start.max(0).min(x.dims()[dim]), &ranges);
-        let end = super::sympy::simplify_expr_with_ranges(
-            end.max(0).min(x.dims()[dim]).max(start),
-            &ranges,
-        );
         let step = match node.inputs.get(4) {
             Some(input) => self
                 .resolve_arg_as_expression(&input.arg)
                 .ok_or_else(|| anyhow::anyhow!("slice step is not an integer expression"))?,
             None => 1.into(),
         };
-        anyhow::ensure!(
-            super::sympy::bounds_of_expr(step, &ranges)
-                .min
-                .is_some_and(|v| v > 0),
-            "slice step must be provably positive, got {step}"
-        );
+        // torch refuses a step that is not positive before a backend sees
+        // the program: a guard for a traced size, an assertion (a runtime
+        // check here) for a data-dependent one.
+        if let Some(literal) = step.as_num() {
+            anyhow::ensure!(literal > 0, "slice step must be positive, got {literal}");
+        }
         if step != IntExpr::from(1) {
-            let name = Self::tensor_output_names(node)
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("slice has no output metadata"))?;
-            let shape = self.tensor_meta_to_shape(self.tensor_meta(&name)?)?;
             let start = start.max(0).min(x.dims()[dim]);
             let coords = (0..rank)
                 .map(|axis| {
-                    self.cx.iota(shape.clone(), |c| {
+                    self.cx.iota(shape.to_vec(), |c| {
                         if axis == dim {
                             start + c[axis] * step
                         } else {
@@ -309,19 +317,12 @@ impl Translator<'_> {
                 .collect::<Vec<_>>();
             return Ok(x.gather(&coords));
         }
-        // Export has already solved the correlated endpoint constraints. Use
-        // its symbolic extent rather than interval-bounding max(p+1,p)-p as
-        // independent occurrences of p (which can invent negative lengths).
-        // The offset remains the original runtime expression.
-        let extent = Self::tensor_output_names(node)
-            .first()
-            .and_then(|name| self.tensor_meta(name).ok())
-            .map(|meta| self.tensor_meta_to_shape(meta))
-            .transpose()?
-            .map(|shape| shape[dim])
-            .unwrap_or_else(|| {
-                super::sympy::simplify_expr_with_ranges((end - start).max(0), &ranges)
-            });
+        // Export has already solved the correlated endpoint constraints, so
+        // the extent is the one it records for the output, never one derived
+        // from the endpoints (interval-bounding max(p+1,p)-p as independent
+        // occurrences of p can invent negative lengths). The end therefore
+        // is not read. The offset remains the original runtime expression.
+        let extent = shape[dim];
         // Even a constant crop of a symbolic source needs the exported
         // extent. The generic view would clamp it again (e.g. min(n, 64)),
         // forgetting the constraints that already proved the result is 64.
@@ -383,18 +384,20 @@ impl Translator<'_> {
 
     /// `repeat(counts)`: tile each axis by its count. A count is a
     /// dimension expression, literal or symbolic. torch refuses a negative
-    /// count, so one that torch's ranges do not prove nonnegative is
-    /// refused here rather than tiled by whatever it evaluates to. More
-    /// counts than axes prepend size-1 axes, as torch does.
+    /// count: it narrows the dimension ranges or asserts the count in the
+    /// program it traces (a runtime check here), so every call that runs
+    /// has a nonnegative count. More counts than axes prepend size-1 axes,
+    /// as torch does.
     pub(super) fn translate_repeat(&mut self, node: &Node) -> Result<GraphTensor> {
         let mut x = self.operand(&node.inputs[0])?;
         let repeats = self.get_int_exprs_arg(node, 1)?;
         for count in &repeats {
-            anyhow::ensure!(
-                self.provably_nonnegative(*count),
-                "repeat count `{count}` is not proved nonnegative by the program's \
-                 dimension ranges"
-            );
+            if let Some(literal) = count.as_num() {
+                anyhow::ensure!(
+                    literal >= 0,
+                    "repeat count must be nonnegative, got {literal}"
+                );
+            }
         }
         anyhow::ensure!(
             repeats.len() >= x.rank(),
