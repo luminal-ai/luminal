@@ -610,12 +610,34 @@ impl GraphTensor {
         // (e.g. `aten.clamp` on Int top-k indices coming out of an MoE
         // router). For Int self the cast floors the bound, which matches
         // PyTorch's `clamp(int_tensor, min=<float>)` semantics.
-        self.maximum(
+        self.maximum(self.bound_constant(rhs))
+    }
+
+    /// A constant `value` in `self`'s dtype, expanded to `self`'s shape.
+    ///
+    /// Integer dtypes cannot take an F32 constant through a cast (a
+    /// float -> int cast is refused), so the bound is floored and built as
+    /// an Int constant, the way `sign` builds its constants. On an unsigned
+    /// type a negative bound would wrap to a huge code, so it is raised to 0.
+    fn bound_constant(self, value: f32) -> GraphTensor {
+        let signed = matches!(
+            self.dtype,
+            DType::I4 | DType::I8 | DType::I16 | DType::Int | DType::I64
+        );
+        let unsigned = matches!(self.dtype, DType::U4 | DType::U8 | DType::U16 | DType::U64);
+        if signed || unsigned {
+            let floored = value.floor() as i32;
+            let floored = if unsigned { floored.max(0) } else { floored };
             self.graph()
-                .constant_f32(rhs)
+                .constant_i32(floored)
                 .cast(self.dtype)
-                .expand_rhs(self.dims()),
-        )
+                .expand_rhs(self.dims())
+        } else {
+            self.graph()
+                .constant_f32(value)
+                .cast(self.dtype)
+                .expand_rhs(self.dims())
+        }
     }
 
     /// Take the elementwise minimum of two tensors. See [`Self::maximum`]
@@ -639,12 +661,7 @@ impl GraphTensor {
 
     /// Take the elementwise minimum of a tensor and a float
     pub fn minimum_f32(self, rhs: f32) -> GraphTensor {
-        self.minimum(
-            self.graph()
-                .constant_f32(rhs)
-                .cast(self.dtype)
-                .expand_rhs(self.dims()),
-        )
+        self.minimum(self.bound_constant(rhs))
     }
 
     /// Clip (clamp) a tensor into the range [`min`, `max`]
