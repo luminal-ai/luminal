@@ -603,20 +603,14 @@ impl GraphTensor {
         0.5 * self * (1. + scaled.tanh())
     }
 
-    /// Compute the sorted indexes of this tensor along a certian axis
+    /// Compute the sorted indexes of this tensor along a certian axis.
+    ///
+    /// Equal values keep their original order (lower index first). The old
+    /// pairwise-rank spelling gave tied elements the same rank, so the rank
+    /// scatter wrote one destination twice and execution refused with a
+    /// conflicting-scatter error.
     pub fn argsort(self, axis: usize, descending: bool) -> GraphTensor {
-        // Compare all elements with all other elements by making an axis
-        let ax_size = self.dims()[axis];
-        let a = self.expand_dim(axis + 1, ax_size) + 0.0;
-        let b = self.expand_dim(axis, ax_size) + 1e-9;
-        let cmp = if descending { a.gt(b) } else { a.lt(b) };
-        // ind[j] = rank of element j (how many elements are smaller/larger).
-        // Int-native (2026-08-11): the Bool comparison converts through
-        // the exact 0/1 indicator and SUMS in i32 — the old spelling
-        // summed in f32 and cast back, a refused lossy read.
-        let ranks = cmp.cast(DType::Int).sum(vec![axis]);
-        // Scatter original indices into rank positions to get sort indices
-        scatter_ranks_to_sort_indices(ranks, self.dims(), axis, self.graph())
+        self.stable_argsort(axis, descending)
     }
 
     /// Stable argsort: like `argsort`, but breaks ties by original index
@@ -668,7 +662,9 @@ impl GraphTensor {
 
     /// Sort the tensor along a certian axis
     pub fn sort(self, axis: usize, descending: bool) -> GraphTensor {
-        self.gather1d(self.argsort(axis, descending))
+        // gather_elements indexes along `axis` per row; gather1d would index
+        // the flattened tensor, so every row after the first read row 0.
+        self.gather_elements(self.argsort(axis, descending), axis)
     }
 
     /// Sort and retrieve top-k **indexes**
@@ -1262,6 +1258,33 @@ pub(super) mod tests {
         assert_eq!(got.len(), expected.len());
         for (index, (a, b)) in got.iter().zip(expected).enumerate() {
             assert_eq!(*a, b, "element {index}: got {a} vs expected {b}");
+        }
+    }
+
+    /// `argsort` and `sort` must accept tied values. Row 0 has a tie in the
+    /// middle, row 1 has three equal values and a unique minimum.
+    #[test]
+    fn argsort_and_sort_handle_tied_values() {
+        let vals = vec![2.0f32, 2.0, 1.0, 3.0, 5.0, 5.0, 5.0, 0.0];
+        for (descending, want_idx, want_sorted) in [
+            (
+                false,
+                [2.0f32, 0.0, 1.0, 3.0, 3.0, 0.0, 1.0, 2.0],
+                [1.0f32, 2.0, 2.0, 3.0, 0.0, 5.0, 5.0, 5.0],
+            ),
+            (
+                true,
+                [3.0f32, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 3.0],
+                [3.0f32, 2.0, 2.0, 1.0, 5.0, 5.0, 5.0, 0.0],
+            ),
+        ] {
+            let mut cx = Graph::new();
+            let x = cx.tensor(vec![2, 4], DType::F32);
+            let idx = x.argsort(1, descending).cast(DType::F32);
+            let sorted = x.sort(1, descending);
+            let rt = luminal_reference::harness::run_reference(&cx, &[(x.id, vals.clone().into())]);
+            assert_exact(rt.get_f32(idx.id).unwrap(), &want_idx);
+            assert_exact(rt.get_f32(sorted.id).unwrap(), &want_sorted);
         }
     }
 
