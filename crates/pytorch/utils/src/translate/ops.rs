@@ -694,7 +694,8 @@ impl Translator<'_> {
                     let coordinate = coordinate.trunc_cast(dtype);
                     let start = start.trunc_cast(dtype).expand_rhs(shape.clone());
                     let step = step.trunc_cast(dtype).expand_rhs(shape);
-                    Ok(coordinate * step + start)
+                    let product = self.torch_mul(coordinate, step);
+                    Ok(self.torch_add(product, start))
                 } else {
                     let start = start.expand_rhs(shape.clone());
                     let step = step.expand_rhs(shape);
