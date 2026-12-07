@@ -182,6 +182,11 @@ impl MetalRuntime {
     /// Select a deterministic viable plan without running rank-local timing
     /// loops. Collective graphs must use this entry point instead of search.
     pub fn compile(&mut self, bounds: &shape::SymbolBounds, dims: &shape::DynMap) -> Result<()> {
+        // Drop the previous plan's installed program, as `search` does.
+        #[cfg(target_os = "macos")]
+        if let Some(device) = self.device.as_mut() {
+            device.uninstall();
+        }
         bounds.validate_values(dims)?;
         let (snapshot, _) = self.assemble_and_saturate(
             bounds,
