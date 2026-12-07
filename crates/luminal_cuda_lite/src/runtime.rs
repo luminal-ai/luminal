@@ -341,6 +341,29 @@ impl CudaRuntime {
         &self.bounds
     }
 
+    /// Declare the values an Int input can hold, like
+    /// `ReferenceRuntime::bind_value_range`. Without it `ids + 1` has no
+    /// proof that it fits. Not checked against the uploaded data.
+    pub fn bind_value_range(&mut self, tensor: NodeIndex, lower: i64, upper: i64) -> Result<()> {
+        let native = self
+            .native
+            .as_mut()
+            .ok_or_else(|| anyhow!("bind before load"))?;
+        ensure!(lower <= upper, "empty value range [{lower}, {upper}]");
+        let name = native
+            .bound
+            .inputs
+            .iter()
+            .find(|bound| bound.value == tensor)
+            .and_then(|bound| native.bound.let_names.get(&bound.value).cloned())
+            .ok_or_else(|| anyhow!("tensor {tensor:?} is not a bound input"))?;
+        native.binding_seeds.push_str(&format!(
+            "(set (value-lower-bound-of {name}) (bigint {lower}))\n\
+             (set (value-upper-bound-of {name}) (bigint {upper}))\n"
+        ));
+        Ok(())
+    }
+
     #[cfg(feature = "device")]
     pub fn graph_stats(&self) -> Option<crate::device::GraphStats> {
         self.device.as_ref().map(|d| d.stats())
