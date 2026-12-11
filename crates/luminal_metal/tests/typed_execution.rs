@@ -65,6 +65,81 @@ fn f16_inputs_cast_and_compute_on_device() {
     );
 }
 #[test]
+fn bf16_inputs_cast_and_compute_on_device() {
+    use luminal::dtype::PlanDtype;
+
+    let mut graph = Graph::new();
+    let input = graph.tensor(vec![5], DType::Bf16);
+    let output = (input * input).cast(DType::F32);
+    let values = [-2., -0.5, 0., 1., 3.];
+    let bytes = values
+        .into_iter()
+        .flat_map(|value| half::bf16::from_f32(value).to_ne_bytes())
+        .collect();
+    let payload = HostBuffer::new(PlanDtype::Bf16, bytes).unwrap();
+    let mut runtime = MetalRuntime::load(&graph).unwrap();
+    runtime
+        .search(
+            &Default::default(),
+            &Default::default(),
+            &[(input.id, payload.clone())].into_iter().collect(),
+            &harness_search_options(),
+        )
+        .unwrap();
+    let mut arena = support::allocate_arena(&runtime).expect("allocate execution arena");
+    runtime.upload(&mut arena, input.id, payload).unwrap();
+    runtime.execute(arena.buffer()).unwrap();
+    assert_eq!(
+        runtime.read_f32(&arena, output.id).unwrap(),
+        vec![4., 0.25, 0., 1., 9.]
+    );
+}
+
+#[test]
+fn bf16_math_and_reductions_round_to_storage_type_on_device() {
+    let mut graph = Graph::new();
+    let input = graph.tensor(vec![3], DType::F32);
+    let bf16 = input.cast(DType::Bf16);
+    let sqrt = bf16.sqrt().cast(DType::F32);
+    let sin = bf16.sin().cast(DType::F32);
+    let sum = bf16.sum(vec![0]).cast(DType::F32);
+    let max = bf16.max(vec![0]).cast(DType::F32);
+    let scan = bf16.cumsum(vec![0]).cast(DType::F32);
+
+    let mut runtime = MetalRuntime::load(&graph).unwrap();
+    let values = vec![0., 2., 4.];
+    runtime
+        .search(
+            &Default::default(),
+            &Default::default(),
+            &[(input.id, values.clone().into())].into_iter().collect(),
+            &harness_search_options(),
+        )
+        .unwrap();
+    let mut arena = support::allocate_arena(&runtime).expect("allocate execution arena");
+    runtime
+        .upload(&mut arena, input.id, values.clone())
+        .unwrap();
+    runtime.execute(arena.buffer()).unwrap();
+
+    let round_bf16 = |value| half::bf16::from_f32(value).to_f32();
+    assert_eq!(
+        runtime.read_f32(&arena, sqrt.id).unwrap(),
+        vec![0., round_bf16(2f32.sqrt()), 2.]
+    );
+    assert_eq!(
+        runtime.read_f32(&arena, sin.id).unwrap(),
+        values
+            .into_iter()
+            .map(|value| round_bf16(value.sin()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(runtime.read_f32(&arena, sum.id).unwrap(), vec![6.]);
+    assert_eq!(runtime.read_f32(&arena, max.id).unwrap(), vec![4.]);
+    assert_eq!(runtime.read_f32(&arena, scan.id).unwrap(), vec![0., 2., 6.]);
+}
+
+#[test]
 fn integer_max_and_i64_copy_preserve_extremes() {
     let mut g = Graph::new();
     let x = g.tensor(vec![2, 3], DType::Int);
