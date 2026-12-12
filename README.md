@@ -105,7 +105,7 @@ The best heuristic is no heuristic. Luminal tries to search every possible decis
 
 ### Native
 
-The current ML ecosystem is too fragmented, and the solution isn't another layer of abstraction. Luminal is written in rust, and interacts directly with the accelerator APIs (CUDA, Metal, etc.). No indirections or abstractions, compatability layers, docker containers, or virtual environments. Just a statically-linked rust crate.
+The current ML ecosystem is too fragmented, and the solution isn't another layer of abstraction. Luminal is written in rust, and interacts directly with the accelerator APIs (CUDA, Metal, etc.). No indirections or abstractions, compatibility layers, docker containers, or virtual environments. Just a statically-linked rust crate.
 
 ### Validated against Pytorch
 
