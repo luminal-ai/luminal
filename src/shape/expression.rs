@@ -235,7 +235,14 @@ impl Term {
             Term::Or => Some(|a, b| Some((a != 0 || b != 0) as i64)),
             Term::Gte => Some(|a, b| Some((a >= b) as i64)),
             Term::Lt => Some(|a, b| Some((a < b) as i64)),
-            Term::CeilDiv => Some(|a, b| Some(if a % b != 0 { a / b + 1 } else { a / b })),
+            Term::CeilDiv => Some(|a, b| {
+                let q = a.checked_div(b)?;
+                if a.checked_rem(b)? != 0 {
+                    q.checked_add(1)
+                } else {
+                    Some(q)
+                }
+            }),
             _ => None,
         }
     }
@@ -1440,6 +1447,29 @@ mod tests {
 
         assert_eq!(mask.exec_single_var_checked(160), Some(1));
         assert_eq!(mask.exec_single_var_checked(161), Some(0));
+    }
+
+    #[test]
+    fn test_ceil_div_checked_zero_divisor_returns_none() {
+        let x = expr('x');
+        assert_eq!(x.ceil_div(0).exec_single_var_checked(5), None);
+        assert_eq!(expr(0).ceil_div(0).exec_single_var_checked(0), None);
+    }
+
+    #[test]
+    fn test_ceil_div_checked_overflow_returns_none() {
+        let min = IntegerExpression::from(i64::MIN);
+        assert_eq!(min.ceil_div(-1i64).exec_single_var_checked(0), None);
+    }
+
+    #[test]
+    fn test_ceil_div_checked_matches_unchecked() {
+        let x = expr('x');
+        for (n, d, want) in [(0usize, 3usize, 0usize), (5, 3, 2), (6, 3, 2), (1, 3, 1)] {
+            let e = x.ceil_div(d);
+            assert_eq!(e.exec_single_var_checked(n), Some(want));
+            assert_eq!(e.exec_single_var(n), want);
+        }
     }
 
     #[test]
