@@ -28,6 +28,13 @@ jobs:
                   python-version: "3.11"
             - name: Update Rust toolchain
               run: rustup update
-            - uses: pre-commit/action@v3.0.1
+            - name: Lint workspace
+              uses: pre-commit/action@v3.0.1
               with:
                   extra_args: cargo-clippy --all-files
+            - name: Lint CUDA Lite with default features
+              uses: pre-commit/action@v3.0.1
+              with:
+                  extra_args: --hook-stage manual cargo-clippy-cuda-lite --all-files
+            - name: Lint CUDA Lite with device support
+              run: cargo clippy -p luminal_cuda_lite --features device --all-targets -- -D warnings
