@@ -4954,16 +4954,37 @@
   :ruleset main_ruleset :name "core: injectivity of a left-major contiguous layout tensor"
 )
 
-; STRIDED NO-OVERLAP FOLD: DELETED (Austin's ruling, 2026-08-05). The
-; nested-boxes analysis (innermost-out, stride >= footprint-so-far) was
-; sufficient-not-necessary and ORDER-SENSITIVE — a transposed
-; contiguous layout is a bijection it could not see. The ablation ran
-; the full suite green with it disabled: every write path is certified
-; by the contiguous arms; it guarded nothing. If strided-write
-; injectivity is ever needed, the successor should be permutation-
-; invariant (sort the (extent, stride) pairs by stride before the
-; nested-boxes walk) or live in the SMT lane per the symbolic-
-; injectivity ruling.
+; DENSE IN SOME AXIS ORDER. A strided layout whose axes can be taken one
+; at a time, each with a stride equal to the number of elements the axes
+; taken before it span, is a bijection onto [0, product of its extents):
+; a dense layout with its axes permuted. The binding states one
+; (strided-axis tensor bit extent stride) row per axis whose extent is
+; not the literal 1 (such an axis never moves an address), and the start
+; (dense-with-axes-remaining tensor all-bits (IntLit 1)). Axes are bits of
+; an i64; egglog has no set sort. Any axis whose stride is the current
+; span may be taken next, so the walk does not depend on axis order; the
+; nested-boxes fold deleted on 2026-08-05 did, and could not see a
+; transposed contiguous layout. A stride is the span only when the two
+; are one class, so overlapping, broadcast (0), reversed and gapped
+; strides are never taken; literal layouts with gaps are proved by the
+; binding itself. An extent that may be 0 needs no case: a tensor with an
+; empty axis has no two coordinates to collide.
+(relation strided-axis (LayoutTensor i64 IntExpr IntExpr))
+(relation dense-with-axes-remaining (LayoutTensor i64 IntExpr))
+(rule
+  (
+    (dense-with-axes-remaining ?tensor ?remaining ?span)
+    (strided-axis ?tensor ?axis ?extent ?span)
+    (= ?axis (& ?remaining ?axis))
+  )
+  ((dense-with-axes-remaining ?tensor (^ ?remaining ?axis) (IntMul ?span ?extent)))
+  :ruleset main_ruleset :name "core: an axis whose stride is the span of the axes before it extends the dense span"
+)
+(rule
+  ((dense-with-axes-remaining ?tensor 0 ?span))
+  ((set (injectivity-of ?tensor) (Injective)))
+  :ruleset main_ruleset :name "core: injectivity of a layout tensor dense in some order of its axes"
+)
 
 
 ;; @SPLICE rewrites
