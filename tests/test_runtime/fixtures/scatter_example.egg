@@ -52,8 +52,8 @@
 
 ; Iota authoring contract: every constructed iota demands its expression's
 ; bounds — an absent entry fails the check loudly at the fixpoint.
-(check (= ?demanded_lower (lower-bound-of (CoordVar row_shape 0))))
-(check (= ?demanded_upper (upper-bound-of (CoordVar row_shape 0))))
+(check (= ?demanded_lower (lower-bound-constant-of (CoordVar row_shape 0))))
+(check (= ?demanded_upper (upper-bound-constant-of (CoordVar row_shape 0))))
 
 ; --- dtype: carried from init AND src, duplicatively (atoms — the
 ; tripwire is legal, and its silence here IS the agreement proof) ---

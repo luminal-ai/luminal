@@ -9,11 +9,11 @@
 (let position (CoordVar (ShapeLit (IntExprCons (IntLit 4) (IntExprNil))) 0))
 
 ; --- decided comparisons collapse to their literals ---
-(let decided_true (IntCastFromBool (BoolLessThanInt (IntLit 2) (IntLit 5))))
-(let decided_false (IntCastFromBool (BoolLessThanInt (IntLit 7) (IntLit 5))))
+(let decided_true (IntCastFromBool (BoolExpressionLessThanInt (IntLit 2) (IntLit 5))))
+(let decided_false (IntCastFromBool (BoolExpressionLessThanInt (IntLit 7) (IntLit 5))))
 
 ; --- undecided: position < 2 varies over the box ---
-(let undecided (IntCastFromBool (BoolLessThanInt position (IntLit 2))))
+(let undecided (IntCastFromBool (BoolExpressionLessThanInt position (IntLit 2))))
 
 ; --- the pad clamp: min(max(position - 1, 0), 2) over positions [0, 4) ---
 (let clamp
@@ -25,31 +25,31 @@
 ;     use before-1 < position: 0 < position.)
 (let mask
   (IntMul
-    (IntCastFromBool (BoolLessThanInt (IntLit 0) position))
-    (IntCastFromBool (BoolLessThanInt position (IntLit 3)))))
+    (IntCastFromBool (BoolExpressionLessThanInt (IntLit 0) position))
+    (IntCastFromBool (BoolExpressionLessThanInt position (IntLit 3)))))
 
 (run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)) (run materializing-copy-mint) (run layout-tensor-op-metadata) (saturate (run fixpoint-invariants)))
 
 ; Decided comparisons ARE their literals — at the BOOL level first, and
 ; through the cast's literal mapping at the ring level.
-(check (= (BoolLessThanInt (IntLit 2) (IntLit 5)) (BoolLit true)))
-(check (= (BoolLessThanInt (IntLit 7) (IntLit 5)) (BoolLit false)))
+(check (= (BoolExpressionLessThanInt (IntLit 2) (IntLit 5)) (BoolLit true)))
+(check (= (BoolExpressionLessThanInt (IntLit 7) (IntLit 5)) (BoolLit false)))
 (check (= decided_true (IntLit 1)))
 (check (= decided_false (IntLit 0)))
 
 ; The undecided indicator stays a bit — bounds [0, 1], unioned with neither.
-(check (= (lower-bound-of undecided) (bigint 0)))
-(check (= (upper-bound-of undecided) (bigint 1)))
+(check (= (lower-bound-constant-of undecided) (bigint 0)))
+(check (= (upper-bound-constant-of undecided) (bigint 1)))
 (fail (check (= undecided (IntLit 0))))
 (fail (check (= undecided (IntLit 1))))
-(fail (check (= (BoolLessThanInt position (IntLit 2)) (BoolLit true))))
-(fail (check (= (BoolLessThanInt position (IntLit 2)) (BoolLit false))))
+(fail (check (= (BoolExpressionLessThanInt position (IntLit 2)) (BoolLit true))))
+(fail (check (= (BoolExpressionLessThanInt position (IntLit 2)) (BoolLit false))))
 
 ; The clamp's bounds derive through Max then Min: [0, 2] — in-bounds for a
 ; parent extent of 3, the certificate the pad gather rides.
-(check (= (lower-bound-of clamp) (bigint 0)))
-(check (= (upper-bound-of clamp) (bigint 2)))
+(check (= (lower-bound-constant-of clamp) (bigint 0)))
+(check (= (upper-bound-constant-of clamp) (bigint 2)))
 
 ; The mask product stays a bit.
-(check (= (lower-bound-of mask) (bigint 0)))
-(check (= (upper-bound-of mask) (bigint 1)))
+(check (= (lower-bound-constant-of mask) (bigint 0)))
+(check (= (upper-bound-constant-of mask) (bigint 1)))

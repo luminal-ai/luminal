@@ -929,12 +929,12 @@ impl LogicalGraph {
             };
             if before != IntExpr::from(0) {
                 factors.push(format!(
-                    "(IntCastFromBool (BoolLessThanInt {before_term} (IntAdd {coord} (IntLit 1))))"
+                    "(IntCastFromBool (BoolExpressionLessThanInt {before_term} (IntAdd {coord} (IntLit 1))))"
                 ));
             }
             if after != IntExpr::from(0) {
                 factors.push(format!(
-                    "(IntCastFromBool (BoolLessThanInt {coord} {bound_term}))"
+                    "(IntCastFromBool (BoolExpressionLessThanInt {coord} {bound_term}))"
                 ));
             }
         }
@@ -1478,8 +1478,12 @@ impl LogicalGraph {
         }
         for contract in &self.contracts {
             let (relation, extent, n) = match contract {
-                Contract::ExtentEq { extent, n } => ("extent-eq", extent, n),
-                Contract::ExtentAtLeast { extent, n } => ("extent-at-least", extent, n),
+                Contract::ExtentEq { extent, n } => {
+                    ("expected-invariant-extent-equals-constant", extent, n)
+                }
+                Contract::ExtentAtLeast { extent, n } => {
+                    ("expected-invariant-extent-at-least-constant", extent, n)
+                }
             };
             text.push_str(&format!("({relation} {} {n})\n", Self::dim_term(extent)?));
         }
@@ -1637,10 +1641,10 @@ pub(crate) fn int_expr_term(expr: &IntExpr, coord_terms: &[String], at: &str) ->
                     // ours are the bool bridge's indicators. Over the discrete
                     // integers, a >= b is spelled b < a+1 — one constructor.
                     Term::Lt => {
-                        format!("(IntCastFromBool (BoolLessThanInt {left} {right}))")
+                        format!("(IntCastFromBool (BoolExpressionLessThanInt {left} {right}))")
                     }
                     Term::Gte => format!(
-                        "(IntCastFromBool (BoolLessThanInt {right} (IntAdd {left} (IntLit 1))))"
+                        "(IntCastFromBool (BoolExpressionLessThanInt {right} (IntAdd {left} (IntLit 1))))"
                     ),
                     _ => unreachable!(),
                 };

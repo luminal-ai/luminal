@@ -11,8 +11,8 @@
 ; nothing proved. The reverse round trip is lossy and has no such identity.
 (rule ((= ?out (LogicalCast (LogicalCast ?in (Int64)) (Int)))
        (= (dtype-of ?in) (Int))
-       (>= (value-lower-bound-of ?in) (bigint -2147483648))
-       (<= (value-upper-bound-of ?in) (bigint 2147483647)))
+       (>= (value-lower-bound-constant-of ?in) (bigint -2147483648))
+       (<= (value-upper-bound-constant-of ?in) (bigint 2147483647)))
       ((union ?out ?in))
       :ruleset main_ruleset :name "cast/rewrite: exact int32 widening round trip")
 

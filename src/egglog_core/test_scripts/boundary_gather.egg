@@ -57,8 +57,8 @@
 
 ; Iota authoring contract: every constructed iota demands its expression's
 ; bounds — an absent entry fails the check loudly at the fixpoint.
-(check (= ?demanded_lower (lower-bound-of (CoordVar lookup_shape 0))))
-(check (= ?demanded_upper (upper-bound-of (CoordVar lookup_shape 0))))
+(check (= ?demanded_lower (lower-bound-constant-of (CoordVar lookup_shape 0))))
+(check (= ?demanded_upper (upper-bound-constant-of (CoordVar lookup_shape 0))))
 
 ; The variable-arity op match fired: the gather is implementable.
 (check

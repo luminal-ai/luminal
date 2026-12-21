@@ -299,8 +299,8 @@ mod tests {
                 None,
                 r#"
 (let extent (IntVar "fold-late-singleton"))
-(set (lower-bound-of extent) (bigint 1))
-(set (upper-bound-of extent) (bigint 8))
+(set (lower-bound-constant-of extent) (bigint 1))
+(set (upper-bound-constant-of extent) (bigint 8))
 (let dimensions (IntExprCons extent (IntExprCons (IntLit 4) (IntExprNil))))
 (let shape (ShapeLit dimensions))
 (let pinned_dimensions (IntExprCons (IntLit 1) (IntExprCons (IntLit 4) (IntExprNil))))
@@ -354,9 +354,9 @@ mod tests {
           (let wrap (LogicalAdd minus one))
           (let square (LogicalMul minus minus))
           (run-schedule (repeat 8 (seq (saturate (run prop)) (run main_ruleset))))
-          (check (= (value-lower-bound-of wrap) (bigint 0)))
-          (check (= (value-upper-bound-of wrap) (- (* (bigint 4294967296) (bigint 4294967296)) (bigint 1))))
-          (check (= (value-lower-bound-of square) (bigint 0)))
+          (check (= (value-lower-bound-constant-of wrap) (bigint 0)))
+          (check (= (value-upper-bound-constant-of wrap) (- (* (bigint 4294967296) (bigint 4294967296)) (bigint 1))))
+          (check (= (value-lower-bound-constant-of square) (bigint 0)))
         "#).unwrap();
     }
 

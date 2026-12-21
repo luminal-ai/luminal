@@ -150,8 +150,8 @@ fn zero_inner_offset_does_not_retire_the_canonical_shift() {
 fn normalization_preserves_truncated_division_at_negative_inputs() {
     let mut graph = graph(
         "(let x (IntVar \"x\"))
-         (set (lower-bound-of x) (bigint -12))
-         (set (upper-bound-of x) (bigint 12))
+         (set (lower-bound-constant-of x) (bigint -12))
+         (set (upper-bound-constant-of x) (bigint 12))
          (let quotient (IntTruncDiv x (IntLit 3)))
          (let result (IntAdd (IntLit -2) (IntAdd quotient (IntLit 5))))",
     );
@@ -189,14 +189,14 @@ fn combined_offset_outside_i64_is_not_wrapped() {
 fn mixed_radix_digits_recompose_for_signed_dividends() {
     let mut graph = graph(
         r#"(let n (IntVar "n"))
-        (set (lower-bound-of n) (bigint -10000))
-        (set (upper-bound-of n) (bigint 10000))
+        (set (lower-bound-constant-of n) (bigint -10000))
+        (set (upper-bound-constant-of n) (bigint 10000))
         (let a (IntVar "a"))
-        (set (lower-bound-of a) (bigint 1))
-        (set (upper-bound-of a) (bigint 16))
+        (set (lower-bound-constant-of a) (bigint 1))
+        (set (upper-bound-constant-of a) (bigint 16))
         (let b (IntVar "b"))
-        (set (lower-bound-of b) (bigint 1))
-        (set (upper-bound-of b) (bigint 16))
+        (set (lower-bound-constant-of b) (bigint 1))
+        (set (upper-bound-constant-of b) (bigint 16))
         (let low (IntTruncRem n a))
         (let middle (IntTruncRem (IntTruncDiv n a) b))
         (let combined (IntAdd (IntMul middle a) low))

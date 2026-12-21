@@ -386,7 +386,7 @@ impl<'a> ExtractionSession<'a> {
             .egraph
             .nodes
             .values()
-            .filter(|node| node.op == "value-lower-bound-of")
+            .filter(|node| node.op == "value-lower-bound-constant-of")
             .filter_map(|node| {
                 node.children
                     .first()

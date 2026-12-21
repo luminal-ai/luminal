@@ -101,7 +101,7 @@
     ; beside the lattice-pair bounds), so the decision lives on the
     ; comparison class itself and every BoolExpr consumer sees it.
     (BoolLit bool)
-    (BoolLessThanInt IntExpr IntExpr)
+    (BoolExpressionLessThanInt IntExpr IntExpr)
   )
 
   ; Expression List
@@ -1528,8 +1528,8 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; INTEGER BOUNDS LATTICE (Stage I0 of the Option C plan).
 ;
-; Every IntExpr class gets optional BigInt range bounds: lower-bound-of only
-; ever RISES (:merge max), upper-bound-of only ever FALLS (:merge min) —
+; Every IntExpr class gets optional BigInt range bounds: lower-bound-constant-of only
+; ever RISES (:merge max), upper-bound-constant-of only ever FALLS (:merge min) —
 ; monotone tightening, so a bound is a POSITIVE certificate and rules
 ; reading bounds as premises are fail-closed (no fact -> no fire; a fresh
 ; term simply waits for its bounds). Bounds are BigInt so deep stride /
@@ -1547,15 +1547,15 @@
 ;   (b) an inconsistent seed (e.g. hi set below a pinned value),
 ;   (c) an empty axis (extent < 1 — separately trapped below).
 ; Never silence it; identify the arm first.
-(function lower-bound-of (IntExpr) BigInt :merge (max old new))
-(function upper-bound-of (IntExpr) BigInt :merge (min old new))
+(function lower-bound-constant-of (IntExpr) BigInt :merge (max old new))
+(function upper-bound-constant-of (IntExpr) BigInt :merge (min old new))
 
 ; A literal is exactly itself.
 (rule
   ((= ?expr (IntLit ?value)))
   (
-    (set (lower-bound-of ?expr) (bigint ?value))
-    (set (upper-bound-of ?expr) (bigint ?value))
+    (set (lower-bound-constant-of ?expr) (bigint ?value))
+    (set (upper-bound-constant-of ?expr) (bigint ?value))
   )
   :ruleset main_ruleset :name "core: bounds of an IntLit are the literal itself"
 )
@@ -1574,8 +1574,8 @@
 ; remains a BigInt-lattice fact only.
 (rule
   (
-    (= ?bound (lower-bound-of ?expr))
-    (= ?bound (upper-bound-of ?expr))
+    (= ?bound (lower-bound-constant-of ?expr))
+    (= ?bound (upper-bound-constant-of ?expr))
     (= ?value (bigint-to-i64 ?bound))
   )
   ((union ?expr (IntLit ?value)))
@@ -1596,12 +1596,12 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_upper (upper-bound-of ?extent))
+    (= ?extent_upper (upper-bound-constant-of ?extent))
     (>= ?extent_upper (bigint 1))
   )
   (
-    (set (lower-bound-of ?coord) (bigint 0))
-    (set (upper-bound-of ?coord) (- ?extent_upper (bigint 1)))
+    (set (lower-bound-constant-of ?coord) (bigint 0))
+    (set (upper-bound-constant-of ?coord) (- ?extent_upper (bigint 1)))
   )
   :ruleset main_ruleset :name "core: bounds of a CoordVar over a nonempty extent"
 )
@@ -1610,19 +1610,19 @@
 (rule
   (
     (= ?sum (IntAdd ?lhs ?rhs))
-    (= ?lhs_lower (lower-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?lhs_lower (lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
   )
-  ((set (lower-bound-of ?sum) (+ ?lhs_lower ?rhs_lower)))
+  ((set (lower-bound-constant-of ?sum) (+ ?lhs_lower ?rhs_lower)))
   :ruleset main_ruleset :name "core: lower bound of IntAdd"
 )
 (rule
   (
     (= ?sum (IntAdd ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_upper (upper-bound-of ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_upper (upper-bound-constant-of ?rhs))
   )
-  ((set (upper-bound-of ?sum) (+ ?lhs_upper ?rhs_upper)))
+  ((set (upper-bound-constant-of ?sum) (+ ?lhs_upper ?rhs_upper)))
   :ruleset main_ruleset :name "core: upper bound of IntAdd"
 )
 
@@ -1630,16 +1630,16 @@
 (rule
   (
     (= ?product (IntMul ?lhs ?rhs))
-    (= ?lhs_lower (lower-bound-of ?lhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
-    (= ?rhs_upper (upper-bound-of ?rhs))
+    (= ?lhs_lower (lower-bound-constant-of ?lhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (upper-bound-constant-of ?rhs))
   )
   (
-    (set (lower-bound-of ?product)
+    (set (lower-bound-constant-of ?product)
       (min (min (* ?lhs_lower ?rhs_lower) (* ?lhs_lower ?rhs_upper))
            (min (* ?lhs_upper ?rhs_lower) (* ?lhs_upper ?rhs_upper))))
-    (set (upper-bound-of ?product)
+    (set (upper-bound-constant-of ?product)
       (max (max (* ?lhs_lower ?rhs_lower) (* ?lhs_lower ?rhs_upper))
            (max (* ?lhs_upper ?rhs_lower) (* ?lhs_upper ?rhs_upper))))
   )
@@ -1657,17 +1657,17 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
-    (set (lower-bound-of ?quotient)
+    (set (lower-bound-constant-of ?quotient)
       (min (min (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (min (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
-    (set (upper-bound-of ?quotient)
+    (set (upper-bound-constant-of ?quotient)
       (max (max (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (max (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
   )
@@ -1676,17 +1676,17 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
-    (set (lower-bound-of ?quotient)
+    (set (lower-bound-constant-of ?quotient)
       (min (min (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (min (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
-    (set (upper-bound-of ?quotient)
+    (set (upper-bound-constant-of ?quotient)
       (max (max (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (max (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
   )
@@ -1700,17 +1700,17 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
-    (set (lower-bound-of ?quotient)
+    (set (lower-bound-constant-of ?quotient)
       (min (min (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (min (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
-    (set (upper-bound-of ?quotient)
+    (set (upper-bound-constant-of ?quotient)
       (+ (bigint 1)
          (max (max (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
               (max (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper)))))
@@ -1720,17 +1720,17 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
-    (set (lower-bound-of ?quotient)
+    (set (lower-bound-constant-of ?quotient)
       (min (min (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
            (min (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper))))
-    (set (upper-bound-of ?quotient)
+    (set (upper-bound-constant-of ?quotient)
       (+ (bigint 1)
          (max (max (/ ?dividend_lower ?divisor_lower) (/ ?dividend_lower ?divisor_upper))
               (max (/ ?dividend_upper ?divisor_lower) (/ ?dividend_upper ?divisor_upper)))))
@@ -1743,26 +1743,26 @@
 (rule
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
-    (set (lower-bound-of ?remainder) (- (bigint 1) ?divisor_upper))
-    (set (upper-bound-of ?remainder) (- ?divisor_upper (bigint 1)))
+    (set (lower-bound-constant-of ?remainder) (- (bigint 1) ?divisor_upper))
+    (set (upper-bound-constant-of ?remainder) (- ?divisor_upper (bigint 1)))
   )
   :ruleset main_ruleset :name "core: bounds of IntTruncRem, positive divisor"
 )
 (rule
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
-    (= ?divisor_lower (lower-bound-of ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
-    (set (lower-bound-of ?remainder) (+ ?divisor_lower (bigint 1)))
-    (set (upper-bound-of ?remainder) (- (bigint -1) ?divisor_lower))
+    (set (lower-bound-constant-of ?remainder) (+ ?divisor_lower (bigint 1)))
+    (set (upper-bound-constant-of ?remainder) (- (bigint -1) ?divisor_lower))
   )
   :ruleset main_ruleset :name "core: bounds of IntTruncRem, negative divisor"
 )
@@ -1773,16 +1773,16 @@
 (rule
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
     (>= ?dividend_lower (bigint 0))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
   )
   (
-    (set (lower-bound-of ?remainder) (bigint 0))
-    (set (upper-bound-of ?remainder)
+    (set (lower-bound-constant-of ?remainder) (bigint 0))
+    (set (upper-bound-constant-of ?remainder)
       (min ?dividend_upper (- ?divisor_upper (bigint 1))))
   )
   :ruleset main_ruleset :name "core: IntTruncRem refinement for a nonnegative dividend"
@@ -1794,37 +1794,37 @@
 (rule
   (
     (= ?minimum (IntMin ?lhs ?rhs))
-    (= ?lhs_lower (lower-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?lhs_lower (lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
   )
-  ((set (lower-bound-of ?minimum) (min ?lhs_lower ?rhs_lower)))
+  ((set (lower-bound-constant-of ?minimum) (min ?lhs_lower ?rhs_lower)))
   :ruleset main_ruleset :name "core: lower bound of IntMin"
 )
 (rule
   (
     (= ?minimum (IntMin ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_upper (upper-bound-of ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_upper (upper-bound-constant-of ?rhs))
   )
-  ((set (upper-bound-of ?minimum) (min ?lhs_upper ?rhs_upper)))
+  ((set (upper-bound-constant-of ?minimum) (min ?lhs_upper ?rhs_upper)))
   :ruleset main_ruleset :name "core: upper bound of IntMin"
 )
 (rule
   (
     (= ?maximum (IntMax ?lhs ?rhs))
-    (= ?lhs_lower (lower-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?lhs_lower (lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
   )
-  ((set (lower-bound-of ?maximum) (max ?lhs_lower ?rhs_lower)))
+  ((set (lower-bound-constant-of ?maximum) (max ?lhs_lower ?rhs_lower)))
   :ruleset main_ruleset :name "core: lower bound of IntMax"
 )
 (rule
   (
     (= ?maximum (IntMax ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_upper (upper-bound-of ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_upper (upper-bound-constant-of ?rhs))
   )
-  ((set (upper-bound-of ?maximum) (max ?lhs_upper ?rhs_upper)))
+  ((set (upper-bound-constant-of ?maximum) (max ?lhs_upper ?rhs_upper)))
   :ruleset main_ruleset :name "core: upper bound of IntMax"
 )
 
@@ -1842,8 +1842,8 @@
 ; Per-op propagation rules live in each op module's value_bounds.egg;
 ; the seeds below are op-independent. These rules only set lattice
 ; facts — never unions.
-(function value-lower-bound-of (LogicalTensor) BigInt :merge (max old new))
-(function value-upper-bound-of (LogicalTensor) BigInt :merge (min old new))
+(function value-lower-bound-constant-of (LogicalTensor) BigInt :merge (max old new))
+(function value-upper-bound-constant-of (LogicalTensor) BigInt :merge (min old new))
 
 ; STORAGE BOUNDS (2026-10-28): a value read from storage lies in its
 ; dtype's range, so a declared Int / Int64 input carries that range as
@@ -1853,12 +1853,12 @@
 ; exactly what the proof gates check, and a dtype-range seed would
 ; assert that no overflow happened.
 (rule ((= ?t (LogicalTensorInputLit ?id ?shape (Int))))
- ((set (value-lower-bound-of ?t) (bigint -2147483648))
-  (set (value-upper-bound-of ?t) (bigint 2147483647)))
+ ((set (value-lower-bound-constant-of ?t) (bigint -2147483648))
+  (set (value-upper-bound-constant-of ?t) (bigint 2147483647)))
  :ruleset main_ruleset :name "core: an Int input holds values in the Int range")
 (rule ((= ?t (LogicalTensorInputLit ?id ?shape (Int64))))
- ((set (value-lower-bound-of ?t) (bigint -9223372036854775808))
-  (set (value-upper-bound-of ?t) (bigint 9223372036854775807)))
+ ((set (value-lower-bound-constant-of ?t) (bigint -9223372036854775808))
+  (set (value-upper-bound-constant-of ?t) (bigint 9223372036854775807)))
  :ruleset main_ruleset :name "core: an Int64 input holds values in the Int64 range")
 
 ; Iota inheritance: an iota's values ARE its index expression over the
@@ -1869,17 +1869,17 @@
 (rule
   (
     (= ?tensor (LogicalIota ?expr ?shape))
-    (= ?lower (lower-bound-of ?expr))
+    (= ?lower (lower-bound-constant-of ?expr))
   )
-  ((set (value-lower-bound-of ?tensor) ?lower))
+  ((set (value-lower-bound-constant-of ?tensor) ?lower))
   :ruleset main_ruleset :name "core: value lower bound of LogicalIota from its index expr"
 )
 (rule
   (
     (= ?tensor (LogicalIota ?expr ?shape))
-    (= ?upper (upper-bound-of ?expr))
+    (= ?upper (upper-bound-constant-of ?expr))
   )
-  ((set (value-upper-bound-of ?tensor) ?upper))
+  ((set (value-upper-bound-constant-of ?tensor) ?upper))
   :ruleset main_ruleset :name "core: value upper bound of LogicalIota from its index expr"
 )
 
@@ -1888,8 +1888,8 @@
 (rule
   ((= ?cast (IntCastFromBool ?bool)))
   (
-    (set (lower-bound-of ?cast) (bigint 0))
-    (set (upper-bound-of ?cast) (bigint 1))
+    (set (lower-bound-constant-of ?cast) (bigint 0))
+    (set (upper-bound-constant-of ?cast) (bigint 1))
   )
   :ruleset main_ruleset :name "core: IntCastFromBool is bounded to [0, 1]"
 )
@@ -1901,23 +1901,23 @@
 ;   a < b fails everywhere   iff  lower(a) >= upper(b)
 (rule
   (
-    (= ?comparison (BoolLessThanInt ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?comparison (BoolExpressionLessThanInt ?lhs ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
     (< ?lhs_upper ?rhs_lower)
   )
   ((union ?comparison (BoolLit true)))
-  :ruleset main_ruleset :name "core: BoolLessThanInt decided true by value bounds"
+  :ruleset main_ruleset :name "core: BoolExpressionLessThanInt decided true by value bounds"
 )
 (rule
   (
-    (= ?comparison (BoolLessThanInt ?lhs ?rhs))
-    (= ?lhs_lower (lower-bound-of ?lhs))
-    (= ?rhs_upper (upper-bound-of ?rhs))
+    (= ?comparison (BoolExpressionLessThanInt ?lhs ?rhs))
+    (= ?lhs_lower (lower-bound-constant-of ?lhs))
+    (= ?rhs_upper (upper-bound-constant-of ?rhs))
     (>= ?lhs_lower ?rhs_upper)
   )
   ((union ?comparison (BoolLit false)))
-  :ruleset main_ruleset :name "core: BoolLessThanInt decided false by value bounds"
+  :ruleset main_ruleset :name "core: BoolExpressionLessThanInt decided false by value bounds"
 )
 ; The cast maps bool literals to the ring's indicators.
 (rewrite (IntCastFromBool (BoolLit true)) (IntLit 1) :ruleset main_ruleset :name "core: IntCastFromBool of true is the literal 1")
@@ -1928,8 +1928,8 @@
 ; bugs).
 (rule
   (
-    (= ?lower (lower-bound-of ?expr))
-    (= ?upper (upper-bound-of ?expr))
+    (= ?lower (lower-bound-constant-of ?expr))
+    (= ?upper (upper-bound-constant-of ?expr))
     (> ?lower ?upper)
   )
   ((panic "crossed IntExpr bounds: unsound union or inconsistent seed"))
@@ -1957,7 +1957,7 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_upper (upper-bound-of ?extent))
+    (= ?extent_upper (upper-bound-constant-of ?extent))
     (<= ?extent_upper (bigint -1))
   )
   ((panic "CoordVar with provably negative extent: malformed shape"))
@@ -2057,12 +2057,12 @@
 
 ; --- R1: value route ---
 (rule
-  ((= ?lower (lower-bound-of ?expr)) (> ?lower (bigint 0)))
+  ((= ?lower (lower-bound-constant-of ?expr)) (> ?lower (bigint 0)))
   ((provably-cannot-union-with-zero ?expr))
   :ruleset main_ruleset :name "core: nonzero certificate: positive lower bound"
 )
 (rule
-  ((= ?upper (upper-bound-of ?expr)) (< ?upper (bigint 0)))
+  ((= ?upper (upper-bound-constant-of ?expr)) (< ?upper (bigint 0)))
   ((provably-cannot-union-with-zero ?expr))
   :ruleset main_ruleset :name "core: nonzero certificate: negative upper bound"
 )
@@ -2075,7 +2075,7 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (>= ?extent_lower (bigint 2))
   )
   ((provably-cannot-union-with-zero ?coord))
@@ -2099,7 +2099,7 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (>= ?extent_lower (bigint 2))
   )
   ((axis-in-support ?coord ?axis))
@@ -2123,9 +2123,9 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (>= ?extent_lower (bigint 1))
-    (= ?extent_upper (upper-bound-of ?extent))
+    (= ?extent_upper (upper-bound-constant-of ?extent))
     (<= ?extent_upper (bigint 1))
   )
   ((union ?coord (IntLit 0)))
@@ -2147,7 +2147,7 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (>= ?extent_lower (bigint 1))
   )
   (
@@ -2162,7 +2162,7 @@
     (= ?coord (CoordVar ?shape ?axis))
     (= ?shape (ShapeLit ?dims))
     (= ?extent (expr-list-nth-from-end ?dims ?axis))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (>= ?extent_lower (bigint 1))
   )
   (
@@ -2343,9 +2343,9 @@
 ; zero; both premises shrink-stable.
 (rule
   (
-    (= ?lower (lower-bound-of ?expr))
+    (= ?lower (lower-bound-constant-of ?expr))
     (>= ?lower (bigint 0))
-    (= ?upper (upper-bound-of ?expr))
+    (= ?upper (upper-bound-constant-of ?expr))
     (<= ?upper (bigint 0))
   )
   ((union ?expr (IntLit 0)))
@@ -2478,7 +2478,7 @@
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
     (provably-exact-division-expression ?dividend ?divisor)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
@@ -2491,7 +2491,7 @@
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
     (provably-exact-division-expression ?dividend ?divisor)
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
@@ -2511,7 +2511,7 @@
   (
     (= ?quotient (IntTruncDiv ?dividend ?divisor))
     (= ?dividend (IntMul ?x ?divisor))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
@@ -2524,7 +2524,7 @@
   (
     (= ?quotient (IntTruncDiv ?dividend ?divisor))
     (= ?dividend (IntMul ?x ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
@@ -2537,7 +2537,7 @@
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
     (= ?dividend (IntMul ?x ?divisor))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   (
@@ -2550,7 +2550,7 @@
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
     (= ?dividend (IntMul ?x ?divisor))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   (
@@ -2568,7 +2568,7 @@
     (= ?trunc_quotient (IntTruncDiv ?dividend ?divisor))
     (= ?ceil_quotient (IntCeilDiv ?dividend ?divisor))
     (provably-exact-division-expression ?dividend ?divisor)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?trunc_quotient ?ceil_quotient))
@@ -2579,7 +2579,7 @@
     (= ?trunc_quotient (IntTruncDiv ?dividend ?divisor))
     (= ?ceil_quotient (IntCeilDiv ?dividend ?divisor))
     (provably-exact-division-expression ?dividend ?divisor)
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   ((union ?trunc_quotient ?ceil_quotient))
@@ -2643,9 +2643,9 @@
 ; must be re-verified with Pow seeds in the ladder.
 (rule
   (
-    (= ?lower (lower-bound-of ?expr))
+    (= ?lower (lower-bound-constant-of ?expr))
     (>= ?lower (bigint 1))
-    (= ?upper (upper-bound-of ?expr))
+    (= ?upper (upper-bound-constant-of ?expr))
     (<= ?upper (bigint 1))
   )
   ((union ?expr (IntLit 1)))
@@ -2654,7 +2654,7 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?x ?x))
-    (= ?x_lower (lower-bound-of ?x))
+    (= ?x_lower (lower-bound-constant-of ?x))
     (>= ?x_lower (bigint 1))
   )
   ((union ?quotient (IntLit 1)))
@@ -2663,7 +2663,7 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?x ?x))
-    (= ?x_upper (upper-bound-of ?x))
+    (= ?x_upper (upper-bound-constant-of ?x))
     (<= ?x_upper (bigint -1))
   )
   ((union ?quotient (IntLit 1)))
@@ -2672,7 +2672,7 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?x ?x))
-    (= ?x_lower (lower-bound-of ?x))
+    (= ?x_lower (lower-bound-constant-of ?x))
     (>= ?x_lower (bigint 1))
   )
   ((union ?quotient (IntLit 1)))
@@ -2681,7 +2681,7 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?x ?x))
-    (= ?x_upper (upper-bound-of ?x))
+    (= ?x_upper (upper-bound-constant-of ?x))
     (<= ?x_upper (bigint -1))
   )
   ((union ?quotient (IntLit 1)))
@@ -2720,13 +2720,13 @@
   (
     (= ?quotient (IntTruncDiv ?sum ?divisor))
     (= ?sum (IntAdd ?offset (IntMul ?scale ?divisor)))
-    (= ?offset_lower (lower-bound-of ?offset))
+    (= ?offset_lower (lower-bound-constant-of ?offset))
     (>= ?offset_lower (bigint 0))
-    (= ?sum_lower (lower-bound-of ?sum))
+    (= ?sum_lower (lower-bound-constant-of ?sum))
     (>= ?sum_lower (bigint 0))
-    (= ?sum_upper (upper-bound-of ?sum))
+    (= ?sum_upper (upper-bound-constant-of ?sum))
     (< ?sum_lower ?sum_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?quotient (IntAdd (IntTruncDiv ?offset ?divisor) ?scale)))
@@ -2737,13 +2737,13 @@
   (
     (= ?remainder (IntTruncRem ?sum ?divisor))
     (= ?sum (IntAdd ?offset (IntMul ?scale ?divisor)))
-    (= ?offset_lower (lower-bound-of ?offset))
+    (= ?offset_lower (lower-bound-constant-of ?offset))
     (>= ?offset_lower (bigint 0))
-    (= ?sum_lower (lower-bound-of ?sum))
+    (= ?sum_lower (lower-bound-constant-of ?sum))
     (>= ?sum_lower (bigint 0))
-    (= ?sum_upper (upper-bound-of ?sum))
+    (= ?sum_upper (upper-bound-constant-of ?sum))
     (< ?sum_lower ?sum_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?remainder (IntTruncRem ?offset ?divisor)))
@@ -2757,10 +2757,10 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
     (>= ?dividend_lower (bigint 0))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (< ?dividend_upper ?divisor_lower)
   )
   (
@@ -2772,10 +2772,10 @@
 (rule
   (
     (= ?remainder (IntTruncRem ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
     (>= ?dividend_lower (bigint 0))
-    (= ?dividend_upper (upper-bound-of ?dividend))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (< ?dividend_upper ?divisor_lower)
   )
   (
@@ -2804,7 +2804,7 @@
 (rule
   (
     (= ?sum (IntAdd (IntMul ?divisor (IntTruncDiv ?n ?divisor)) (IntTruncRem ?n ?divisor)))
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?sum ?n))
@@ -2813,7 +2813,7 @@
 (rule
   (
     (= ?sum (IntAdd (IntMul ?divisor (IntTruncDiv ?n ?divisor)) (IntTruncRem ?n ?divisor)))
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   ((union ?sum ?n))
@@ -2831,8 +2831,8 @@
  ((= ?sum (IntAdd
       (IntMul (IntTruncRem (IntTruncDiv ?n ?inner) ?outer) ?inner)
       (IntTruncRem ?n ?inner)))
-  (= ?inner_lower (lower-bound-of ?inner)) (>= ?inner_lower (bigint 1))
-  (= ?outer_lower (lower-bound-of ?outer)) (>= ?outer_lower (bigint 1)))
+  (= ?inner_lower (lower-bound-constant-of ?inner)) (>= ?inner_lower (bigint 1))
+  (= ?outer_lower (lower-bound-constant-of ?outer)) (>= ?outer_lower (bigint 1)))
  ((union ?sum (IntTruncRem ?n (IntMul ?inner ?outer))))
  :ruleset main_ruleset :name "core: recompose adjacent mixed-radix digits")
 
@@ -2842,12 +2842,12 @@
 (rule
   (
     (= ?outer_quotient (IntTruncDiv (IntTruncDiv ?n ?inner_divisor) ?outer_divisor))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?inner_lower (lower-bound-of ?inner_divisor))
+    (= ?inner_lower (lower-bound-constant-of ?inner_divisor))
     (>= ?inner_lower (bigint 1))
-    (= ?outer_lower (lower-bound-of ?outer_divisor))
+    (= ?outer_lower (lower-bound-constant-of ?outer_divisor))
     (>= ?outer_lower (bigint 1))
   )
   ((union ?outer_quotient (IntTruncDiv ?n (IntMul ?inner_divisor ?outer_divisor))))
@@ -2861,11 +2861,11 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
-    (= ?dividend_lower (lower-bound-of ?dividend))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
     (>= ?dividend_lower (bigint 0))
-    (= ?dividend_upper (upper-bound-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
     (< ?dividend_lower ?dividend_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?quotient
@@ -2876,11 +2876,11 @@
 (rule
   (
     (= ?quotient (IntCeilDiv ?dividend ?divisor))
-    (= ?dividend_upper (upper-bound-of ?dividend))
+    (= ?dividend_upper (upper-bound-constant-of ?dividend))
     (<= ?dividend_upper (bigint 0))
-    (= ?dividend_lower (lower-bound-of ?dividend))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
     (< ?dividend_lower ?dividend_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?quotient (IntTruncDiv ?dividend ?divisor)))
@@ -2893,10 +2893,10 @@
 (rule
   (
     (= ?quotient (IntTruncDiv (IntMul (IntLit -1) ?n) ?divisor))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?quotient (IntMul (IntLit -1) (IntTruncDiv ?n ?divisor))))
@@ -2905,10 +2905,10 @@
 (rule
   (
     (= ?quotient (IntTruncDiv (IntMul (IntLit -1) ?n) ?divisor))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   ((union ?quotient (IntMul (IntLit -1) (IntTruncDiv ?n ?divisor))))
@@ -2917,10 +2917,10 @@
 (rule
   (
     (= ?remainder (IntTruncRem (IntMul (IntLit -1) ?n) ?divisor))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?remainder (IntMul (IntLit -1) (IntTruncRem ?n ?divisor))))
@@ -2929,10 +2929,10 @@
 (rule
   (
     (= ?remainder (IntTruncRem (IntMul (IntLit -1) ?n) ?divisor))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_upper (upper-bound-of ?divisor))
+    (= ?divisor_upper (upper-bound-constant-of ?divisor))
     (<= ?divisor_upper (bigint -1))
   )
   ((union ?remainder (IntMul (IntLit -1) (IntTruncRem ?n ?divisor))))
@@ -2949,8 +2949,8 @@
   (
     (= ?quotient (IntTruncDiv ?n (IntLit ?negative_divisor)))
     (< ?negative_divisor 0)
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
   )
   ((union ?quotient
@@ -2961,8 +2961,8 @@
   (
     (= ?remainder (IntTruncRem ?n (IntLit ?negative_divisor)))
     (< ?negative_divisor 0)
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
   )
   ((union ?remainder (IntTruncRem ?n (IntLit (- 0 ?negative_divisor)))))
@@ -2972,8 +2972,8 @@
   (
     (= ?quotient (IntCeilDiv ?n (IntLit ?negative_divisor)))
     (< ?negative_divisor 0)
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
   )
   ((union ?quotient
@@ -2983,10 +2983,10 @@
 (rule
   (
     (= ?quotient (IntTruncDiv ?n (IntMul (IntLit -1) ?divisor)))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?quotient (IntMul (IntLit -1) (IntTruncDiv ?n ?divisor))))
@@ -2995,10 +2995,10 @@
 (rule
   (
     (= ?remainder (IntTruncRem ?n (IntMul (IntLit -1) ?divisor)))
-    (= ?n_lower (lower-bound-of ?n))
-    (= ?n_upper (upper-bound-of ?n))
+    (= ?n_lower (lower-bound-constant-of ?n))
+    (= ?n_upper (upper-bound-constant-of ?n))
     (< ?n_lower ?n_upper)
-    (= ?divisor_lower (lower-bound-of ?divisor))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
     (>= ?divisor_lower (bigint 1))
   )
   ((union ?remainder (IntTruncRem ?n ?divisor)))
@@ -3040,8 +3040,8 @@
 (rule
   (
     (= ?minimum (IntMin ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
     (<= ?lhs_upper ?rhs_lower)
   )
   (
@@ -3054,8 +3054,8 @@
 (rule
   (
     (= ?maximum (IntMax ?lhs ?rhs))
-    (= ?lhs_upper (upper-bound-of ?lhs))
-    (= ?rhs_lower (lower-bound-of ?rhs))
+    (= ?lhs_upper (upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (lower-bound-constant-of ?rhs))
     (<= ?lhs_upper ?rhs_lower)
   )
   (
@@ -3088,8 +3088,8 @@
   ((= ?expr (IntAdd ?inner (IntLit ?outer_offset)))
    (= ?inner (IntAdd ?base (IntLit ?inner_offset)))
    (!= ?inner_offset 0)
-   (= ?lo (lower-bound-of ?inner))
-   (= ?hi (upper-bound-of ?inner))
+   (= ?lo (lower-bound-constant-of ?inner))
+   (= ?hi (upper-bound-constant-of ?inner))
    (< ?lo ?hi)
    (= ?offset (bigint-to-i64 (+ (bigint ?inner_offset) (bigint ?outer_offset))))
    (= ?offset 0))
@@ -3102,8 +3102,8 @@
   ((= ?expr (IntAdd ?inner (IntLit ?outer_offset)))
    (= ?inner (IntAdd ?base (IntLit ?inner_offset)))
    (!= ?inner_offset 0)
-   (= ?lo (lower-bound-of ?inner))
-   (= ?hi (upper-bound-of ?inner))
+   (= ?lo (lower-bound-constant-of ?inner))
+   (= ?hi (upper-bound-constant-of ?inner))
    (< ?lo ?hi)
    (= ?offset (bigint-to-i64 (+ (bigint ?inner_offset) (bigint ?outer_offset))))
    (!= ?offset 0))
@@ -3122,11 +3122,11 @@
   ((= ?expr (IntAdd ?inner ?other))
    (= ?inner (IntAdd ?base (IntLit ?offset)))
    (!= ?offset 0)
-   (= ?inner_lo (lower-bound-of ?inner))
-   (= ?inner_hi (upper-bound-of ?inner))
+   (= ?inner_lo (lower-bound-constant-of ?inner))
+   (= ?inner_hi (upper-bound-constant-of ?inner))
    (< ?inner_lo ?inner_hi)
-   (= ?other_lo (lower-bound-of ?other))
-   (= ?other_hi (upper-bound-of ?other))
+   (= ?other_lo (lower-bound-constant-of ?other))
+   (= ?other_hi (upper-bound-constant-of ?other))
    (< ?other_lo ?other_hi))
   ((union ?expr (IntAdd (IntAdd ?base ?other) (IntLit ?offset)))
    (subsume (IntAdd ?inner ?other))
@@ -3141,8 +3141,8 @@
     (= ?expr (IntMul ?inner ?outer))
     (= ?inner (IntMul ?lhs ?rhs))
     (provably-cannot-union-with-zero ?inner)
-    (= ?inner_lower (lower-bound-of ?inner))
-    (= ?inner_upper (upper-bound-of ?inner))
+    (= ?inner_lower (lower-bound-constant-of ?inner))
+    (= ?inner_upper (upper-bound-constant-of ?inner))
     (< ?inner_lower ?inner_upper)
   )
   ((union ?expr (IntMul ?lhs (IntMul ?rhs ?outer))))
@@ -3205,8 +3205,8 @@
     (provably-cannot-union-with-zero ?lhs)
     (provably-cannot-union-with-zero ?rhs)
     (provably-cannot-union-with-zero ?factor)
-    (= ?summands_lower (lower-bound-of ?summands))
-    (= ?summands_upper (upper-bound-of ?summands))
+    (= ?summands_lower (lower-bound-constant-of ?summands))
+    (= ?summands_upper (upper-bound-constant-of ?summands))
     (< ?summands_lower ?summands_upper)
   )
   ((union ?expr (IntAdd (IntMul ?lhs ?factor) (IntMul ?rhs ?factor))))
@@ -3368,8 +3368,8 @@
     (= ?sum (IntAdd ?lhs_product ?rhs_product))
     (= ?lhs_product (IntMul ?x ?lhs_coeff))
     (= ?rhs_product (IntMul ?x ?rhs_coeff))
-    (= ?lhs_coeff_lower (lower-bound-of ?lhs_coeff))
-    (= ?rhs_coeff_lower (lower-bound-of ?rhs_coeff))
+    (= ?lhs_coeff_lower (lower-bound-constant-of ?lhs_coeff))
+    (= ?rhs_coeff_lower (lower-bound-constant-of ?rhs_coeff))
     (>= (+ ?lhs_coeff_lower ?rhs_coeff_lower) (bigint 2))
   )
   (
@@ -3384,8 +3384,8 @@
     (= ?sum (IntAdd ?lhs_product ?rhs_product))
     (= ?lhs_product (IntMul ?x ?lhs_coeff))
     (= ?rhs_product (IntMul ?x ?rhs_coeff))
-    (= ?lhs_coeff_upper (upper-bound-of ?lhs_coeff))
-    (= ?rhs_coeff_upper (upper-bound-of ?rhs_coeff))
+    (= ?lhs_coeff_upper (upper-bound-constant-of ?lhs_coeff))
+    (= ?rhs_coeff_upper (upper-bound-constant-of ?rhs_coeff))
     (<= (+ ?lhs_coeff_upper ?rhs_coeff_upper) (bigint -1))
   )
   (
@@ -4047,10 +4047,10 @@
     ; only rise, so this premise can never un-happen. Unknown bounds
     ; stall the arm: fail-closed, house style — strengthen bounds
     ; derivation, never weaken this.
-    (= ?entry_lower (lower-bound-of ?entry))
-    (= ?entry_upper (upper-bound-of ?entry))
+    (= ?entry_lower (lower-bound-constant-of ?entry))
+    (= ?entry_upper (upper-bound-constant-of ?entry))
     (>= ?entry_lower (bigint 0))
-    (= ?extent_lower (lower-bound-of ?extent))
+    (= ?extent_lower (lower-bound-constant-of ?extent))
     (<= ?entry_upper (- ?extent_lower (bigint 1)))
   )
   ((union (int-subst-of ?expr ?map) ?entry))
@@ -4212,8 +4212,8 @@
       ((int-subst-closed-demand ?l ?m) (int-subst-closed-demand ?r ?m)) :ruleset main_ruleset :name "core: closedness demand descends into IntMax operands")
 (rule ((int-subst-closed-demand ?e ?m) (= ?e (IntCastFromBool ?b)))
       ((bool-subst-closed-demand ?b ?m)) :ruleset main_ruleset :name "core: closedness demand crosses IntCastFromBool into the bool")
-(rule ((bool-subst-closed-demand ?b ?m) (= ?b (BoolLessThanInt ?l ?r)))
-      ((int-subst-closed-demand ?l ?m) (int-subst-closed-demand ?r ?m)) :ruleset main_ruleset :name "core: closedness demand descends into BoolLessThanInt operands")
+(rule ((bool-subst-closed-demand ?b ?m) (= ?b (BoolExpressionLessThanInt ?l ?r)))
+      ((int-subst-closed-demand ?l ?m) (int-subst-closed-demand ?r ?m)) :ruleset main_ruleset :name "core: closedness demand descends into BoolExpressionLessThanInt operands")
 ; leaf closedness witnesses (the memo arms only serve leaf ROOTS now):
 (rule ((int-subst-closed-demand ?e ?m) (= ?e (IntLit ?v)))
       ((int-subst-closed ?e ?m)) :ruleset main_ruleset :name "core: IntLit leaf is closed under any map")
@@ -4225,10 +4225,10 @@
        (= ?entry (expr-list-nth-from-end ?entries ?axis))
        (= ?source_shape (ShapeLit ?source_dims))
        (= ?extent (expr-list-nth-from-end ?source_dims ?axis))
-       (= ?entry_lower (lower-bound-of ?entry))
-       (= ?entry_upper (upper-bound-of ?entry))
+       (= ?entry_lower (lower-bound-constant-of ?entry))
+       (= ?entry_upper (upper-bound-constant-of ?entry))
        (>= ?entry_lower (bigint 0))
-       (= ?extent_lower (lower-bound-of ?extent))
+       (= ?extent_lower (lower-bound-constant-of ?extent))
        (<= ?entry_upper (- ?extent_lower (bigint 1))))
       ((int-subst-closed ?e ?m)) :ruleset main_ruleset :name "core: in-domain CoordVar is closed, interval minbox arm")
 (rule ((int-subst-closed-demand ?e ?m)
@@ -4316,10 +4316,10 @@
   :ruleset main_ruleset :name "core: BoolLit leaf is closed under any map"
 )
 (rule
-  ((bool-subst-closed-demand ?bool ?map) (= ?bool (BoolLessThanInt ?lhs ?rhs))
+  ((bool-subst-closed-demand ?bool ?map) (= ?bool (BoolExpressionLessThanInt ?lhs ?rhs))
    (int-subst-closed ?lhs ?map) (int-subst-closed ?rhs ?map))
   ((bool-subst-closed ?bool ?map))
-  :ruleset main_ruleset :name "core: BoolLessThanInt closed when both operands are closed"
+  :ruleset main_ruleset :name "core: BoolExpressionLessThanInt closed when both operands are closed"
 )
 
 ; --- the σ fold ---
@@ -4346,10 +4346,10 @@
    (= ?map (IndexMapLit ?entries ?src))
    (= ?src (ShapeLit ?source_dims))
    (= ?extent (expr-list-nth-from-end ?source_dims ?axis))
-   (= ?entry_lower (lower-bound-of ?e))
-   (= ?entry_upper (upper-bound-of ?e))
+   (= ?entry_lower (lower-bound-constant-of ?e))
+   (= ?entry_upper (upper-bound-constant-of ?e))
    (>= ?entry_lower (bigint 0))
-   (= ?extent_lower (lower-bound-of ?extent))
+   (= ?extent_lower (lower-bound-constant-of ?extent))
    (<= ?entry_upper (- ?extent_lower (bigint 1))))
   ((sigma-walk ?map ?et (- ?axis 1) (map-insert ?m (CoordVar ?src ?axis) ?e)))
   :ruleset main_ruleset :name "core: σ fold admits an entry, interval minbox arm"
@@ -4542,7 +4542,7 @@
     (= ?v (IntMul (CoordVar ?osh ?pos) ?s_new))
     (= ?osh (ShapeLit ?odims))
     (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
+    (= ?extlow (lower-bound-constant-of ?ext))
     (>= ?extlow (bigint 2))
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
@@ -4557,7 +4557,7 @@
     (= ?v (CoordVar ?osh ?pos))
     (= ?osh (ShapeLit ?odims))
     (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
+    (= ?extlow (lower-bound-constant-of ?ext))
     (>= ?extlow (bigint 2))
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
@@ -4572,7 +4572,7 @@
     (= ?v (IntMul (CoordVar ?osh ?pos) ?s_new))
     (= ?osh (ShapeLit ?odims))
     (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
+    (= ?extlow (lower-bound-constant-of ?ext))
     (>= ?extlow (bigint 2))
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
@@ -4587,7 +4587,7 @@
     (= ?v (CoordVar ?osh ?pos))
     (= ?osh (ShapeLit ?odims))
     (= ?ext (expr-list-nth-from-end ?odims ?pos))
-    (= ?extlow (lower-bound-of ?ext))
+    (= ?extlow (lower-bound-constant-of ?ext))
     (>= ?extlow (bigint 2))
   )
   ((affine-place-out (IntAffineExprCons ?h ?t) ?pos ?v
@@ -4972,43 +4972,43 @@
 ; exactly 1, reduce_max needs a non-empty axis, unfold needs a positive
 ; window count. The recorder emits one fact per condition; the binding's
 ; bounds seeds make it decidable; a violated fact dies here.
-(relation extent-eq (IntExpr i64))
-(relation extent-at-least (IntExpr i64))
+(relation expected-invariant-extent-equals-constant (IntExpr i64))
+(relation expected-invariant-extent-at-least-constant (IntExpr i64))
 (rule
   (
-    (extent-eq ?extent ?n)
-    (= ?upper (upper-bound-of ?extent))
+    (expected-invariant-extent-equals-constant ?extent ?n)
+    (= ?upper (upper-bound-constant-of ?extent))
     (> ?upper (bigint ?n))
   )
   (
     (panic "shape contract: an axis contracted to a fixed extent may exceed it under this binding (squeeze) — bucket or pin the dim to that extent")
   )
   :ruleset fixpoint-invariants
-  :name "core: extent-eq tripwire: upper bound exceeds the extent"
+  :name "core: expected-invariant-extent-equals-constant tripwire: upper bound exceeds the extent"
 )
 (rule
   (
-    (extent-eq ?extent ?n)
-    (= ?lower (lower-bound-of ?extent))
+    (expected-invariant-extent-equals-constant ?extent ?n)
+    (= ?lower (lower-bound-constant-of ?extent))
     (< ?lower (bigint ?n))
   )
   (
     (panic "shape contract: an axis contracted to a fixed extent may fall below it under this binding (squeeze) — bucket or pin the dim to that extent")
   )
   :ruleset fixpoint-invariants
-  :name "core: extent-eq tripwire: lower bound falls below the extent"
+  :name "core: expected-invariant-extent-equals-constant tripwire: lower bound falls below the extent"
 )
 (rule
   (
-    (extent-at-least ?extent ?n)
-    (= ?lower (lower-bound-of ?extent))
+    (expected-invariant-extent-at-least-constant ?extent ?n)
+    (= ?lower (lower-bound-constant-of ?extent))
     (< ?lower (bigint ?n))
   )
   (
     (panic "shape contract: an axis extent may fall below its minimum under this binding (an empty reduce_max axis, or an unfold kernel that does not fit) — bind the dim's range to exclude smaller values")
   )
   :ruleset fixpoint-invariants
-  :name "core: extent-at-least tripwire: lower bound below the minimum"
+  :name "core: expected-invariant-extent-at-least-constant tripwire: lower bound below the minimum"
 )
 
 ; VIEW ARITY LOCK: an index map's entry count IS the rank of its
@@ -5120,8 +5120,8 @@
     (= ?e (CoordVar ?osh ?k))
     (= ?osh (ShapeLit ?odims))
     (= ?oext (expr-list-nth-from-end ?odims ?k))
-    (= ?olower (lower-bound-of ?oext))
-    (= ?dupper (upper-bound-of ?d))
+    (= ?olower (lower-bound-constant-of ?oext))
+    (= ?dupper (upper-bound-constant-of ?d))
     (> ?olower ?dupper)
   )
   ((panic "map-entry range lock: coordinate extent provably exceeds parent axis extent"))

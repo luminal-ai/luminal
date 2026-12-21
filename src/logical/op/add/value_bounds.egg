@@ -3,19 +3,19 @@
   (
     (= ?out (LogicalAdd ?lhs ?rhs))
     (!= (dtype-of ?out) (UInt64))
-    (= ?lhs_lower (value-lower-bound-of ?lhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
+    (= ?lhs_lower (value-lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
   )
-  ((set (value-lower-bound-of ?out) (+ ?lhs_lower ?rhs_lower)))
+  ((set (value-lower-bound-constant-of ?out) (+ ?lhs_lower ?rhs_lower)))
   :ruleset main_ruleset :name "add/value_bounds: lower bound of LogicalAdd, interval sum"
 )
 (rule
   (
     (= ?out (LogicalAdd ?lhs ?rhs))
     (!= (dtype-of ?out) (UInt64))
-    (= ?lhs_upper (value-upper-bound-of ?lhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?lhs_upper (value-upper-bound-constant-of ?lhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
   )
-  ((set (value-upper-bound-of ?out) (+ ?lhs_upper ?rhs_upper)))
+  ((set (value-upper-bound-constant-of ?out) (+ ?lhs_upper ?rhs_upper)))
   :ruleset main_ruleset :name "add/value_bounds: upper bound of LogicalAdd, interval sum"
 )

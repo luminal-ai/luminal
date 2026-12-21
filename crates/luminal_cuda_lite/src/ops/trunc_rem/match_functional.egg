@@ -15,8 +15,8 @@
     (= ?out_logical (LogicalTruncRem ?in1_logical ?in2_logical))
     (= (injectivity-of ?out_layout_tensor) (Injective))
     (= (dtype-of ?out_logical) (Int))
-    (= ?div_lower (value-lower-bound-of ?in2_logical))
-    (= ?div_upper (value-upper-bound-of ?in2_logical))
+    (= ?div_lower (value-lower-bound-constant-of ?in2_logical))
+    (= ?div_upper (value-upper-bound-constant-of ?in2_logical))
     (>= ?div_lower (bigint 1))
   )
   (
@@ -49,8 +49,8 @@
     (= ?out_logical (LogicalTruncRem ?in1_logical ?in2_logical))
     (= (injectivity-of ?out_layout_tensor) (Injective))
     (= (dtype-of ?out_logical) (Int))
-    (= ?div_lower (value-lower-bound-of ?in2_logical))
-    (= ?div_upper (value-upper-bound-of ?in2_logical))
+    (= ?div_lower (value-lower-bound-constant-of ?in2_logical))
+    (= ?div_upper (value-upper-bound-constant-of ?in2_logical))
     (<= ?div_upper (bigint -1))
   )
   (
@@ -83,8 +83,8 @@
     (= ?out_logical (LogicalTruncRem ?in1_logical ?in2_logical))
     (= (injectivity-of ?out_layout_tensor) (Injective))
     (= (dtype-of ?out_logical) (Int64))
-    (= ?div_lower (value-lower-bound-of ?in2_logical))
-    (= ?div_upper (value-upper-bound-of ?in2_logical))
+    (= ?div_lower (value-lower-bound-constant-of ?in2_logical))
+    (= ?div_upper (value-upper-bound-constant-of ?in2_logical))
     (>= ?div_lower (bigint 1))
   )
   (
@@ -117,8 +117,8 @@
     (= ?out_logical (LogicalTruncRem ?in1_logical ?in2_logical))
     (= (injectivity-of ?out_layout_tensor) (Injective))
     (= (dtype-of ?out_logical) (Int64))
-    (= ?div_lower (value-lower-bound-of ?in2_logical))
-    (= ?div_upper (value-upper-bound-of ?in2_logical))
+    (= ?div_lower (value-lower-bound-constant-of ?in2_logical))
+    (= ?div_upper (value-upper-bound-constant-of ?in2_logical))
     (<= ?div_upper (bigint -1))
   )
   (

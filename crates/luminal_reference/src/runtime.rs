@@ -447,8 +447,8 @@ impl ReferenceRuntime {
             .and_then(|bound| spec.bound.let_names.get(&bound.value).cloned())
             .ok_or_else(|| anyhow!("tensor {tensor:?} is not a bound input"))?;
         spec.binding_seeds.push_str(&format!(
-            "(set (value-lower-bound-of {name}) (bigint {lower}))
-             (set (value-upper-bound-of {name}) (bigint {upper}))
+            "(set (value-lower-bound-constant-of {name}) (bigint {lower}))
+             (set (value-upper-bound-constant-of {name}) (bigint {upper}))
 "
         ));
         Ok(())
@@ -1796,7 +1796,7 @@ mod tests {
     /// PAD differential, 1-D, THROUGH THE BOOL BRIDGE with zero frontend
     /// changes: their clamp iota (Min/Max terms) + mask iota (Gte/Lt as
     /// indicator values) + cast + blend translate directly — comparisons
-    /// become IntCastFromBool(BoolLessThanInt ...) indicators, decided
+    /// become IntCastFromBool(BoolExpressionLessThanInt ...) indicators, decided
     /// masks collapse via bounds, undecided ones evaluate in the kernels.
     /// Zero fill and nonzero fill both compared against their runtime.
     #[test]

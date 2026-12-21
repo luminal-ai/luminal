@@ -182,8 +182,8 @@ fn e1a_left_major_contiguous_seeded() {
 fn e1a_estate_padded_strided() {
     let fx = format!(
         r#"(let s_var (IntVar "s"))
-(set (lower-bound-of s_var) (bigint 2))
-(set (upper-bound-of s_var) (bigint 8))
+(set (lower-bound-constant-of s_var) (bigint 2))
+(set (upper-bound-constant-of s_var) (bigint 8))
 (let a_shape (ShapeLit (IntExprCons (IntLit 2) (IntExprCons s_var (IntExprNil)))))
 (let x_logical (LogicalTensorInputLit (LogicalIdLit "x") a_shape (F32)))
 (let x_layout_contig (RightMajorContiguousElementLayoutLit a_shape (bits-of (F32))))

@@ -9,20 +9,20 @@
 ; collapse nothing — fail-closed).
 
 (let sequence_length (IntVar "sequence_length"))
-(set (lower-bound-of sequence_length) (bigint 2))
-(set (upper-bound-of sequence_length) (bigint 4096))
+(set (lower-bound-constant-of sequence_length) (bigint 2))
+(set (upper-bound-constant-of sequence_length) (bigint 4096))
 ; a full-tile tail: at least one whole tile remains
 (let full_remaining (IntVar "full_remaining"))
-(set (lower-bound-of full_remaining) (bigint 64))
-(set (upper-bound-of full_remaining) (bigint 200))
+(set (lower-bound-constant-of full_remaining) (bigint 64))
+(set (upper-bound-constant-of full_remaining) (bigint 200))
 ; a ragged tail: strictly inside one tile
 (let ragged_remaining (IntVar "ragged_remaining"))
-(set (lower-bound-of ragged_remaining) (bigint 1))
-(set (upper-bound-of ragged_remaining) (bigint 63))
+(set (lower-bound-constant-of ragged_remaining) (bigint 1))
+(set (upper-bound-constant-of ragged_remaining) (bigint 63))
 ; an undecided width: bounds straddle the tile size
 (let undecided_remaining (IntVar "undecided_remaining"))
-(set (lower-bound-of undecided_remaining) (bigint 1))
-(set (upper-bound-of undecided_remaining) (bigint 100))
+(set (lower-bound-constant-of undecided_remaining) (bigint 1))
+(set (upper-bound-constant-of undecided_remaining) (bigint 100))
 
 ; folds, all sign quadrants
 (let fold_min_mixed (IntMin (IntLit 7) (IntLit -3)))
@@ -80,12 +80,12 @@
 (fail (check (= undecided_tile_width undecided_remaining)))
 
 ; --- interval propagation: min/max are pointwise on endpoints ---
-(check (= (lower-bound-of bounded_minimum) (bigint 2)))
-(check (= (upper-bound-of bounded_minimum) (bigint 7)))
-(check (= (lower-bound-of bounded_maximum) (bigint 7)))
-(check (= (upper-bound-of bounded_maximum) (bigint 4096)))
-(check (= (lower-bound-of undecided_tile_width) (bigint 1)))
-(check (= (upper-bound-of undecided_tile_width) (bigint 64)))
+(check (= (lower-bound-constant-of bounded_minimum) (bigint 2)))
+(check (= (upper-bound-constant-of bounded_minimum) (bigint 7)))
+(check (= (lower-bound-constant-of bounded_maximum) (bigint 7)))
+(check (= (upper-bound-constant-of bounded_maximum) (bigint 4096)))
+(check (= (lower-bound-constant-of undecided_tile_width) (bigint 1)))
+(check (= (upper-bound-constant-of undecided_tile_width) (bigint 64)))
 
 ; --- the value route certifies never-zero lattice terms from bounds ---
 (check (provably-cannot-union-with-zero bounded_minimum))

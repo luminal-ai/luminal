@@ -44,8 +44,8 @@
 ; certifiable (maybe-zero IntVar minus a constant spans zero, mentions no
 ; coordinate, so every route refuses it) ---
 (let maybe_empty_dim (IntVar "maybe_empty_dim"))
-(set (lower-bound-of maybe_empty_dim) (bigint 0))
-(set (upper-bound-of maybe_empty_dim) (bigint 64))
+(set (lower-bound-constant-of maybe_empty_dim) (bigint 0))
+(set (upper-bound-constant-of maybe_empty_dim) (bigint 64))
 (let uncertifiable_inner (IntAdd maybe_empty_dim (IntLit -3)))
 (let blocked_regroup (IntAdd uncertifiable_inner (IntLit 5)))
 

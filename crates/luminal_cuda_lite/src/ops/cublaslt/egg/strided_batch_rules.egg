@@ -324,7 +324,7 @@
      (ShapeLit (IntExprCons ?BatchCount (IntExprCons ?rows (IntExprCons ?columns (IntExprNil))))))
    (= ?storage_data_type (dtype-of ?logical_tensor))
    (cublaslt-positive-extent ?BatchCount)
-   (<= (upper-bound-of ?BatchCount) (bigint 2147483647))
+   (<= (upper-bound-constant-of ?BatchCount) (bigint 2147483647))
    (cublaslt-positive-extent ?rows)
    (cublaslt-positive-extent ?columns)
    (cublaslt-element-stride-reading ?layout_tensor 2 ?batch_stride)

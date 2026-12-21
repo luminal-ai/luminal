@@ -19,7 +19,7 @@
  ((element-stride-literal-zero-coefficients ?dims (ElementStrideLiteralCoefficientsCons (bigint 0) ?tail))) :ruleset element-stride-discovery)
 (relation element-stride-literal-basis-coefficients (IntExprList i64 ElementStrideLiteralCoefficients))
 (rule ((= ?dims (IntExprCons ?e ?et)) (= ?axis (expr-list-length-of ?et))
-       (>= (lower-bound-of ?e) (bigint 2)) (element-stride-literal-zero-coefficients ?et ?tail))
+       (>= (lower-bound-constant-of ?e) (bigint 2)) (element-stride-literal-zero-coefficients ?et ?tail))
  ((element-stride-literal-basis-coefficients ?dims ?axis (ElementStrideLiteralCoefficientsCons (bigint 1) ?tail))) :ruleset element-stride-discovery)
 (rule ((= ?dims (IntExprCons ?e ?et)) (> (expr-list-length-of ?et) ?axis)
        (element-stride-literal-basis-coefficients ?et ?axis ?tail))

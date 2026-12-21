@@ -154,8 +154,8 @@ fn dynamic_extent_crossing_one_keeps_the_authored_exact_witness() {
         &mut g,
         r#"
 (let m (IntVar "m"))
-(set (lower-bound-of m) (bigint 1))
-(set (upper-bound-of m) (bigint 8))
+(set (lower-bound-constant-of m) (bigint 1))
+(set (upper-bound-constant-of m) (bigint 8))
 "#,
     );
     run(
@@ -279,8 +279,8 @@ fn late_singleton_proof_adds_freedom_without_merging_exact_values() {
         &mut g,
         r#"
 (let extent (IntVar "late-singleton"))
-(set (lower-bound-of extent) (bigint 1))
-(set (upper-bound-of extent) (bigint 8))
+(set (lower-bound-constant-of extent) (bigint 1))
+(set (upper-bound-constant-of extent) (bigint 8))
 "#,
     );
     run(
@@ -397,8 +397,8 @@ fn symbolic_affine_unfold_map_composes_exact_element_strides() {
     run(
         &mut g,
         r#"
-(set (lower-bound-of (IntVar "n")) (bigint 2))
-(set (upper-bound-of (IntVar "n")) (bigint 10))
+(set (lower-bound-constant-of (IntVar "n")) (bigint 2))
+(set (upper-bound-constant-of (IntVar "n")) (bigint 10))
 (let windows (IntTruncDiv (IntVar "n") (IntLit 2)))
 (let unfold_shape (ShapeLit (IntExprCons (IntLit 2)
  (IntExprCons windows (IntExprCons (IntLit 2) (IntExprNil))))))
@@ -668,8 +668,8 @@ fn diagonal_composition_adds_coefficients_and_dynamic_transpose_keeps_exact() {
     run(
         &mut g,
         r#"
-(set (lower-bound-of (IntVar "m")) (bigint 1))
-(set (upper-bound-of (IntVar "m")) (bigint 8))
+(set (lower-bound-constant-of (IntVar "m")) (bigint 1))
+(set (upper-bound-constant-of (IntVar "m")) (bigint 8))
 (let dshape (ShapeLit (IntExprCons (IntLit 3) (IntExprNil))))
 (let diagonal (LogicalIndexMapApply square_logical
  (IndexMapLit (IntExprCons (CoordVar dshape 0) (IntExprCons (CoordVar dshape 0) (IntExprNil))) square_shape) dshape))
