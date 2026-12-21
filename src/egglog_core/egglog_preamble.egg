@@ -3275,6 +3275,36 @@
   :ruleset main_ruleset
 )
 
+; Literal factors associate: (x * a) * b is x * (a*b), as in repeating an
+; axis of s elements twice and then three times against repeating it six
+; times. The identity holds for every x, 0 included, so the guard is for
+; termination, not soundness. int-mul-associate needs a nonzero
+; certificate, which a dimension that may be 0 never has. This rule needs
+; only that x * a is not known to be one value: a loop needs a class equal
+; to its own multiple, the next rule makes such a class 0, and its bounds
+; [0, 0] then stop this rule. The product is computed in BigInt and
+; admitted only when it fits in i64.
+(rule
+  (
+    (= ?expr (IntMul ?inner (IntLit ?outer_factor)))
+    (= ?inner (IntMul ?x (IntLit ?inner_factor)))
+    (= ?inner_lower (lower-bound-constant-of ?inner))
+    (= ?inner_upper (upper-bound-constant-of ?inner))
+    (< ?inner_lower ?inner_upper)
+    (= ?factor (bigint-to-i64 (* (bigint ?inner_factor) (bigint ?outer_factor))))
+    (!= ?factor 0)
+  )
+  ((union ?expr (IntMul ?x (IntLit ?factor))))
+  :ruleset main_ruleset :name "core: IntMul of a literal multiple by a literal is one literal multiple"
+)
+; A value equal to its own multiple by a literal c other than 1 is 0:
+; x = c*x gives (c - 1)*x = 0, and c - 1 is a nonzero integer.
+(rule
+  ((= ?value (IntMul ?value (IntLit ?factor))) (!= ?factor 1))
+  ((union ?value (IntLit 0)))
+  :ruleset main_ruleset :name "core: a value equal to its own multiple by a literal other than 1 is 0"
+)
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; DISTRIBUTIVITY, CERTIFICATE-GUARDED (Stage I4 — the Option C payoff).
 ; Both directions, restored after the unguarded refutations (see the

@@ -400,3 +400,31 @@ fn opposite_order_facts_make_two_values_equal() {
         .parse_and_run_program(None, "(check (= a b))")
         .unwrap();
 }
+
+#[test]
+fn literal_factors_associate_when_the_value_may_be_zero() {
+    // An axis of s elements repeated twice and then three times, against
+    // one repeated six times. s may be 0, so no nonzero certificate holds.
+    assert_equal_over_one_dim(
+        0,
+        "(let repeated (IntMul (IntMul s (IntLit 2)) (IntLit 3)))",
+        "repeated",
+        "(IntMul s (IntLit 6))",
+    );
+}
+
+#[test]
+fn a_value_equal_to_its_own_double_is_zero() {
+    // x = 2x holds only at 0. Literal-factor association must stop once
+    // the class is known to be 0 rather than mint ever larger multiples.
+    let mut graph = graph(
+        r#"(let x (IntVar "x"))
+        (set (lower-bound-constant-of x) (bigint 0))
+        (set (upper-bound-constant-of x) (bigint 8))
+        (union x (IntMul x (IntLit 2)))"#,
+    );
+    assert!(saturate_main(&mut graph), "x = 2x did not converge");
+    graph
+        .parse_and_run_program(None, "(check (= x (IntLit 0)))")
+        .unwrap();
+}
