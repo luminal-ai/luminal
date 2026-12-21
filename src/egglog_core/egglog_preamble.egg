@@ -3081,6 +3081,83 @@
   :ruleset main_ruleset :name "core: IntMax collapses when bounds decide the winner"
 )
 
+; ORDER BETWEEN EXPRESSIONS. Constant bounds are a lattice: one tightest
+; constant per class, which the merge keeps. Order between expressions
+; is not: a value can be at most s and at most t with s and t
+; incomparable, so a function would have to drop one of them. It is a
+; relation instead, one row per fact, which egglog keeps canonical as
+; classes merge. Rows come from the graph's stated order facts and from
+; the rules below that derive them; the rules after the declaration
+; decide IntMin and IntMax and turn two opposite rows into an equality.
+; There is no transitivity rule. A strict a < b is the row a + 1 <= b.
+(relation provably-less-than-or-equal-expression (IntExpr IntExpr))
+(rule
+  (
+    (provably-less-than-or-equal-expression ?smaller ?larger)
+    (= ?minimum (IntMin ?smaller ?larger))
+  )
+  (
+    (union ?minimum ?smaller)
+    (subsume (IntMin ?smaller ?larger))
+    (subsume (IntMin ?larger ?smaller))
+  )
+  :ruleset main_ruleset :name "core: IntMin is the operand provably less than or equal to the other"
+)
+(rule
+  (
+    (provably-less-than-or-equal-expression ?smaller ?larger)
+    (= ?maximum (IntMax ?smaller ?larger))
+  )
+  (
+    (union ?maximum ?larger)
+    (subsume (IntMax ?smaller ?larger))
+    (subsume (IntMax ?larger ?smaller))
+  )
+  :ruleset main_ruleset :name "core: IntMax is the operand the other is provably less than or equal to"
+)
+(rule
+  (
+    (provably-less-than-or-equal-expression ?lhs ?rhs)
+    (provably-less-than-or-equal-expression ?rhs ?lhs)
+  )
+  ((union ?lhs ?rhs))
+  :ruleset main_ruleset :name "core: values provably less than or equal to each other are equal"
+)
+; A value and its literal offsets are ordered by the offsets: slicing
+; x[..s-1] or x[..s+3] of an axis of s elements takes the min of the two.
+(rule
+  ((= ?shifted (IntAdd ?value (IntLit ?offset))) (>= ?offset 0))
+  ((provably-less-than-or-equal-expression ?value ?shifted))
+  :ruleset main_ruleset :name "core: a value is at most itself plus a nonnegative literal"
+)
+(rule
+  ((= ?shifted (IntAdd ?value (IntLit ?offset))) (< ?offset 0))
+  ((provably-less-than-or-equal-expression ?shifted ?value))
+  :ruleset main_ruleset :name "core: a value plus a negative literal is at most the value"
+)
+(rule
+  (
+    (= ?first (IntAdd ?value (IntLit ?smaller)))
+    (= ?second (IntAdd ?value (IntLit ?larger)))
+    (< ?smaller ?larger)
+  )
+  ((provably-less-than-or-equal-expression ?first ?second))
+  :ruleset main_ruleset :name "core: of two literal offsets of one value, the smaller is at most the larger"
+)
+; A nonnegative dividend's quotient by at least 1 is at most the dividend:
+; slicing x[..s/2] of an axis of s elements takes min(s, s/2).
+(rule
+  (
+    (= ?quotient (IntTruncDiv ?dividend ?divisor))
+    (= ?dividend_lower (lower-bound-constant-of ?dividend))
+    (>= ?dividend_lower (bigint 0))
+    (= ?divisor_lower (lower-bound-constant-of ?divisor))
+    (>= ?divisor_lower (bigint 1))
+  )
+  ((provably-less-than-or-equal-expression ?quotient ?dividend))
+  :ruleset main_ruleset :name "core: a nonnegative dividend's quotient by at least 1 is at most the dividend"
+)
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; INTEGER NORMALIZATION. Addition uses reducing offset rules below;
 ; unrestricted reassociation can pump even through nonzero, nonconstant

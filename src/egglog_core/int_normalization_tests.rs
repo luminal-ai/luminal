@@ -321,3 +321,82 @@ fn a_literal_multiple_divides_exactly_at_every_sign() {
             .unwrap();
     }
 }
+
+/// Saturates `seed` over one dimension `s` in `[low, 8]` and checks that
+/// `left` and `right` are one class.
+fn assert_equal_over_one_dim(low: i64, seed: &str, left: &str, right: &str) {
+    let mut graph = graph(&format!("{}\n{seed}", one_dim(low)));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, &format!("(check (= {left} {right}))"))
+        .unwrap();
+}
+
+#[test]
+fn a_quotient_is_the_min_of_itself_and_its_dividend() {
+    // x[..s/2] of an axis of s elements has min(s, s/2) elements.
+    let half = "(IntTruncDiv s (IntLit 2))";
+    assert_equal_over_one_dim(
+        0,
+        &format!("(let sliced (IntMin s {half}))"),
+        "sliced",
+        half,
+    );
+}
+
+#[test]
+fn a_value_is_the_min_of_itself_plus_a_nonnegative_literal() {
+    // x[..s+3] of an axis of s elements has min(s, s+3) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin s (IntAdd s (IntLit 3))))",
+        "sliced",
+        "s",
+    );
+}
+
+#[test]
+fn a_value_plus_a_negative_literal_is_the_min_of_the_two() {
+    // x[..s-1] of an axis of s elements has min(s, s-1) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin s (IntAdd s (IntLit -1))))",
+        "sliced",
+        "(IntAdd s (IntLit -1))",
+    );
+}
+
+#[test]
+fn the_smaller_of_two_offsets_of_one_value_is_their_min() {
+    // x[..s+1] of an axis of s+3 elements has min(s+3, s+1) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin (IntAdd s (IntLit 3)) (IntAdd s (IntLit 1))))",
+        "sliced",
+        "(IntAdd s (IntLit 1))",
+    );
+}
+
+#[test]
+fn a_value_plus_a_nonnegative_literal_is_the_max_of_the_two() {
+    assert_equal_over_one_dim(
+        0,
+        "(let widest (IntMax s (IntAdd s (IntLit 3))))",
+        "widest",
+        "(IntAdd s (IntLit 3))",
+    );
+}
+
+#[test]
+fn opposite_order_facts_make_two_values_equal() {
+    // A graph that states a <= b and b <= a.
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (provably-less-than-or-equal-expression a b)
+         (provably-less-than-or-equal-expression b a)"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= a b))")
+        .unwrap();
+}
