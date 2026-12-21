@@ -2560,6 +2560,21 @@
   :ruleset main_ruleset :name "core: IntCeilDiv cancels the divisor, negative divisor"
 )
 
+; A literal multiple divided by a literal that divides it: (x * m) / d is
+; x * (m / d), as in a slice to s*6/3 of an axis of s*6. exact-div is
+; partial, so binding it is the check that d is not 0 and divides m; the
+; division is then exact at every sign of x. The result holds no division,
+; so the rule never matches its own output. Where m is d, the rule above
+; also applies.
+(rule
+  (
+    (= ?quotient (IntTruncDiv (IntMul ?x (IntLit ?multiple)) (IntLit ?divisor)))
+    (= ?cofactor (exact-div ?multiple ?divisor))
+  )
+  ((union ?quotient (IntMul ?x (IntLit ?cofactor))))
+  :ruleset main_ruleset :name "core: IntTruncDiv of a literal multiple by a literal that divides it"
+)
+
 ; EXACT AGREEMENT: where the division is exact and defined, the trunc
 ; and ceil quotients are one function — a pure lookup bridge (both nodes
 ; must already exist; nothing is minted).
@@ -3133,6 +3148,39 @@
    (subsume (IntAdd ?other ?inner)))
   :name "core: normalize literal offsets, hoist out of a symbolic sum"
   :ruleset main_ruleset)
+
+; Cancellation one sum apart: v + (r - v) is r, and (r + v) - v is r, as
+; in a concat of x and a pad to b (a + (b - a)) or a concat back out of a
+; slice ((a + b) - a). The like-term rules below need both terms to be the
+; operands of one IntAdd, and IntAdd has no associativity rule, so a
+; summand one level inside never meets its negation. These rules only
+; join classes that already exist and create no term, so they cannot feed
+; themselves; both orientations of the matched sum are retired.
+(rule
+  (
+    (= ?sum (IntAdd ?value ?difference))
+    (= ?difference (IntAdd ?rest (IntMul (IntLit -1) ?value)))
+  )
+  (
+    (union ?sum ?rest)
+    (subsume (IntAdd ?value ?difference))
+    (subsume (IntAdd ?difference ?value))
+  )
+  :ruleset main_ruleset :name "core: a value plus a difference that subtracts it cancels"
+)
+(rule
+  (
+    (= ?difference (IntAdd ?negated ?sum))
+    (= ?negated (IntMul (IntLit -1) ?value))
+    (= ?sum (IntAdd ?rest ?value))
+  )
+  (
+    (union ?difference ?rest)
+    (subsume (IntAdd ?negated ?sum))
+    (subsume (IntAdd ?sum ?negated))
+  )
+  :ruleset main_ruleset :name "core: a sum minus one of its summands is the other"
+)
 
 ; Associativity : IntMul
 ; [G2 FENCE, ruled 2026-08-27]: same constant-class refusal.

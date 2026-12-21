@@ -1,4 +1,4 @@
-//! Termination and semantic regressions for integer offset normalization.
+//! Termination and semantic regressions for integer normalization.
 
 use luminal::{egglog_snippet, prelude::egglog};
 
@@ -250,4 +250,74 @@ fn flatten_unflatten_substitution_reaches_a_fixpoint() {
         }
     }
     panic!("flatten/unflatten substitution did not converge after 64 generations");
+}
+
+/// Two dimensions in `[0, 8]`, the range a binding states for each.
+const TWO_DIMS: &str = r#"
+(let a (IntVar "a"))
+(set (lower-bound-constant-of a) (bigint 0))
+(set (upper-bound-constant-of a) (bigint 8))
+(let b (IntVar "b"))
+(set (lower-bound-constant-of b) (bigint 0))
+(set (upper-bound-constant-of b) (bigint 8))
+"#;
+
+/// One dimension `s` in `[low, 8]`.
+fn one_dim(low: i64) -> String {
+    format!(
+        r#"(let s (IntVar "s"))
+        (set (lower-bound-constant-of s) (bigint {low}))
+        (set (upper-bound-constant-of s) (bigint 8))"#
+    )
+}
+
+#[test]
+fn a_value_plus_a_difference_that_subtracts_it_cancels() {
+    // A concat of x (a elements) and a pad to b: a + (b - a).
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (let padded (IntAdd a (IntAdd b (IntMul (IntLit -1) a))))"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= padded b))")
+        .unwrap();
+}
+
+#[test]
+fn a_sum_minus_one_of_its_summands_is_the_other() {
+    // The slice from a of a concat of a and b elements: (a + b) - a.
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (let tail (IntAdd (IntAdd a b) (IntMul (IntLit -1) a)))"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= tail b))")
+        .unwrap();
+}
+
+#[test]
+fn a_literal_multiple_divides_exactly_at_every_sign() {
+    // A slice to s*6/3 of an axis of s*6 elements is s*2 elements.
+    let seed = r#"(let s (IntVar "s"))
+        (set (lower-bound-constant-of s) (bigint -8))
+        (set (upper-bound-constant-of s) (bigint 8))
+        (let quotient (IntTruncDiv (IntMul s (IntLit 6)) (IntLit 3)))"#;
+    let mut graph = graph(seed);
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= quotient (IntMul s (IntLit 2))))")
+        .unwrap();
+    for s in -8_i64..=8 {
+        let mut pinned = graph.clone();
+        pinned
+            .parse_and_run_program(None, &format!("(union s (IntLit {s}))"))
+            .unwrap();
+        assert!(saturate_main(&mut pinned));
+        let reference = (s * 6) / 3;
+        pinned
+            .parse_and_run_program(None, &format!("(check (= quotient (IntLit {reference})))"))
+            .unwrap();
+    }
 }
