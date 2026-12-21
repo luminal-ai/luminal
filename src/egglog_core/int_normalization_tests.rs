@@ -428,3 +428,22 @@ fn a_value_equal_to_its_own_double_is_zero() {
         .parse_and_run_program(None, "(check (= x (IntLit 0)))")
         .unwrap();
 }
+
+#[test]
+fn extents_must_be_one_class_after_saturation() {
+    let check = |rows: &str| {
+        let mut graph = graph(&format!("{TWO_DIMS}\n{rows}"));
+        assert!(saturate_main(&mut graph));
+        graph.parse_and_run_program(None, "(run-schedule (saturate (run fixpoint-invariants)))")
+    };
+    // Two spellings of one extent pass.
+    check("(expected-invariant-extents-equal (IntAdd a b) (IntAdd b a))").unwrap();
+    // Two extents nothing makes equal refuse the program.
+    let refusal = check("(expected-invariant-extents-equal a b)").unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("two extents that must be equal are not proved equal"),
+        "{refusal}"
+    );
+}

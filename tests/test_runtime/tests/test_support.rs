@@ -2376,6 +2376,43 @@ mod subst_guard_study {
         );
     }
 
+    /// Extents a shape check could not prove equal while recording are
+    /// decided at saturation under the binding's bounds: `min(s, 8)` is `s`
+    /// once `s` is at most 8, and `a` and `b` stay two extents.
+    #[test]
+    fn extents_equal_contract_discharges_under_bounds_and_refuses_otherwise() {
+        use luminal::prelude::{DType, Graph, IntExpr};
+        use luminal::shape::{DynMap, SymbolBounds};
+        let compile = |cx: &Graph, ranges: &[(char, (usize, usize))]| {
+            let mut rt = luminal_reference::ReferenceRuntime::load(cx).expect("records + loads");
+            let bounds =
+                SymbolBounds::from_ranges(ranges.iter().map(|(s, r)| ((*s).into(), *r))).unwrap();
+            let dims: DynMap = ranges
+                .iter()
+                .map(|(s, (_, max))| ((*s).into(), *max))
+                .collect();
+            rt.compile(&bounds, &dims)
+        };
+
+        let mut cx = Graph::default();
+        let s = IntExpr::from('s');
+        let x = cx.named_tensor("x", vec![s.min(8)], DType::F32);
+        let y = cx.named_tensor("y", vec![s], DType::F32);
+        let _ = x + y;
+        compile(&cx, &[('s', (1, 8))]).expect("s <= 8 makes min(s, 8) equal to s");
+
+        let mut cx = Graph::default();
+        let x = cx.named_tensor("x", vec![IntExpr::from('a')], DType::F32);
+        let y = cx.named_tensor("y", vec![IntExpr::from('b')], DType::F32);
+        let _ = x + y;
+        let err =
+            compile(&cx, &[('a', (1, 8)), ('b', (1, 8))]).expect_err("nothing makes a equal to b");
+        assert!(
+            format!("{err:#}").contains("two extents that must be equal are not proved equal"),
+            "the extents contract refuses at saturation: {err:#}"
+        );
+    }
+
     /// SYMBOLIC-EXTENT PAD + CONCAT (the dim-grammar widening's
     /// proving test): both record, saturate under pins, and execute.
     #[test]

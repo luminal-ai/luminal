@@ -5125,10 +5125,24 @@
 ; SHAPE CONTRACTS: conditions the recorder states about an extent it
 ; could not decide at build time (a symbolic dim): squeeze needs its axis
 ; exactly 1, reduce_max needs a non-empty axis, unfold needs a positive
-; window count. The recorder emits one fact per condition; the binding's
-; bounds seeds make it decidable; a violated fact dies here.
+; window count, and an elementwise op, matmul, concat, split or expand
+; needs two extents equal. The recorder emits one fact per condition; the
+; binding's bounds seeds make it decidable; a violated fact dies here.
 (relation expected-invariant-extent-equals-constant (IntExpr i64))
 (relation expected-invariant-extent-at-least-constant (IntExpr i64))
+(relation expected-invariant-extents-equal (IntExpr IntExpr))
+; Two extents are proved equal when saturation has made them one class.
+; This compares classes, so it is sound only here, after saturation: no
+; further merge can happen, and different classes mean not proved equal.
+(rule
+  (
+    (expected-invariant-extents-equal ?left ?right)
+    (!= ?left ?right)
+  )
+  ((panic "shape contract: two extents that must be equal are not proved equal"))
+  :ruleset fixpoint-invariants
+  :name "core: expected-invariant-extents-equal: not proved equal"
+)
 (rule
   (
     (expected-invariant-extent-equals-constant ?extent ?n)

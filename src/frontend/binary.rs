@@ -10,7 +10,10 @@ impl Add for GraphTensor {
     type Output = GraphTensor;
 
     fn add(self, rhs: GraphTensor) -> Self::Output {
-        assert!(self.dims_agree(&rhs), "Dims must match to add tensors.");
+        assert!(
+            self.require_dims_equal(&rhs),
+            "Dims must match to add tensors."
+        );
         assert_eq!(
             self.dtype, rhs.dtype,
             "Dtypes must match to add tensors. Got {:?} and {:?}",
@@ -73,7 +76,7 @@ impl Mul for GraphTensor {
 
     fn mul(self, rhs: GraphTensor) -> Self::Output {
         assert!(
-            self.dims_agree(&rhs),
+            self.require_dims_equal(&rhs),
             "Dims must match to multiply tensors."
         );
         assert_eq!(
@@ -103,7 +106,10 @@ impl GraphTensor {
     /// Elementwise Euclidean norm with the authored runtime's direct
     /// `hypot` semantics. Operands must already have matching shape and dtype.
     pub fn hypot(self, rhs: GraphTensor) -> GraphTensor {
-        assert!(self.dims_agree(&rhs), "Dims must match to hypot tensors.");
+        assert!(
+            self.require_dims_equal(&rhs),
+            "Dims must match to hypot tensors."
+        );
         assert_eq!(
             self.dtype, rhs.dtype,
             "Dtypes must match to hypot tensors. Got {:?} and {:?}",
@@ -145,7 +151,7 @@ impl Div<GraphTensor> for GraphTensor {
         if self.dtype == DType::F64 {
             // Binary64 division must round once. A reciprocal may overflow
             // even when the final quotient is finite (e.g. minsub/minsub).
-            assert!(self.dims_agree(&rhs));
+            assert!(self.require_dims_equal(&rhs));
             assert_eq!(self.dtype, rhs.dtype);
             let dims = self.dims();
             let id = self.graph().logical.op(
@@ -187,7 +193,10 @@ impl Rem<GraphTensor> for GraphTensor {
     type Output = GraphTensor;
 
     fn rem(self, rhs: GraphTensor) -> Self::Output {
-        assert!(self.dims_agree(&rhs), "Dims must match to mod tensors.");
+        assert!(
+            self.require_dims_equal(&rhs),
+            "Dims must match to mod tensors."
+        );
         assert_eq!(
             self.dtype, rhs.dtype,
             "Dtypes must match to mod tensors. Got {:?} and {:?}",
@@ -414,7 +423,10 @@ impl GraphTensor {
 
     /// Less than comparison
     pub fn lt(self, rhs: GraphTensor) -> GraphTensor {
-        assert!(self.dims_agree(&rhs), "Dims must match to lt tensors.");
+        assert!(
+            self.require_dims_equal(&rhs),
+            "Dims must match to lt tensors."
+        );
         assert_eq!(
             self.dtype, rhs.dtype,
             "Dtypes must match to compare tensors. Got {:?} and {:?}",

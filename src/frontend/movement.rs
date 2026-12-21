@@ -125,7 +125,7 @@ impl ViewChain {
         let outer_dim = (old_dim / new_dim_size).simplify();
         assert!(
             self.tensor
-                .extents_agree((outer_dim * new_dim_size).simplify(), old_dim),
+                .require_extents_equal((outer_dim * new_dim_size).simplify(), old_dim),
             "split_dims requires the old dimension ({old_dim}) to be exactly divisible by the inner dimension ({new_dim_size})"
         );
         self.step(Movement::SplitDims {
@@ -155,19 +155,22 @@ impl ViewChain {
         let rank = target.len();
         let step_entries: Vec<MapEntry> = (0..rank)
             .map(|p| {
-                if self.tensor.extents_agree(self.dims[p], target[p]) {
+                // A size-1 axis broadcasts unless it already is the target;
+                // every other axis must equal its target.
+                if self.dims[p] == IntExpr::from(1)
+                    && !self.tensor.extents_agree(self.dims[p], target[p])
+                {
+                    MapEntry::Lit(0.into())
+                } else {
+                    assert!(
+                        self.tensor.require_extents_equal(self.dims[p], target[p]),
+                        "expand: axis {p} is {}, only size-1 axes broadcast",
+                        self.dims[p]
+                    );
                     MapEntry::Coord {
                         from_end: rank - 1 - p,
                         extent: target[p],
                     }
-                } else {
-                    assert_eq!(
-                        self.dims[p],
-                        IntExpr::from(1),
-                        "expand: axis {p} is {}, only size-1 axes broadcast",
-                        self.dims[p]
-                    );
-                    MapEntry::Lit(0.into())
                 }
             })
             .collect();
@@ -336,19 +339,20 @@ impl GraphTensor {
         }
         let entries: Vec<crate::graph::MapEntry> = (0..rank)
             .map(|p| {
-                if self.extents_agree(current[p], target[p]) {
+                // A size-1 axis broadcasts unless it already is the target;
+                // every other axis must equal its target.
+                if current[p] == IntExpr::from(1) && !self.extents_agree(current[p], target[p]) {
+                    crate::graph::MapEntry::Lit(0.into())
+                } else {
+                    assert!(
+                        self.require_extents_equal(current[p], target[p]),
+                        "expand: axis {p} is {}, only size-1 axes broadcast",
+                        current[p]
+                    );
                     crate::graph::MapEntry::Coord {
                         from_end: rank - 1 - p,
                         extent: target[p],
                     }
-                } else {
-                    assert_eq!(
-                        current[p],
-                        IntExpr::from(1),
-                        "expand: axis {p} is {}, only size-1 axes broadcast",
-                        current[p]
-                    );
-                    crate::graph::MapEntry::Lit(0.into())
                 }
             })
             .collect();
@@ -411,7 +415,7 @@ impl GraphTensor {
         // stored, never rendered into the model).
         let outer_dim = (old_dim / new_dim_size).simplify();
         assert!(
-            self.extents_agree((outer_dim * new_dim_size).simplify(), old_dim),
+            self.require_extents_equal((outer_dim * new_dim_size).simplify(), old_dim),
             "split_dims requires the old dimension ({old_dim}) to be exactly divisible by the inner dimension ({new_dim_size})"
         );
         let current_dims = self.dims();
@@ -1165,7 +1169,7 @@ impl GraphTensor {
         assert_eq!(self.dtype, rhs.dtype, "concat dtypes must match");
         for (dim, (left, right)) in dims.iter().zip(&rhs_dims).enumerate() {
             assert!(
-                dim == axis || self.extents_agree(*left, *right),
+                dim == axis || self.require_extents_equal(*left, *right),
                 "non-concatenated dimensions must match"
             );
         }
