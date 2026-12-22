@@ -55,8 +55,10 @@ impl ScalarLiteral {
     }
 }
 
-pub(super) fn same_dim(lhs: IntExpr, rhs: IntExpr) -> bool {
-    lhs == rhs || lhs.simplify() == rhs.simplify() || lhs.egglog_equal(rhs)
+/// Whether two extents are equal on every call, under the facts the graph
+/// states: the same check every core shape check makes.
+pub(super) fn same_dim(cx: &Graph, lhs: IntExpr, rhs: IntExpr) -> bool {
+    cx.logical.extents_agree(lhs, rhs)
 }
 
 /// Prove a sum of complementary extents constant without using tracing hints.
@@ -195,7 +197,7 @@ pub(super) fn broadcast_binary(
     let mut a_target = Vec::with_capacity(rank);
     let mut b_target = Vec::with_capacity(rank);
     for i in 0..rank {
-        if same_dim(ad[i], bd[i]) {
+        if same_dim(a.graph(), ad[i], bd[i]) {
             a_target.push(ad[i]);
             b_target.push(bd[i]);
         } else if ad[i].to_usize() == Some(1) {

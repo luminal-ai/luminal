@@ -129,7 +129,7 @@ impl Translator<'_> {
                 while !remaining.is_empty() {
                     let next = remaining
                         .iter()
-                        .position(|i| same_dim(strides[*i], expected));
+                        .position(|i| same_dim(&self.cx, strides[*i], expected));
                     let Some(next) = next else {
                         anyhow::bail!(
                             "{name}: storage-addressed operation needs the full backing storage of a non-dense input; expose its backing at the input boundary"
@@ -142,6 +142,7 @@ impl Translator<'_> {
             let row_major = (0..dims.len()).all(|i| {
                 dims[i].to_usize() == Some(1)
                     || same_dim(
+                        &self.cx,
                         strides[i],
                         super::dim_arith::product_of_dims(dims[i + 1..].iter().copied()),
                     )
@@ -266,7 +267,7 @@ impl Translator<'_> {
                     .dims()
                     .iter()
                     .zip(&sizes)
-                    .all(|(a, b)| same_dim(*a, *b)),
+                    .all(|(a, b)| same_dim(&self.cx, *a, *b)),
             "as_strided_scatter source must have the requested size"
         );
         let indices = self.storage_indices(backing, &sizes, &strides, offset)?;

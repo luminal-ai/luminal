@@ -1372,8 +1372,16 @@ mod tests {
 
         assert_eq!((expr(5) / 6).simplify(), expr(0));
         assert_eq!((expr(5) % 6).simplify(), expr(5));
-        assert_eq!(((z * 6 + 5) / 6).simplify(), z);
-        assert_eq!(((z * 6 + 5) % 6).simplify(), expr(5));
+        // `/` and `%` truncate: these hold for a nonnegative `z` only.
+        let nonnegative = [(crate::shape::Symbol::from('z'), DimInterval::new(0, 100))]
+            .into_iter()
+            .collect();
+        assert_eq!(((z * 6 + 5) / 6).simplify_with_intervals(&nonnegative), z);
+        assert_eq!(
+            ((z * 6 + 5) % 6).simplify_with_intervals(&nonnegative),
+            expr(5)
+        );
+        assert_eq!(((z * 6 + 5) / 6).simplify(), (z * 6 + 5) / 6);
         assert_eq!(
             (((z * 6 + 5) / 6) * 6 + ((z * 6 + 5) % 6)).simplify(),
             z * 6 + 5
@@ -1392,6 +1400,40 @@ mod tests {
         assert_eq!(s.lt(128).simplify_with_intervals(&intervals), expr(1));
         assert_eq!(s.gte(128).simplify_with_intervals(&intervals), expr(0));
         assert_eq!(s.min(128).simplify_with_intervals(&intervals), s);
+    }
+
+    /// `/` and `%` truncate, so `(x*n + r) / n = x` and `(x*n + r) % n = r`
+    /// (for `0 <= r < n`) hold for a nonnegative `x` only: at `x = -1`,
+    /// `n = 4`, `r = 1` they are 0 and -3, not -1 and 1.
+    #[test]
+    fn a_multiple_plus_a_remainder_divides_back_only_when_nonnegative() {
+        let s = expr('s');
+        let dividend = s * 4 + 1;
+        assert!(!(dividend / 4).egglog_equal(s));
+        assert!(!(dividend % 4).egglog_equal(1));
+        assert_eq!((dividend % 4).simplify(), dividend % 4);
+
+        let nonnegative = [(crate::shape::Symbol::from('s'), DimInterval::new(0, 10))]
+            .into_iter()
+            .collect();
+        assert_eq!((dividend / 4).simplify_with_intervals(&nonnegative), s);
+        assert_eq!(
+            (dividend % 4).simplify_with_intervals(&nonnegative),
+            expr(1)
+        );
+    }
+
+    /// `a/b + c = (a + c*b)/b` under truncation only when both dividends
+    /// lie on one side of zero: at `a = -1`, `b = 2`, `c = 1` the left is 1
+    /// and the right 0.
+    #[test]
+    fn a_quotient_absorbs_an_addend_only_over_nonnegative_dividends() {
+        let a = expr('a');
+        assert!(!((a / 2) + 1).egglog_equal((a + 2) / 2));
+
+        let mut facts = crate::shape::DimFacts::default();
+        facts.bound(crate::shape::Symbol::from('a'), 0, 10);
+        assert!(((a / 2) + 1).egglog_equal_under((a + 2) / 2, &facts));
     }
 
     #[test]
@@ -1467,14 +1509,37 @@ mod tests {
     #[test]
     fn test_simplify() {
         let (z, w, h, s) = (expr('z'), expr('w'), expr('h'), expr('s'));
-        // Nested divisions combine: ((((w + 3) / 2) + 2) / 2) -> (w + 7) / 4
-        assert_eq!(((((w + 3) / 2) + 2) / 2).simplify(), (w + 7) / 4);
-        // Complex division simplification
+        // Nested divisions of a nonnegative dividend combine:
+        // ((((w + 3) / 2) + 2) / 2) -> (w + 7) / 4. `/` truncates, so a
+        // negative `w` breaks it (at w = -4 the left is 1, the right 0).
+        let nonnegative = [(crate::shape::Symbol::from('w'), DimInterval::new(0, 1000))]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            ((((w + 3) / 2) + 2) / 2).simplify_with_intervals(&nonnegative),
+            (w + 7) / 4
+        );
+        assert!(!((((w + 3) / 2) + 2) / 2).egglog_equal((w + 7) / 4));
+        // Complex division simplification. Its divisors' `-5` addends
+        // cannot move into the quotients (`/` truncates: x/2 - 5 is not
+        // (x - 10)/2 at x = 3); the nested halvings combine.
         let o = (z
             / ((-5 + (((((-5 + ((((((w + 153) / 2) / 2) / 2) / 2) / 2)) * 4) + 9) / 2) / 2))
                 * (-5 + (((9 + (4 * (-5 + ((((((153 + h) / 2) / 2) / 2) / 2) / 2)))) / 2) / 2))))
             % 64;
-        assert!(o.simplify().len() <= 27);
+        let simplified = o.simplify();
+        assert!(simplified.len() <= 35, "{simplified}");
+        for (z, w, h) in [(0, 0, 0), (7, 100, 300), (1000, 5000, 77), (63, 2000, 2000)] {
+            let values = [('z', z), ('w', w), ('h', h)]
+                .into_iter()
+                .map(|(name, value)| (crate::shape::Symbol::from(name), value))
+                .collect();
+            assert_eq!(
+                simplified.exec(&values),
+                o.exec(&values),
+                "at {z}, {w}, {h}"
+            );
+        }
         // // Mul-div simplification
         // let x = z % (((((153 + h) / 8) + -31) * ((((w + 153) / 8) + -31) / 16)) * 64);
         // assert!(x.simplify().len() < 15);

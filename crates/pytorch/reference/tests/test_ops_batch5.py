@@ -82,10 +82,10 @@ def test_sdpa_gqa() -> None:
     )
 
 
-def test_sdpa_tensor_scale_stays_runtime_bound(monkeypatch) -> None:
+@torch._dynamo.config.patch(capture_scalar_outputs=True)
+def test_sdpa_tensor_scale_stays_runtime_bound() -> None:
     """A scale read out of a tensor (`scale.item()`) is a value of each
     call, not a constant of the compile."""
-    monkeypatch.setattr(torch._dynamo.config, "capture_scalar_outputs", True)
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 5, 8) for _ in range(3))
 

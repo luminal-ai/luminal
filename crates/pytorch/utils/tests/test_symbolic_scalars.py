@@ -218,7 +218,7 @@ def test_a_negative_integer_argument_is_refused_by_name(device):
     # negative value never reaches the graph that way. The promotion (the
     # second value recompiles the frame with a symbolic integer) is pinned on
     # here rather than left to the global setting.
-    with torch._dynamo.config.patch(automatic_dynamic_shapes=True, cache_size_limit=4):
+    with torch._dynamo.config.patch(automatic_dynamic_shapes=True, recompile_limit=4):
         compiled = torch.compile(program, backend=counter)
         for n in (3, 4, 5):
             _assert_matches_eager(compiled(x, n), program(x, n), f"n={n}")

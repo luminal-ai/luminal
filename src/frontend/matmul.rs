@@ -10,10 +10,10 @@ fn c(from_end: usize, extent: IntExpr) -> MapEntry {
 /// Loud contract-dim check (the old scaffolding got this for free from
 /// the binary-op dims_agree assert on the broadcast intermediates; the
 /// direct applies must state it themselves — loud bails, never silent
-/// mistranslation).
-fn assert_dims_eq(lhs: IntExpr, rhs: IntExpr, what: &str) {
+/// mistranslation). Equal under the graph's facts, like every shape check.
+fn assert_dims_eq(tensor: &GraphTensor, lhs: IntExpr, rhs: IntExpr, what: &str) {
     assert!(
-        lhs.simplify().egglog_equal(rhs.simplify()),
+        tensor.extents_agree(lhs, rhs),
         "matmul {what} mismatch: {lhs} vs {rhs}"
     );
 }
@@ -71,7 +71,7 @@ impl GraphTensor {
         let bd = rhs.dims();
         let (m, k) = (ad[ad.len() - 2], ad[ad.len() - 1]);
         let (rk, n) = (bd[bd.len() - 2], bd[bd.len() - 1]);
-        assert_dims_eq(k, rk, "contract dim");
+        assert_dims_eq(&self, k, rk, "contract dim");
         let batches = (ad.len() - 2).max(bd.len() - 2);
         let mut p = Vec::with_capacity(batches + 3);
         for axis in 0..batches {
@@ -81,7 +81,7 @@ impl GraphTensor {
                 (Some(a), Some(b)) if a.to_usize() == Some(1) => b,
                 (Some(a), Some(b)) if b.to_usize() == Some(1) => a,
                 (Some(a), Some(b)) => {
-                    assert_dims_eq(a, b, "batch dim");
+                    assert_dims_eq(&self, a, b, "batch dim");
                     a
                 }
                 (Some(d), None) | (None, Some(d)) => d,

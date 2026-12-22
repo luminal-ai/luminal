@@ -1272,6 +1272,14 @@ impl LogicalGraph {
         &self.facts
     }
 
+    /// Whether two extents are equal on every call: the same spelling, or
+    /// equal under the expression algebra and the facts the dimensions
+    /// satisfy. Every shape check asks this one question, so a fact gives
+    /// the same answer whichever op asks.
+    pub fn extents_agree(&self, left: IntExpr, right: IntExpr) -> bool {
+        left == right || left.egglog_equal_under(right, &self.facts)
+    }
+
     /// Annotate a value with a name (`LogicalTensorNamed`) so a runtime
     /// can bind it by name. A duplicated name would silently union two
     /// distinct values, so duplicates refuse the graph.
