@@ -22,6 +22,7 @@ pub mod left_sequential_scan_sum;
 pub mod less_than;
 pub mod log2;
 pub mod materialize_layout_copy;
+pub mod matmul;
 pub mod modulo;
 pub mod mul;
 pub mod mul_reduce_sum;
@@ -76,7 +77,7 @@ pub fn metal_registry() -> Vec<RegisteredOp> {
             prototype: Box::new(prototype),
         }
     }
-    vec![
+    let mut rows = vec![
         reg(add::AddFunctionalMatcher, add::AddFunctional),
         reg(
             mul_reduce_sum::MulReduceSumMatcher,
@@ -163,7 +164,11 @@ pub fn metal_registry() -> Vec<RegisteredOp> {
             index_map_apply_view::IndexMapApplyViewMatcher,
             index_map_apply_view::IndexMapApplyView { entries: None },
         ),
-    ]
+    ];
+    if matmul::simdgroup_matrix_supported() {
+        rows.push(reg(matmul::MatmulMatcher, matmul::Matmul::default()));
+    }
+    rows
 }
 
 pub fn metal_registry_filtered(keep: impl Fn(&RegisteredOp) -> bool) -> Vec<RegisteredOp> {

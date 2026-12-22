@@ -1,0 +1,24 @@
+; Rank-2 F32 matrix product on simdgroup matrices, accumulated in F32.
+; A unit stride on one axis of each operand (0 inner, 1 outer) is its transpose flag.
+; The K sum is reassociated by tiles, as docs/design/semantic-authority.md allows.
+(rule
+  ((= ?out (LogicalHelperMatrixMultiply ?a ?b))
+   (= (dtype-of ?a) (F32))
+   (= (dtype-of ?b) (F32))
+   (= (dtype-of ?out) (F32))
+   (= ?out_lt (LayoutTensorLit ?out ?out_layout))
+   (= ?out_layout (RightMajorContiguousElementLayoutLit ?out_shape ?bits))
+   (= (injectivity-of ?out_lt) (Injective))
+   (= ?a_lt (LayoutTensorLit ?a ?a_layout))
+   (= ?b_lt (LayoutTensorLit ?b ?b_layout))
+   (element-stride-reading ?a_lt ?transpose_a (ElementStrideExact (IntLit 1)))
+   (element-stride-reading ?b_lt ?transpose_b (ElementStrideExact (IntLit 1)))
+   (= ?out_shape (ShapeLit ?dims))
+   (>= (upper-bound-of (expr-list-nth-from-end ?dims 1)) (bigint 2)))
+  ((let ?op (LayoutTensorOpLit
+     (LayoutTensorCons ?a_lt (LayoutTensorCons ?b_lt (LayoutTensorNil)))
+     (LayoutTensorCons ?out_lt (LayoutTensorNil))))
+   (union ?op (LayoutTensorOpMatmulSimdgroup ?a_lt ?b_lt ?transpose_a ?transpose_b ?out_layout)))
+  :ruleset backend
+  :name "metal/matmul/match_functional: F32 matrix product on simdgroup matrices"
+)
