@@ -20,6 +20,11 @@ jobs:
         steps:
             - uses: actions/checkout@v6
             - name: Update Rust toolchain
+              # The image's toolchain lives in a lower overlayfs layer, where
+              # renaming a directory fails with EXDEV ("Invalid cross-device
+              # link") on some hosts; this lets rustup copy instead.
+              env:
+                  RUSTUP_PERMIT_COPY_RENAME: "1"
               run: rustup update
             - name: Build and test PyTorch reference backend
               run: bash crates/pytorch/reference/run_tests.sh -x -v -m "not slow" --ignore=../utils/tests/test_opinfo.py
