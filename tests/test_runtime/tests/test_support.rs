@@ -992,8 +992,8 @@ mod harness_tests {
 (let unsafe_shape (ShapeLit (IntExprCons (IntLit 4) (IntExprNil))))
 (let unbounded_iota (LogicalIota mystery_var unsafe_shape))
 (run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)) (saturate (run fixpoint-invariants)))
-(check (= ?demanded_lower (lower-bound-of mystery_var)))
-(check (= ?demanded_upper (upper-bound-of mystery_var)))
+(check (= ?demanded_lower (lower-bound-constant-of mystery_var)))
+(check (= ?demanded_upper (upper-bound-constant-of mystery_var)))
 "#;
         let program = format!("{preamble}\n\n{script}");
         let mut egraph = luminal::egglog_snippet::new_egraph();
@@ -1001,7 +1001,7 @@ mod harness_tests {
             .parse_and_run_program(None, &program)
             .expect_err("the constructor-site demand must fail on the absent bound");
         assert!(
-            err.to_string().contains("lower-bound-of"),
+            err.to_string().contains("lower-bound-constant-of"),
             "the error should cite the absent bounds demand: {err}"
         );
     }
@@ -2062,7 +2062,7 @@ mod stage4b_probes {
 ///
 /// On the two-phase scenarios: pins happen ONCE, pre-run (Austin's
 /// ruling — buckets are separate egglog programs; there is no
-/// operational mid-run pin). The late `(set (upper-bound-of ...))`
+/// operational mid-run pin). The late `(set (upper-bound-constant-of ...))`
 /// models a DERIVED tightening arriving late in saturation, plus
 /// seed-order sensitivity generally: the legacy guard's verdict depends
 /// on WHEN a monotone fact lands; the landed guard's does not. The core
@@ -2070,9 +2070,9 @@ mod stage4b_probes {
 /// entries that are out-of-box under admissible valuations.
 #[cfg(test)]
 mod subst_guard_study {
-    const LANDED_GUARD: &str = "    (= ?entry_lower (lower-bound-of ?entry))\n    (= ?entry_upper (upper-bound-of ?entry))\n    (>= ?entry_lower (bigint 0))\n    (= ?extent_lower (lower-bound-of ?extent))\n    (<= ?entry_upper (- ?extent_lower (bigint 1)))";
+    const LANDED_GUARD: &str = "    (= ?entry_lower (lower-bound-constant-of ?entry))\n    (= ?entry_upper (upper-bound-constant-of ?entry))\n    (>= ?entry_lower (bigint 0))\n    (= ?extent_lower (lower-bound-constant-of ?extent))\n    (<= ?entry_upper (- ?extent_lower (bigint 1)))";
 
-    const LEGACY_GUARD: &str = "    (= ?entry_lower (lower-bound-of ?entry))\n    (= ?entry_upper (upper-bound-of ?entry))\n    (= ?coord_lower (lower-bound-of ?expr))\n    (= ?coord_upper (upper-bound-of ?expr))\n    (>= ?entry_lower ?coord_lower)\n    (<= ?entry_upper ?coord_upper)";
+    const LEGACY_GUARD: &str = "    (= ?entry_lower (lower-bound-constant-of ?entry))\n    (= ?entry_upper (upper-bound-constant-of ?entry))\n    (= ?coord_lower (lower-bound-constant-of ?expr))\n    (= ?coord_upper (upper-bound-constant-of ?expr))\n    (>= ?entry_lower ?coord_lower)\n    (<= ?entry_upper ?coord_upper)";
 
     /// The structural arm's rule text as landed (comment elided; the
     /// unique premise pair suffices as the removal anchor).
@@ -2108,8 +2108,8 @@ mod subst_guard_study {
     fn scenarios() -> Vec<(&'static str, String)> {
         let sg1_common = "\
 (let sgn (IntVar \"sgn\"))\n\
-(set (lower-bound-of sgn) (bigint 1))\n\
-(set (upper-bound-of sgn) (bigint 8))\n\
+(set (lower-bound-constant-of sgn) (bigint 1))\n\
+(set (upper-bound-constant-of sgn) (bigint 8))\n\
 (let sg_cout_shape (ShapeLit (IntExprCons (IntLit 3) (IntExprNil))))\n\
 (let sg_cout (CoordVar sg_cout_shape 0))\n\
 (let sg_entry (IntAdd sg_cout (IntLit 5)))\n\
@@ -2120,8 +2120,8 @@ mod subst_guard_study {
 (run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)))\n";
         let sg4_common = "\
 (let s4n (IntVar \"s4n\"))\n\
-(set (lower-bound-of s4n) (bigint 1))\n\
-(set (upper-bound-of s4n) (bigint 8))\n\
+(set (lower-bound-constant-of s4n) (bigint 1))\n\
+(set (upper-bound-constant-of s4n) (bigint 8))\n\
 (let s4_entry (IntLit 5))\n\
 (let s4_src (ShapeLit (IntExprCons s4n (IntExprNil))))\n\
 (let s4_map (IndexMapLit (IntExprCons s4_entry (IntExprNil)) s4_src))\n\
@@ -2136,7 +2136,7 @@ mod subst_guard_study {
             (
                 "sg1_tighten",
                 format!(
-                    "{sg1_common}(set (upper-bound-of sgn) (bigint 1))\n(run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)))\n"
+                    "{sg1_common}(set (upper-bound-constant-of sgn) (bigint 1))\n(run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)))\n"
                 ),
             ),
             (
@@ -2157,8 +2157,8 @@ mod subst_guard_study {
                 "sg3_identity",
                 "\
 (let s3n (IntVar \"s3n\"))\n\
-(set (lower-bound-of s3n) (bigint 1))\n\
-(set (upper-bound-of s3n) (bigint 8))\n\
+(set (lower-bound-constant-of s3n) (bigint 1))\n\
+(set (upper-bound-constant-of s3n) (bigint 8))\n\
 (let s3_entry_shape (ShapeLit (IntExprCons s3n (IntExprCons s3n (IntExprNil)))))\n\
 (let s3_entry (CoordVar s3_entry_shape 1))\n\
 (let s3_src (ShapeLit (IntExprCons s3n (IntExprNil))))\n\
@@ -2179,7 +2179,7 @@ mod subst_guard_study {
             (
                 "sg4_tighten",
                 format!(
-                    "{s4}(set (upper-bound-of s4n) (bigint 1))\n(run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)))\n",
+                    "{s4}(set (upper-bound-constant-of s4n) (bigint 1))\n(run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)))\n",
                     s4 = sg4_common
                 ),
             ),
@@ -2376,6 +2376,43 @@ mod subst_guard_study {
         );
     }
 
+    /// Extents a shape check could not prove equal while recording are
+    /// decided at saturation under the binding's bounds: `min(s, 8)` is `s`
+    /// once `s` is at most 8, and `a` and `b` stay two extents.
+    #[test]
+    fn extents_equal_contract_discharges_under_bounds_and_refuses_otherwise() {
+        use luminal::prelude::{DType, Graph, IntExpr};
+        use luminal::shape::{DynMap, SymbolBounds};
+        let compile = |cx: &Graph, ranges: &[(char, (usize, usize))]| {
+            let mut rt = luminal_reference::ReferenceRuntime::load(cx).expect("records + loads");
+            let bounds =
+                SymbolBounds::from_ranges(ranges.iter().map(|(s, r)| ((*s).into(), *r))).unwrap();
+            let dims: DynMap = ranges
+                .iter()
+                .map(|(s, (_, max))| ((*s).into(), *max))
+                .collect();
+            rt.compile(&bounds, &dims)
+        };
+
+        let mut cx = Graph::default();
+        let s = IntExpr::from('s');
+        let x = cx.named_tensor("x", vec![s.min(8)], DType::F32);
+        let y = cx.named_tensor("y", vec![s], DType::F32);
+        let _ = x + y;
+        compile(&cx, &[('s', (1, 8))]).expect("s <= 8 makes min(s, 8) equal to s");
+
+        let mut cx = Graph::default();
+        let x = cx.named_tensor("x", vec![IntExpr::from('a')], DType::F32);
+        let y = cx.named_tensor("y", vec![IntExpr::from('b')], DType::F32);
+        let _ = x + y;
+        let err =
+            compile(&cx, &[('a', (1, 8)), ('b', (1, 8))]).expect_err("nothing makes a equal to b");
+        assert!(
+            format!("{err:#}").contains("two extents that must be equal are not proved equal"),
+            "the extents contract refuses at saturation: {err:#}"
+        );
+    }
+
     /// SYMBOLIC-EXTENT PAD + CONCAT (the dim-grammar widening's
     /// proving test): both record, saturate under pins, and execute.
     #[test]
@@ -2470,7 +2507,7 @@ mod subst_guard_study {
 ///       literal atoms every round (pre-fence: 300k–4.4M tuples by
 ///       r11–r15, battery.log).
 /// The G2 fence starves P4: three premises ((= ?x_lower
-/// (lower-bound-of ?x)) (= ?x_upper (upper-bound-of ?x)) (< ?x_lower
+/// (lower-bound-constant-of ?x)) (= ?x_upper (upper-bound-constant-of ?x)) (< ?x_lower
 /// ?x_upper)) on Assoc-IntAdd, Assoc-IntMul, and Distributivity-expand
 /// refuse point-bound matched inner classes — a known constant is owned
 /// by the fold/pin machinery, and associativity is equivalence
@@ -2632,15 +2669,15 @@ mod ring_ignition_battery {
         }
     }
 
-    const S5: &str = "(set (lower-bound-of (IntVar \"s\")) (bigint 5))\n(set (upper-bound-of (IntVar \"s\")) (bigint 5))\n";
-    const T2: &str = "(set (lower-bound-of (IntVar \"t\")) (bigint 2))\n(set (upper-bound-of (IntVar \"t\")) (bigint 2))\n";
+    const S5: &str = "(set (lower-bound-constant-of (IntVar \"s\")) (bigint 5))\n(set (upper-bound-constant-of (IntVar \"s\")) (bigint 5))\n";
+    const T2: &str = "(set (lower-bound-constant-of (IntVar \"t\")) (bigint 2))\n(set (upper-bound-constant-of (IntVar \"t\")) (bigint 2))\n";
 
     fn seeds(pairs: &[(&str, i64, i64)]) -> String {
         pairs
             .iter()
             .map(|(v, lo, hi)| {
                 format!(
-                    "(set (lower-bound-of (IntVar \"{v}\")) (bigint {lo}))\n(set (upper-bound-of (IntVar \"{v}\")) (bigint {hi}))\n"
+                    "(set (lower-bound-constant-of (IntVar \"{v}\")) (bigint {lo}))\n(set (upper-bound-constant-of (IntVar \"{v}\")) (bigint {hi}))\n"
                 )
             })
             .collect()
@@ -3067,8 +3104,8 @@ mod ring_ignition_battery {
     /// guarded original).
     #[test]
     fn g2_fence_text_is_intact() {
-        const ASSOC_INTMUL: &str = "(rule\n  (\n    (= ?expr (IntMul ?inner ?outer))\n    (= ?inner (IntMul ?lhs ?rhs))\n    (provably-cannot-union-with-zero ?inner)\n    (= ?inner_lower (lower-bound-of ?inner))\n    (= ?inner_upper (upper-bound-of ?inner))\n    (< ?inner_lower ?inner_upper)\n  )\n  ((union ?expr (IntMul ?lhs (IntMul ?rhs ?outer))))\n  :name \"int-mul-associate\"\n  :ruleset main_ruleset\n)";
-        const DIST_EXPAND: &str = "(rule\n  (\n    (= ?expr (IntMul ?summands ?factor))\n    (= ?summands (IntAdd ?lhs ?rhs))\n    (provably-cannot-union-with-zero ?expr)\n    (provably-cannot-union-with-zero ?lhs)\n    (provably-cannot-union-with-zero ?rhs)\n    (provably-cannot-union-with-zero ?factor)\n    (= ?summands_lower (lower-bound-of ?summands))\n    (= ?summands_upper (upper-bound-of ?summands))\n    (< ?summands_lower ?summands_upper)\n  )\n  ((union ?expr (IntAdd (IntMul ?lhs ?factor) (IntMul ?rhs ?factor))))\n  :name \"int-distribute-expand\"\n  :ruleset main_ruleset\n)";
+        const ASSOC_INTMUL: &str = "(rule\n  (\n    (= ?expr (IntMul ?inner ?outer))\n    (= ?inner (IntMul ?lhs ?rhs))\n    (provably-cannot-union-with-zero ?inner)\n    (= ?inner_lower (lower-bound-constant-of ?inner))\n    (= ?inner_upper (upper-bound-constant-of ?inner))\n    (< ?inner_lower ?inner_upper)\n  )\n  ((union ?expr (IntMul ?lhs (IntMul ?rhs ?outer))))\n  :name \"int-mul-associate\"\n  :ruleset main_ruleset\n)";
+        const DIST_EXPAND: &str = "(rule\n  (\n    (= ?expr (IntMul ?summands ?factor))\n    (= ?summands (IntAdd ?lhs ?rhs))\n    (provably-cannot-union-with-zero ?expr)\n    (provably-cannot-union-with-zero ?lhs)\n    (provably-cannot-union-with-zero ?rhs)\n    (provably-cannot-union-with-zero ?factor)\n    (= ?summands_lower (lower-bound-constant-of ?summands))\n    (= ?summands_upper (upper-bound-constant-of ?summands))\n    (< ?summands_lower ?summands_upper)\n  )\n  ((union ?expr (IntAdd (IntMul ?lhs ?factor) (IntMul ?rhs ?factor))))\n  :name \"int-distribute-expand\"\n  :ruleset main_ruleset\n)";
         let program = luminal_reference::assembled_program();
         // Additive reassociation was replaced by atomic offset normalization.
         // Its behavioral termination tests live in core's int_normalization_tests.
@@ -3141,10 +3178,10 @@ mod ring_ignition_battery {
 (let g2ud_shape (ShapeLit (IntExprCons (IntAdd (IntAdd (IntVar \"s\") (IntMul (IntLit -1) (IntVar \"t\"))) (IntLit 1)) (IntExprNil))))
 (let g2ud_x (LogicalTensorInputLit (LogicalIdLit \"g2ud_x\") g2ud_shape (F32)))
 (let g2ud_layout (RightMajorContiguousElementLayoutLit g2ud_shape (bits-of (F32))))
-(set (lower-bound-of (IntVar \"s\")) (bigint 5))
-(set (upper-bound-of (IntVar \"s\")) (bigint 5))
-(set (lower-bound-of (IntVar \"t\")) (bigint 2))
-(set (upper-bound-of (IntVar \"t\")) (bigint 2))
+(set (lower-bound-constant-of (IntVar \"s\")) (bigint 5))
+(set (upper-bound-constant-of (IntVar \"s\")) (bigint 5))
+(set (lower-bound-constant-of (IntVar \"t\")) (bigint 2))
+(set (upper-bound-constant-of (IntVar \"t\")) (bigint 2))
 ";
         assert_quiesce("user_dim_raw", body, RING_AND_SUBST, 40, 5_000);
     }
@@ -3158,8 +3195,8 @@ mod ring_ignition_battery {
     fn subst_composition_minted_nesting_quiesces() {
         let body = r#"
 (let ext_e (IntVar "e"))
-(set (lower-bound-of ext_e) (bigint 5))
-(set (upper-bound-of ext_e) (bigint 5))
+(set (lower-bound-constant-of ext_e) (bigint 5))
+(set (upper-bound-constant-of ext_e) (bigint 5))
 (let src_shape (ShapeLit (IntExprCons (IntLit 4) (IntExprNil))))
 (let out_shape (ShapeLit (IntExprCons (IntLit 4) (IntExprNil))))
 (let c_src (CoordVar src_shape 0))
@@ -3179,8 +3216,8 @@ mod ring_ignition_battery {
     fn subst_composition_coordfree_mints_flagship_quiesces() {
         let body = r#"
 (let ext_e (IntVar "e"))
-(set (lower-bound-of ext_e) (bigint 5))
-(set (upper-bound-of ext_e) (bigint 5))
+(set (lower-bound-constant-of ext_e) (bigint 5))
+(set (upper-bound-constant-of ext_e) (bigint 5))
 (let src_shape (ShapeLit (IntExprCons (IntLit 4) (IntExprNil))))
 (let c_src (CoordVar src_shape 0))
 (let entry (IntAdd ext_e (IntMul (IntLit -1) (IntLit 3))))

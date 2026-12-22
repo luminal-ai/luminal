@@ -34,6 +34,22 @@ def collect() -> list[dict]:
     return graphs
 
 
+def assert_close_to_dense(sharded, dense):
+    """``sharded`` is the dense computation with each contraction split over
+    the ranks, its partial sums added by the all-reduce. Only the order of
+    summation differs, so the two round differently, by an amount relative to
+    the magnitudes summed, not to the result: where terms cancel (an input
+    gradient of about 5 among elements of about 300), that exceeds the default
+    relative tolerance, and by how much depends on the host's CPU kernels. The
+    difference is bounded by a few ulps of the largest element instead. The
+    comparisons against eager DTensor, which sums in the sharded order, keep
+    the default tolerance."""
+    scale = dense.detach().abs().max().item()
+    torch.testing.assert_close(
+        sharded, dense, rtol=0, atol=16 * torch.finfo(dense.dtype).eps * scale
+    )
+
+
 def _worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -80,7 +96,7 @@ def _worker(rank, rendezvous):
             eager = model(eager_x, eager_weight)
             dense = (dense_x @ dense_weight).square() + dense_x @ (dense_weight * 0.5)
             torch.testing.assert_close(actual, eager)
-            torch.testing.assert_close(actual, dense)
+            assert_close_to_dense(actual, dense)
             actual.square().sum().backward()
             eager.square().sum().backward()
             dense.square().sum().backward()
@@ -88,12 +104,12 @@ def _worker(rank, rendezvous):
                 weight.grad.to_local(), eager_weight.grad.to_local()
             )
             torch.testing.assert_close(x.grad.to_local(), eager_x.grad.to_local())
-            torch.testing.assert_close(weight.grad.full_tensor(), dense_weight.grad)
-            torch.testing.assert_close(x.grad.full_tensor(), dense_x.grad)
+            assert_close_to_dense(weight.grad.full_tensor(), dense_weight.grad)
+            assert_close_to_dense(x.grad.full_tensor(), dense_x.grad)
             for optimizer in optimizers:
                 optimizer.step()
                 optimizer.zero_grad()
-            torch.testing.assert_close(weight.full_tensor(), dense_weight)
+            assert_close_to_dense(weight.full_tensor(), dense_weight)
 
         # The forward's two reductions are part of its compiled program.
         assert {g["phase"] for g in graphs} == {"forward", "backward"}, graphs
@@ -113,7 +129,7 @@ def _worker(rank, rendezvous):
             for batch in (5, 7, 9):
                 dense_input = torch.randn(batch, 4)
                 sharded = distribute_tensor(dense_input, mesh, [Shard(1)])
-                torch.testing.assert_close(
+                assert_close_to_dense(
                     dynamic_compiled(sharded, weight), dense_input @ dense_weight
                 )
         assert [g["phase"] for g in graphs] == ["inference"], graphs

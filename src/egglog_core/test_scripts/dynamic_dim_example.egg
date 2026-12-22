@@ -30,8 +30,8 @@
 ; own buckets (empty_dim and pinned paths below).
 
 (let seq_len (IntVar "seq_len"))
-(set (lower-bound-of seq_len) (bigint 2))
-(set (upper-bound-of seq_len) (bigint 1000000000000))
+(set (lower-bound-constant-of seq_len) (bigint 2))
+(set (upper-bound-constant-of seq_len) (bigint 1000000000000))
 
 ; storage: shape [4, seq_len] — the SYMBOLIC dim innermost, so the
 ; right-major stride of the outer axis is the symbolic seq_len
@@ -85,16 +85,16 @@
 ; bounds, and the [n,n] pin-collapse rule delivers var = literal to
 ; every user by congruence.
 (let bound_pinned_dim (IntVar "bound_pinned_dim"))
-(set (lower-bound-of bound_pinned_dim) (bigint 512))
-(set (upper-bound-of bound_pinned_dim) (bigint 512))
+(set (lower-bound-constant-of bound_pinned_dim) (bigint 512))
+(set (upper-bound-constant-of bound_pinned_dim) (bigint 512))
 (let bound_pinned_product (IntMul (IntLit 2) bound_pinned_dim))
 
 ; Path (ii-c): a tight pin OUTSIDE i64 range — the partial primitive
 ; (bigint-to-i64) is simply unmatched, so the pin stays a BigInt-lattice
 ; fact and NO IntLit is ever minted (fail-open, never a wrapped value).
 (let past_i64_pinned_dim (IntVar "past_i64_pinned_dim"))
-(set (lower-bound-of past_i64_pinned_dim) (from-string "3000000000000000000000000"))
-(set (upper-bound-of past_i64_pinned_dim) (from-string "3000000000000000000000000"))
+(set (lower-bound-constant-of past_i64_pinned_dim) (from-string "3000000000000000000000000"))
+(set (upper-bound-constant-of past_i64_pinned_dim) (from-string "3000000000000000000000000"))
 
 ; Past-i64 bounds: batch_coord * seq_len * seq_len has upper bound
 ; 3 * 10^24 — value-world folding never touches it (symbolic factors),
@@ -105,8 +105,8 @@
 ; A possibly-empty dim: bounds [0, 8] — its coordinate still gets sound
 ; bounds [0, 7] (vacuously true for the empty instances).
 (let maybe_empty_dim (IntVar "maybe_empty_dim"))
-(set (lower-bound-of maybe_empty_dim) (bigint 0))
-(set (upper-bound-of maybe_empty_dim) (bigint 8))
+(set (lower-bound-constant-of maybe_empty_dim) (bigint 0))
+(set (upper-bound-constant-of maybe_empty_dim) (bigint 8))
 (let maybe_empty_coord
   (CoordVar (ShapeLit (IntExprCons maybe_empty_dim (IntExprNil))) 0))
 ; A PINNED-empty dim: its coordinate has no values, so it gets NO bounds
@@ -136,8 +136,8 @@
 ; fail-closed cost of a possibly-degenerate geometry, paid until the dim
 ; is bucketed ([2, N] seed) or pinned.
 (let gap_probe_dim (IntVar "gap_probe_dim"))
-(set (lower-bound-of gap_probe_dim) (bigint 1))
-(set (upper-bound-of gap_probe_dim) (bigint 64))
+(set (lower-bound-constant-of gap_probe_dim) (bigint 1))
+(set (upper-bound-constant-of gap_probe_dim) (bigint 64))
 (let gap_probe_shape
   (ShapeLit (IntExprCons (IntLit 3) (IntExprCons gap_probe_dim (IntExprNil)))))
 (let gap_probe_logical
@@ -263,8 +263,8 @@
 
 ; Path (ii) pins: the pin is congruence-visible everywhere.
 (check (= pinned_product (IntLit 6)))
-(check (= (lower-bound-of pinned_coord) (bigint 0)))
-(check (= (upper-bound-of pinned_coord) (bigint 2)))
+(check (= (lower-bound-constant-of pinned_coord) (bigint 0)))
+(check (= (upper-bound-constant-of pinned_coord) (bigint 2)))
 
 ; Path (ii-b) pins: tight bounds ARE a pin — the collapse rule unioned
 ; the var with its literal, and folding sees it by congruence...
@@ -275,24 +275,24 @@
 (fail (check (= seq_len (IntLit 1000000000000))))
 ; ...and the past-i64 pin minted no IntLit at all (path ii-c).
 (fail (check (= past_i64_pinned_dim (IntLit ?any_value))))
-(check (= (lower-bound-of past_i64_pinned_dim) (from-string "3000000000000000000000000")))
+(check (= (lower-bound-constant-of past_i64_pinned_dim) (from-string "3000000000000000000000000")))
 
 ; Path (iii) pins: CoordVar over a symbolic extent ranges [0, hi(seq_len)-1].
-(check (= (lower-bound-of row0_offset) (bigint 0)))
-(check (= (upper-bound-of row0_offset) (bigint 999999999999)))
+(check (= (lower-bound-constant-of row0_offset) (bigint 0)))
+(check (= (upper-bound-constant-of row0_offset) (bigint 999999999999)))
 
 ; The past-i64 demonstration: 3 * 10^12 * 10^12.
-(check (= (upper-bound-of past_i64_product) (from-string "3000000000000000000000000")))
-(fail (check (= (upper-bound-of past_i64_product) (bigint 0))))
+(check (= (upper-bound-constant-of past_i64_product) (from-string "3000000000000000000000000")))
+(fail (check (= (upper-bound-constant-of past_i64_product) (bigint 0))))
 
 ; Size-zero pins: the possibly-empty dim's coordinate is bounded by the
 ; widest instance...
-(check (= (lower-bound-of maybe_empty_coord) (bigint 0)))
-(check (= (upper-bound-of maybe_empty_coord) (bigint 7)))
+(check (= (lower-bound-constant-of maybe_empty_coord) (bigint 0)))
+(check (= (upper-bound-constant-of maybe_empty_coord) (bigint 7)))
 ; ...and the provably-empty dim's coordinate has NO bounds at all (any
 ; value comparison against an unset row is unprovable).
-(fail (check (= (lower-bound-of empty_coord) (bigint 0))))
-(fail (check (= (upper-bound-of empty_coord) (bigint 0))))
+(fail (check (= (lower-bound-constant-of empty_coord) (bigint 0))))
+(fail (check (= (upper-bound-constant-of empty_coord) (bigint 0))))
 
 ; The compound zero stride is certified zero and its axis is SKIPPED by
 ; the fold: the layout derives the inner-axis-only offset.

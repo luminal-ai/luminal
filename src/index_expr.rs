@@ -28,7 +28,7 @@ pub enum IotaExpr {
     Min(Box<IotaExpr>, Box<IotaExpr>),
     Max(Box<IotaExpr>, Box<IotaExpr>),
     /// The bool bridge's indicator: `(a < b) as i64` — IntCastFromBool
-    /// over BoolLessThanInt.
+    /// over BoolExpressionLessThanInt.
     LessThanCast(Box<IotaExpr>, Box<IotaExpr>),
 }
 
@@ -234,7 +234,7 @@ fn parse_int_expr_uncached(
             continue;
         };
         let Some(less_than) = site
-            .nodes_in_class_value(&bool_class, "BoolLessThanInt")
+            .nodes_in_class_value(&bool_class, "BoolExpressionLessThanInt")
             .next()
         else {
             continue;

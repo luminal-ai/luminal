@@ -32,14 +32,14 @@
 
 ; --- interval material ---
 (let bounded_dividend (IntVar "bounded_dividend"))
-(set (lower-bound-of bounded_dividend) (bigint 10))
-(set (upper-bound-of bounded_dividend) (bigint 20))
+(set (lower-bound-constant-of bounded_dividend) (bigint 10))
+(set (upper-bound-constant-of bounded_dividend) (bigint 20))
 (let negative_divisor (IntVar "negative_divisor"))
-(set (lower-bound-of negative_divisor) (bigint -4))
-(set (upper-bound-of negative_divisor) (bigint -2))
+(set (lower-bound-constant-of negative_divisor) (bigint -4))
+(set (upper-bound-constant-of negative_divisor) (bigint -2))
 (let maybe_zero_divisor (IntVar "maybe_zero_divisor"))
-(set (lower-bound-of maybe_zero_divisor) (bigint 0))
-(set (upper-bound-of maybe_zero_divisor) (bigint 8))
+(set (lower-bound-constant-of maybe_zero_divisor) (bigint 0))
+(set (upper-bound-constant-of maybe_zero_divisor) (bigint 8))
 
 (let quotient_pos_divisor (IntTruncDiv bounded_dividend (IntLit 3)))
 (let ceiling_pos_divisor (IntCeilDiv bounded_dividend (IntLit 3)))
@@ -76,26 +76,26 @@
 (check (= tile_count (IntLit 65)))
 
 ; --- interval propagation: positive divisor (monotone corners) ---
-(check (= (lower-bound-of quotient_pos_divisor) (bigint 3)))
-(check (= (upper-bound-of quotient_pos_divisor) (bigint 6)))
+(check (= (lower-bound-constant-of quotient_pos_divisor) (bigint 3)))
+(check (= (upper-bound-constant-of quotient_pos_divisor) (bigint 6)))
 ; ceiling bounds: the D1 corner rule alone would give lower 3 (the +1
 ; slack), but the D3 ceil->trunc bridge supplies the shifted-trunc
 ; representative whose four-corner bounds are EXACT — the lattice keeps
 ; the tighter [4, 7] (true ceil(10/3) = 4, ceil(20/3) = 7)
-(check (= (lower-bound-of ceiling_pos_divisor) (bigint 4)))
-(check (= (upper-bound-of ceiling_pos_divisor) (bigint 7)))
+(check (= (lower-bound-constant-of ceiling_pos_divisor) (bigint 4)))
+(check (= (upper-bound-constant-of ceiling_pos_divisor) (bigint 7)))
 ; the tile-coordinate refinement: nonneg dividend, positive divisor
-(check (= (lower-bound-of remainder_pos_divisor) (bigint 0)))
-(check (= (upper-bound-of remainder_pos_divisor) (bigint 2)))
+(check (= (lower-bound-constant-of remainder_pos_divisor) (bigint 0)))
+(check (= (upper-bound-constant-of remainder_pos_divisor) (bigint 2)))
 
 ; --- interval propagation: NEGATIVE divisor (anti-monotone; the corners
 ; handle it: 10..20 / -4..-2 spans [-10, -2]) ---
-(check (= (lower-bound-of quotient_neg_divisor) (bigint -10)))
-(check (= (upper-bound-of quotient_neg_divisor) (bigint -2)))
-(check (= (lower-bound-of remainder_neg_divisor) (bigint -3)))
-(check (= (upper-bound-of remainder_neg_divisor) (bigint 3)))
+(check (= (lower-bound-constant-of quotient_neg_divisor) (bigint -10)))
+(check (= (upper-bound-constant-of quotient_neg_divisor) (bigint -2)))
+(check (= (lower-bound-constant-of remainder_neg_divisor) (bigint -3)))
+(check (= (upper-bound-constant-of remainder_neg_divisor) (bigint 3)))
 
 ; --- the partiality gate: a divisor whose bounds admit zero mints NO
 ; facts (fail-closed silence, never a wrong bound and never a panic) ---
-(fail (check (= (lower-bound-of quotient_maybe_zero) (bigint 1))))
-(fail (check (= (upper-bound-of quotient_maybe_zero) (bigint 20))))
+(fail (check (= (lower-bound-constant-of quotient_maybe_zero) (bigint 1))))
+(fail (check (= (upper-bound-constant-of quotient_maybe_zero) (bigint 20))))

@@ -445,12 +445,14 @@ pub struct LogicalGraph {
     facts: crate::shape::DimFacts,
 }
 
-/// A condition on an extent, decided at saturation under the binding's
-/// bounds: the extent equals `n`, or is at least `n`.
-#[derive(Debug, Clone)]
+/// A condition on extents, decided at saturation under the binding's
+/// bounds and the graph's facts: the extent equals `n`, or is at least
+/// `n`, or two extents are equal.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Contract {
     ExtentEq { extent: IntExpr, n: i64 },
     ExtentAtLeast { extent: IntExpr, n: i64 },
+    ExtentsEqual { left: IntExpr, right: IntExpr },
 }
 
 impl LogicalGraph {
@@ -929,12 +931,12 @@ impl LogicalGraph {
             };
             if before != IntExpr::from(0) {
                 factors.push(format!(
-                    "(IntCastFromBool (BoolLessThanInt {before_term} (IntAdd {coord} (IntLit 1))))"
+                    "(IntCastFromBool (BoolExpressionLessThanInt {before_term} (IntAdd {coord} (IntLit 1))))"
                 ));
             }
             if after != IntExpr::from(0) {
                 factors.push(format!(
-                    "(IntCastFromBool (BoolLessThanInt {coord} {bound_term}))"
+                    "(IntCastFromBool (BoolExpressionLessThanInt {coord} {bound_term}))"
                 ));
             }
         }
@@ -1250,6 +1252,27 @@ impl LogicalGraph {
             .push(Contract::ExtentAtLeast { extent: *extent, n });
     }
 
+    /// Require `left` and `right` to be equal on every call, for a shape
+    /// check that refuses the graph when they are not. `false` only for
+    /// two different literals; true when [`Self::extents_agree`] proves
+    /// them equal. Anything else becomes a condition the compile e-graph
+    /// must prove at saturation, under the binding's bounds, or refuse the
+    /// program there. A check that chooses between two lowerings asks
+    /// [`Self::extents_agree`] instead: a deferred answer would pick one.
+    pub(crate) fn require_extents_equal(&mut self, left: IntExpr, right: IntExpr) -> bool {
+        if self.extents_agree(left, right) {
+            return true;
+        }
+        if left.as_num().is_some() && right.as_num().is_some() {
+            return false;
+        }
+        let contract = Contract::ExtentsEqual { left, right };
+        if !self.contracts.contains(&contract) {
+            self.contracts.push(contract);
+        }
+        true
+    }
+
     /// The recorded extent conditions.
     pub fn contracts(&self) -> &[Contract] {
         &self.contracts
@@ -1274,8 +1297,8 @@ impl LogicalGraph {
 
     /// Whether two extents are equal on every call: the same spelling, or
     /// equal under the expression algebra and the facts the dimensions
-    /// satisfy. Every shape check asks this one question, so a fact gives
-    /// the same answer whichever op asks.
+    /// satisfy. Every shape check asks this question first, so a fact
+    /// gives the same answer whichever op asks.
     pub fn extents_agree(&self, left: IntExpr, right: IntExpr) -> bool {
         left == right || left.egglog_equal_under(right, &self.facts)
     }
@@ -1477,11 +1500,23 @@ impl LogicalGraph {
             }
         }
         for contract in &self.contracts {
-            let (relation, extent, n) = match contract {
-                Contract::ExtentEq { extent, n } => ("extent-eq", extent, n),
-                Contract::ExtentAtLeast { extent, n } => ("extent-at-least", extent, n),
+            let row = match contract {
+                Contract::ExtentEq { extent, n } => format!(
+                    "(expected-invariant-extent-equals-constant {} {n})",
+                    Self::dim_term(extent)?
+                ),
+                Contract::ExtentAtLeast { extent, n } => format!(
+                    "(expected-invariant-extent-at-least-constant {} {n})",
+                    Self::dim_term(extent)?
+                ),
+                Contract::ExtentsEqual { left, right } => format!(
+                    "(expected-invariant-extents-equal {} {})",
+                    Self::dim_term(left)?,
+                    Self::dim_term(right)?
+                ),
             };
-            text.push_str(&format!("({relation} {} {n})\n", Self::dim_term(extent)?));
+            text.push_str(&row);
+            text.push('\n');
         }
         Ok(text)
     }
@@ -1637,10 +1672,10 @@ pub(crate) fn int_expr_term(expr: &IntExpr, coord_terms: &[String], at: &str) ->
                     // ours are the bool bridge's indicators. Over the discrete
                     // integers, a >= b is spelled b < a+1 — one constructor.
                     Term::Lt => {
-                        format!("(IntCastFromBool (BoolLessThanInt {left} {right}))")
+                        format!("(IntCastFromBool (BoolExpressionLessThanInt {left} {right}))")
                     }
                     Term::Gte => format!(
-                        "(IntCastFromBool (BoolLessThanInt {right} (IntAdd {left} (IntLit 1))))"
+                        "(IntCastFromBool (BoolExpressionLessThanInt {right} (IntAdd {left} (IntLit 1))))"
                     ),
                     _ => unreachable!(),
                 };

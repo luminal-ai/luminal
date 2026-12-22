@@ -8,12 +8,12 @@ fn c(from_end: usize, extent: IntExpr) -> MapEntry {
 }
 
 /// Loud contract-dim check (the old scaffolding got this for free from
-/// the binary-op dims_agree assert on the broadcast intermediates; the
+/// the binary-op dims assert on the broadcast intermediates; the
 /// direct applies must state it themselves — loud bails, never silent
 /// mistranslation). Equal under the graph's facts, like every shape check.
 fn assert_dims_eq(tensor: &GraphTensor, lhs: IntExpr, rhs: IntExpr, what: &str) {
     assert!(
-        tensor.extents_agree(lhs, rhs),
+        tensor.require_extents_equal(lhs, rhs),
         "matmul {what} mismatch: {lhs} vs {rhs}"
     );
 }

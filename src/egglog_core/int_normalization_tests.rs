@@ -1,4 +1,4 @@
-//! Termination and semantic regressions for integer offset normalization.
+//! Termination and semantic regressions for integer normalization.
 
 use luminal::{egglog_snippet, prelude::egglog};
 
@@ -150,8 +150,8 @@ fn zero_inner_offset_does_not_retire_the_canonical_shift() {
 fn normalization_preserves_truncated_division_at_negative_inputs() {
     let mut graph = graph(
         "(let x (IntVar \"x\"))
-         (set (lower-bound-of x) (bigint -12))
-         (set (upper-bound-of x) (bigint 12))
+         (set (lower-bound-constant-of x) (bigint -12))
+         (set (upper-bound-constant-of x) (bigint 12))
          (let quotient (IntTruncDiv x (IntLit 3)))
          (let result (IntAdd (IntLit -2) (IntAdd quotient (IntLit 5))))",
     );
@@ -189,14 +189,14 @@ fn combined_offset_outside_i64_is_not_wrapped() {
 fn mixed_radix_digits_recompose_for_signed_dividends() {
     let mut graph = graph(
         r#"(let n (IntVar "n"))
-        (set (lower-bound-of n) (bigint -10000))
-        (set (upper-bound-of n) (bigint 10000))
+        (set (lower-bound-constant-of n) (bigint -10000))
+        (set (upper-bound-constant-of n) (bigint 10000))
         (let a (IntVar "a"))
-        (set (lower-bound-of a) (bigint 1))
-        (set (upper-bound-of a) (bigint 16))
+        (set (lower-bound-constant-of a) (bigint 1))
+        (set (upper-bound-constant-of a) (bigint 16))
         (let b (IntVar "b"))
-        (set (lower-bound-of b) (bigint 1))
-        (set (upper-bound-of b) (bigint 16))
+        (set (lower-bound-constant-of b) (bigint 1))
+        (set (upper-bound-constant-of b) (bigint 16))
         (let low (IntTruncRem n a))
         (let middle (IntTruncRem (IntTruncDiv n a) b))
         (let combined (IntAdd (IntMul middle a) low))
@@ -250,4 +250,200 @@ fn flatten_unflatten_substitution_reaches_a_fixpoint() {
         }
     }
     panic!("flatten/unflatten substitution did not converge after 64 generations");
+}
+
+/// Two dimensions in `[0, 8]`, the range a binding states for each.
+const TWO_DIMS: &str = r#"
+(let a (IntVar "a"))
+(set (lower-bound-constant-of a) (bigint 0))
+(set (upper-bound-constant-of a) (bigint 8))
+(let b (IntVar "b"))
+(set (lower-bound-constant-of b) (bigint 0))
+(set (upper-bound-constant-of b) (bigint 8))
+"#;
+
+/// One dimension `s` in `[low, 8]`.
+fn one_dim(low: i64) -> String {
+    format!(
+        r#"(let s (IntVar "s"))
+        (set (lower-bound-constant-of s) (bigint {low}))
+        (set (upper-bound-constant-of s) (bigint 8))"#
+    )
+}
+
+#[test]
+fn a_value_plus_a_difference_that_subtracts_it_cancels() {
+    // A concat of x (a elements) and a pad to b: a + (b - a).
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (let padded (IntAdd a (IntAdd b (IntMul (IntLit -1) a))))"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= padded b))")
+        .unwrap();
+}
+
+#[test]
+fn a_sum_minus_one_of_its_summands_is_the_other() {
+    // The slice from a of a concat of a and b elements: (a + b) - a.
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (let tail (IntAdd (IntAdd a b) (IntMul (IntLit -1) a)))"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= tail b))")
+        .unwrap();
+}
+
+#[test]
+fn a_literal_multiple_divides_exactly_at_every_sign() {
+    // A slice to s*6/3 of an axis of s*6 elements is s*2 elements.
+    let seed = r#"(let s (IntVar "s"))
+        (set (lower-bound-constant-of s) (bigint -8))
+        (set (upper-bound-constant-of s) (bigint 8))
+        (let quotient (IntTruncDiv (IntMul s (IntLit 6)) (IntLit 3)))"#;
+    let mut graph = graph(seed);
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= quotient (IntMul s (IntLit 2))))")
+        .unwrap();
+    for s in -8_i64..=8 {
+        let mut pinned = graph.clone();
+        pinned
+            .parse_and_run_program(None, &format!("(union s (IntLit {s}))"))
+            .unwrap();
+        assert!(saturate_main(&mut pinned));
+        let reference = (s * 6) / 3;
+        pinned
+            .parse_and_run_program(None, &format!("(check (= quotient (IntLit {reference})))"))
+            .unwrap();
+    }
+}
+
+/// Saturates `seed` over one dimension `s` in `[low, 8]` and checks that
+/// `left` and `right` are one class.
+fn assert_equal_over_one_dim(low: i64, seed: &str, left: &str, right: &str) {
+    let mut graph = graph(&format!("{}\n{seed}", one_dim(low)));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, &format!("(check (= {left} {right}))"))
+        .unwrap();
+}
+
+#[test]
+fn a_quotient_is_the_min_of_itself_and_its_dividend() {
+    // x[..s/2] of an axis of s elements has min(s, s/2) elements.
+    let half = "(IntTruncDiv s (IntLit 2))";
+    assert_equal_over_one_dim(
+        0,
+        &format!("(let sliced (IntMin s {half}))"),
+        "sliced",
+        half,
+    );
+}
+
+#[test]
+fn a_value_is_the_min_of_itself_plus_a_nonnegative_literal() {
+    // x[..s+3] of an axis of s elements has min(s, s+3) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin s (IntAdd s (IntLit 3))))",
+        "sliced",
+        "s",
+    );
+}
+
+#[test]
+fn a_value_plus_a_negative_literal_is_the_min_of_the_two() {
+    // x[..s-1] of an axis of s elements has min(s, s-1) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin s (IntAdd s (IntLit -1))))",
+        "sliced",
+        "(IntAdd s (IntLit -1))",
+    );
+}
+
+#[test]
+fn the_smaller_of_two_offsets_of_one_value_is_their_min() {
+    // x[..s+1] of an axis of s+3 elements has min(s+3, s+1) elements.
+    assert_equal_over_one_dim(
+        0,
+        "(let sliced (IntMin (IntAdd s (IntLit 3)) (IntAdd s (IntLit 1))))",
+        "sliced",
+        "(IntAdd s (IntLit 1))",
+    );
+}
+
+#[test]
+fn a_value_plus_a_nonnegative_literal_is_the_max_of_the_two() {
+    assert_equal_over_one_dim(
+        0,
+        "(let widest (IntMax s (IntAdd s (IntLit 3))))",
+        "widest",
+        "(IntAdd s (IntLit 3))",
+    );
+}
+
+#[test]
+fn opposite_order_facts_make_two_values_equal() {
+    // A graph that states a <= b and b <= a.
+    let mut graph = graph(&format!(
+        "{TWO_DIMS}
+         (provably-less-than-or-equal-expression a b)
+         (provably-less-than-or-equal-expression b a)"
+    ));
+    assert!(saturate_main(&mut graph));
+    graph
+        .parse_and_run_program(None, "(check (= a b))")
+        .unwrap();
+}
+
+#[test]
+fn literal_factors_associate_when_the_value_may_be_zero() {
+    // An axis of s elements repeated twice and then three times, against
+    // one repeated six times. s may be 0, so no nonzero certificate holds.
+    assert_equal_over_one_dim(
+        0,
+        "(let repeated (IntMul (IntMul s (IntLit 2)) (IntLit 3)))",
+        "repeated",
+        "(IntMul s (IntLit 6))",
+    );
+}
+
+#[test]
+fn a_value_equal_to_its_own_double_is_zero() {
+    // x = 2x holds only at 0. Literal-factor association must stop once
+    // the class is known to be 0 rather than mint ever larger multiples.
+    let mut graph = graph(
+        r#"(let x (IntVar "x"))
+        (set (lower-bound-constant-of x) (bigint 0))
+        (set (upper-bound-constant-of x) (bigint 8))
+        (union x (IntMul x (IntLit 2)))"#,
+    );
+    assert!(saturate_main(&mut graph), "x = 2x did not converge");
+    graph
+        .parse_and_run_program(None, "(check (= x (IntLit 0)))")
+        .unwrap();
+}
+
+#[test]
+fn extents_must_be_one_class_after_saturation() {
+    let check = |rows: &str| {
+        let mut graph = graph(&format!("{TWO_DIMS}\n{rows}"));
+        assert!(saturate_main(&mut graph));
+        graph.parse_and_run_program(None, "(run-schedule (saturate (run fixpoint-invariants)))")
+    };
+    // Two spellings of one extent pass.
+    check("(expected-invariant-extents-equal (IntAdd a b) (IntAdd b a))").unwrap();
+    // Two extents nothing makes equal refuse the program.
+    let refusal = check("(expected-invariant-extents-equal a b)").unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("two extents that must be equal are not proved equal"),
+        "{refusal}"
+    );
 }

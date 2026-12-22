@@ -41,7 +41,7 @@
 (let v36 (LogicalIndexMapApply v35 (IndexMapLit (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 196) (IntExprCons (IntLit 768) (IntExprNil))))) 2) (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 196) (IntExprCons (IntLit 768) (IntExprNil))))) 0) (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 196) (IntExprCons (IntLit 768) (IntExprNil))))) 1) (IntExprNil)))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 768) (IntExprCons (IntLit 196) (IntExprNil)))))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 196) (IntExprCons (IntLit 768) (IntExprNil)))))))
 (let v37 (LogicalIndexMapApply v3 (IndexMapLit (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 2) (IntExprCons (IntMin (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 1) (IntLit 0)) (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 0) (IntExprNil)))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 1) (IntExprCons (IntLit 768) (IntExprNil)))))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil)))))))
 (let v38 (LogicalIndexMapApply v36 (IndexMapLit (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 2) (IntExprCons (IntMax (IntAdd (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 1) (IntLit -1)) (IntLit 0)) (IntExprCons (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 0) (IntExprNil)))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 196) (IntExprCons (IntLit 768) (IntExprNil)))))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil)))))))
-(let v39 (LogicalIota (IntCastFromBool (BoolLessThanInt (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 1) (IntLit 1))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil)))))))
+(let v39 (LogicalIota (IntCastFromBool (BoolExpressionLessThanInt (CoordVar (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil))))) 1) (IntLit 1))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil)))))))
 (let v40 (LogicalIota (IntLit 0) (ShapeLit (IntExprNil))))
 (let v41 (LogicalIndexMapApply v40 (IndexMapLit (IntExprNil) (ShapeLit (IntExprNil))) (ShapeLit (IntExprCons (IntLit 1) (IntExprCons (IntLit 197) (IntExprCons (IntLit 768) (IntExprNil)))))))
 (let v42 (LogicalLessThan v41 v39))
@@ -175,7 +175,7 @@
     (pytorch-declared-dim-min ?dim ?bound)
   )
   (
-    (set (lower-bound-of ?dim) ?bound)
+    (set (lower-bound-constant-of ?dim) ?bound)
   )
   :ruleset pytorch-declared
   :name "pytorch: declared dim min applies"
@@ -185,7 +185,7 @@
     (pytorch-declared-dim-max ?dim ?bound)
   )
   (
-    (set (upper-bound-of ?dim) ?bound)
+    (set (upper-bound-constant-of ?dim) ?bound)
   )
   :ruleset pytorch-declared
   :name "pytorch: declared dim max applies"

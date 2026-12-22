@@ -6,8 +6,8 @@
 //! which interval arithmetic derives.
 //!
 //! Stated to the e-graph, a range is two relation rows applied to the
-//! bounds lattice by `set`. `lower-bound-of` merges by `max` and
-//! `upper-bound-of` by `min`, so a declaration only ever tightens: a
+//! bounds lattice by `set`. `lower-bound-constant-of` merges by `max` and
+//! `upper-bound-constant-of` by `min`, so a declaration only ever tightens: a
 //! looser one is a no-op and a tighter one narrows; a contradiction trips
 //! the preamble's crossed-bounds rule.
 
@@ -62,9 +62,9 @@ fn header() -> String {
         "(relation pytorch-declared-dim-min (IntExpr BigInt))\n\
          (relation pytorch-declared-dim-max (IntExpr BigInt))\n\
          (rule\n  (\n    (pytorch-declared-dim-min ?dim ?bound)\n  )\n  (\n    \
-         (set (lower-bound-of ?dim) ?bound)\n  )\n  :ruleset {RULESET}\n  :name \"pytorch: declared dim min applies\"\n)\n\
+         (set (lower-bound-constant-of ?dim) ?bound)\n  )\n  :ruleset {RULESET}\n  :name \"pytorch: declared dim min applies\"\n)\n\
          (rule\n  (\n    (pytorch-declared-dim-max ?dim ?bound)\n  )\n  (\n    \
-         (set (upper-bound-of ?dim) ?bound)\n  )\n  :ruleset {RULESET}\n  :name \"pytorch: declared dim max applies\"\n)\n"
+         (set (upper-bound-constant-of ?dim) ?bound)\n  )\n  :ruleset {RULESET}\n  :name \"pytorch: declared dim max applies\"\n)\n"
     )
 }
 
@@ -257,11 +257,11 @@ mod tests {
         );
         let text = format!(
             "(let d (IntVar \"s0\"))\n\
-             (set (lower-bound-of d) (bigint 3))\n\
-             (set (upper-bound-of d) (bigint 64))\n\
+             (set (lower-bound-constant-of d) (bigint 3))\n\
+             (set (upper-bound-constant-of d) (bigint 64))\n\
              {}\
-             (check (= (lower-bound-of d) (bigint 3)))\n\
-             (check (= (upper-bound-of d) (bigint 64)))\n",
+             (check (= (lower-bound-constant-of d) (bigint 3)))\n\
+             (check (= (upper-bound-constant-of d) (bigint 64)))\n",
             program.before_schedule
         );
         run(&text).unwrap_or_else(|err| panic!("{err}"));
@@ -275,11 +275,11 @@ mod tests {
         );
         let text = format!(
             "(let d (IntVar \"s0\"))\n\
-             (set (lower-bound-of d) (bigint 1))\n\
-             (set (upper-bound-of d) (bigint 4096))\n\
+             (set (lower-bound-constant-of d) (bigint 1))\n\
+             (set (upper-bound-constant-of d) (bigint 4096))\n\
              {}\
-             (check (= (lower-bound-of d) (bigint 3)))\n\
-             (check (= (upper-bound-of d) (bigint 64)))\n",
+             (check (= (lower-bound-constant-of d) (bigint 3)))\n\
+             (check (= (upper-bound-constant-of d) (bigint 64)))\n",
             program.before_schedule
         );
         run(&text).unwrap_or_else(|err| panic!("{err}"));
@@ -290,7 +290,7 @@ mod tests {
         let program = rendered(&ranges_of(&[("s0", Some(100), None)]), Placement::Beginning);
         let text = format!(
             "(let d (IntVar \"s0\"))\n\
-             (set (upper-bound-of d) (bigint 64))\n\
+             (set (upper-bound-constant-of d) (bigint 64))\n\
              {}\
              (run main_ruleset 1)\n",
             program.before_schedule
@@ -386,8 +386,8 @@ mod tests {
         let bound = bindings.bind(&translation.graph.logical).unwrap();
         let text = format!(
             "{}\n\n{}\
-             (check (= (lower-bound-of (IntVar \"s0\")) (bigint 3)))\n\
-             (check (= (upper-bound-of (IntVar \"s0\")) (bigint 64)))\n",
+             (check (= (lower-bound-constant-of (IntVar \"s0\")) (bigint 3)))\n\
+             (check (= (upper-bound-constant-of (IntVar \"s0\")) (bigint 64)))\n",
             assembled_program(),
             bound.text()
         );

@@ -5,7 +5,7 @@
 ;     its owner shape's axis-th-from-end dim, read via the extent's OWN
 ;     bounds (so the rule is already uniform for symbolic extents)
 ;   - IntAdd adds endpoints; IntMul takes the four-corner min/max (mixed signs)
-;   - lower-bound-of only rises (:merge max), upper-bound-of only falls
+;   - lower-bound-constant-of only rises (:merge max), upper-bound-constant-of only falls
 ;     (:merge min): every representative of a class contributes, and the
 ;     tightest bound wins
 ;   - bounds are facts about classes, never members of them: nothing here
@@ -48,27 +48,27 @@
 (run-schedule (saturate (run prop)) (saturate (saturate (run main_ruleset) (run prop)) (run subst-walk)) (saturate (saturate (run main_ruleset) (run backend) (run prop)) (run subst-walk)) (saturate (run fixpoint-invariants)))
 
 ; Literals are exact.
-(check (= (lower-bound-of (IntLit 64)) (bigint 64)))
-(check (= (upper-bound-of (IntLit 64)) (bigint 64)))
+(check (= (lower-bound-constant-of (IntLit 64)) (bigint 64)))
+(check (= (upper-bound-constant-of (IntLit 64)) (bigint 64)))
 
 ; Coordinates: [0, extent-1].
-(check (= (lower-bound-of outer_coord) (bigint 0)))
-(check (= (upper-bound-of outer_coord) (bigint 11)))
+(check (= (lower-bound-constant-of outer_coord) (bigint 0)))
+(check (= (upper-bound-constant-of outer_coord) (bigint 11)))
 
 ; The offset: [0, 11*64 + 3*32] = [0, 800].
-(check (= (lower-bound-of strided_offset) (bigint 0)))
-(check (= (upper-bound-of strided_offset) (bigint 800)))
-(fail (check (= (upper-bound-of strided_offset) (bigint 801))))
+(check (= (lower-bound-constant-of strided_offset) (bigint 0)))
+(check (= (upper-bound-constant-of strided_offset) (bigint 800)))
+(fail (check (= (upper-bound-constant-of strided_offset) (bigint 801))))
 
 ; Mixed signs: inner*-2 is [-6, 0]; +100 shifts to [94, 100].
-(check (= (lower-bound-of negative_stride_term) (bigint -6)))
-(check (= (upper-bound-of negative_stride_term) (bigint 0)))
-(check (= (lower-bound-of shifted_offset) (bigint 94)))
-(check (= (upper-bound-of shifted_offset) (bigint 100)))
+(check (= (lower-bound-constant-of negative_stride_term) (bigint -6)))
+(check (= (upper-bound-constant-of negative_stride_term) (bigint 0)))
+(check (= (lower-bound-constant-of shifted_offset) (bigint 94)))
+(check (= (upper-bound-constant-of shifted_offset) (bigint 100)))
 
 ; Depth: [0, 11 * 64^9]. 64^9 = 18014398509481984.
-(check (= (lower-bound-of deep_product_chain) (bigint 0)))
-(check (= (upper-bound-of deep_product_chain) (from-string "198158383604301824")))
+(check (= (lower-bound-constant-of deep_product_chain) (bigint 0)))
+(check (= (upper-bound-constant-of deep_product_chain) (from-string "198158383604301824")))
 
 ; Bounds are facts, not members: sharing the bound [800,800]-vs-[0,800]
 ; relationship with the literal 800 does not union the classes.

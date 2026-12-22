@@ -186,40 +186,14 @@ impl BoundaryLayout {
 
     /// Prove that literal strided boundary coordinates never overlap. Sorting
     /// by stride makes the sufficient nested-span test independent of axis
-    /// order, so transposed contiguous layouts are certified too. Symbolic
-    /// strides are compared under the graph's facts (a stride torch spells
-    /// `7 * max(1, u)` is the dense `7 * u` once `u >= 1` is a fact);
-    /// symbolic cases they do not decide remain unproven rather than being
-    /// guessed.
-    fn is_provably_injective(&self, dims: &[IntExpr], facts: &luminal::shape::DimFacts) -> bool {
+    /// order, so transposed contiguous layouts are certified too, and so
+    /// are literal layouts with padding. Symbolic strides are left to the
+    /// compile e-graph ([`Self::dense_axis_rows`]).
+    fn is_provably_injective(&self, dims: &[IntExpr]) -> bool {
         let Self::Strided { strides } = self else {
             return false;
         };
         if dims.iter().any(|dim| dim.to_usize() == Some(0)) {
-            return true;
-        }
-
-        // First recognize a dense permutation symbolically: starting at
-        // stride one, repeatedly consume the axis whose stride is the product
-        // of all previously consumed extents. This proves transposes and
-        // arbitrary permutes whose strides are expressions of dynamic dims.
-        let mut remaining: Vec<_> = (0..dims.len())
-            .filter(|&axis| dims[axis].to_usize() != Some(1))
-            .collect();
-        let mut dense_span = IntExpr::from(1usize);
-        while !remaining.is_empty() {
-            let Some(position) = remaining.iter().position(|&axis| {
-                strides[axis] == dense_span
-                    || strides[axis]
-                        .simplify()
-                        .egglog_equal_under(dense_span.simplify(), facts)
-            }) else {
-                break;
-            };
-            let axis = remaining.remove(position);
-            dense_span *= dims[axis];
-        }
-        if remaining.is_empty() {
             return true;
         }
 
@@ -257,6 +231,41 @@ impl BoundaryLayout {
             span = next;
         }
         true
+    }
+
+    /// The rows from which the compile e-graph proves a strided layout
+    /// dense in some order of its axes, and so injective: one
+    /// `(strided-axis tensor bit extent stride)` per axis whose extent is
+    /// not the literal 1, and the walk's start. Equality of a stride and a
+    /// span is decided there, under the binding's bounds: torch spells a
+    /// dense stride `7 * max(1, u)`, which is `7 * u` once `u >= 1`. `None`
+    /// for a layout that is not strided or has more axes than an i64 has
+    /// bits.
+    fn dense_axis_rows(&self, tensor: &str, dims: &[IntExpr]) -> Result<Option<String>, String> {
+        let Self::Strided { strides } = self else {
+            return Ok(None);
+        };
+        if dims.len() > 62 {
+            return Ok(None);
+        }
+        let mut rows = String::new();
+        let mut all_axes = 0i64;
+        for (axis, (dim, stride)) in dims.iter().zip(strides).enumerate() {
+            if dim.to_usize() == Some(1) {
+                continue;
+            }
+            all_axes |= 1 << axis;
+            rows.push_str(&format!(
+                "(strided-axis {tensor} {} {} {})\n",
+                1i64 << axis,
+                LogicalGraph::dim_term(dim)?,
+                LogicalGraph::dim_term(stride)?,
+            ));
+        }
+        rows.push_str(&format!(
+            "(dense-with-axes-remaining {tensor} {all_axes} (IntLit 1))\n"
+        ));
+        Ok(Some(rows))
     }
 }
 
@@ -819,13 +828,16 @@ impl CudaBindings {
                     &width,
                 )?);
             }
-            if bound
-                .layout
-                .is_provably_injective(graph.value_dims(bound.value), graph.facts())
-            {
+            let dims = graph.value_dims(bound.value);
+            if bound.layout.is_provably_injective(dims) {
                 prefix.push_str(&format!(
                     "(set (injectivity-of {stem}_layout_tensor) (Injective))\n"
                 ));
+            } else if let Some(rows) = bound
+                .layout
+                .dense_axis_rows(&format!("{stem}_layout_tensor"), dims)?
+            {
+                prefix.push_str(&rows);
             }
             output_tensors.push(format!("{stem}_buffer_tensor"));
             let_names.entry(bound.value).or_insert(value_name);
@@ -992,13 +1004,16 @@ mod tests {
              (IntAffineExprNil))) (bits-of (F32)))"
         );
         assert!(prefix.contains(&expected), "{prefix}");
-        assert!(
-            prefix.contains(&format!(
-                "(set (injectivity-of natout{}_layout_tensor) (Injective))",
-                out.id.index()
-            )),
-            "the symbolic dense permutation must be certified: {prefix}"
-        );
+        // The compile e-graph walks the symbolic dense permutation: axis 0
+        // (n elements, stride 1), then axis 1 (4 elements, stride n).
+        let tensor = format!("natout{}_layout_tensor", out.id.index());
+        for row in [
+            format!("(strided-axis {tensor} 1 (IntVar \"n\") (IntLit 1))"),
+            format!("(strided-axis {tensor} 2 (IntLit 4) (IntVar \"n\"))"),
+            format!("(dense-with-axes-remaining {tensor} 3 (IntLit 1))"),
+        ] {
+            assert!(prefix.contains(&row), "missing {row}: {prefix}");
+        }
     }
 
     #[test]

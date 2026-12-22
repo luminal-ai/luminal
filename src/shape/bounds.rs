@@ -146,13 +146,13 @@ impl SymbolBounds {
             use std::fmt::Write;
             writeln!(
                 text,
-                "(set (lower-bound-of (IntVar {symbol})) (bigint {}))",
+                "(set (lower-bound-constant-of (IntVar {symbol})) (bigint {}))",
                 range.min
             )
             .unwrap();
             writeln!(
                 text,
-                "(set (upper-bound-of (IntVar {symbol})) (bigint {}))",
+                "(set (upper-bound-constant-of (IntVar {symbol})) (bigint {}))",
                 range.max
             )
             .unwrap();

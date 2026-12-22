@@ -123,7 +123,7 @@ fn strided_destinations_require_unit_minor_stride_and_nonoverlapping_pitch() {
 
 #[test]
 fn symbolic_pitch_equal_to_extent_does_not_require_disjoint_bounds() {
-    let body = "(let n (IntVar \"n\"))\n(set (lower-bound-of n) (bigint 2))\n(set (upper-bound-of n) (bigint 64))\n".to_owned()
+    let body = "(let n (IntVar \"n\"))\n(set (lower-bound-constant-of n) (bigint 2))\n(set (upper-bound-constant-of n) (bigint 64))\n".to_owned()
         + &input("x", "(IntLit 3)", "n", Some(("n", "(IntLit 1)")), "F32");
     run(
         &body,
@@ -138,14 +138,14 @@ fn symbolic_pitch_equal_to_extent_does_not_require_disjoint_bounds() {
 
 #[test]
 fn singleton_freedom_requires_proof_and_appears_after_shape_specialization() {
-    let body = "(let n (IntVar \"n\"))\n(set (lower-bound-of n) (bigint 1))\n(set (upper-bound-of n) (bigint 4))\n".to_owned()
+    let body = "(let n (IntVar \"n\"))\n(set (lower-bound-constant-of n) (bigint 1))\n(set (upper-bound-constant-of n) (bigint 4))\n".to_owned()
         + &input("x", "n", "(IntLit 4)", Some(("(IntLit 4)", "(IntLit 1)")), "F32");
     run(
         &body,
         &format!(
             r#"
 (fail (check (cublaslt-element-stride-reading x_lt 1 (ElementStrideAny))))
-(set (upper-bound-of n) (bigint 1))
+(set (upper-bound-constant-of n) (bigint 1))
 {}
 (check (cublaslt-element-stride-reading x_lt 1 (ElementStrideAny)))
 (fail (check (= (IntLit 1) (IntLit 4))))

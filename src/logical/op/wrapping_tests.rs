@@ -19,8 +19,8 @@ fn inputs(dtype: &str, bounds: Option<(i64, i64)>) -> String {
     let attest = bounds
         .map(|(lo, hi)| {
             format!(
-                "(set (value-lower-bound-of a) (bigint {lo})) (set (value-upper-bound-of a) (bigint {hi}))
-                 (set (value-lower-bound-of b) (bigint {lo})) (set (value-upper-bound-of b) (bigint {hi}))"
+                "(set (value-lower-bound-constant-of a) (bigint {lo})) (set (value-upper-bound-constant-of a) (bigint {hi}))
+                 (set (value-lower-bound-constant-of b) (bigint {lo})) (set (value-upper-bound-constant-of b) (bigint {hi}))"
             )
         })
         .unwrap_or_default();
@@ -46,8 +46,8 @@ fn proven_wrapping_ops_are_their_exact_twins() {
 (check (= wsum (LogicalAdd a b)))
 (check (= wprod (LogicalMul a b)))
 (check (= wtotal (LogicalReduceSum a 0)))
-(check (= (value-lower-bound-of wsum) (bigint -200)))
-(check (= (value-upper-bound-of wprod) (bigint 10000)))
+(check (= (value-lower-bound-constant-of wsum) (bigint -200)))
+(check (= (value-upper-bound-constant-of wprod) (bigint 10000)))
 ",
         inputs("Int", Some((-100, 100)))
     ));
@@ -60,18 +60,18 @@ fn unproven_wrapping_ops_stay_wrapping_and_lie_in_their_dtype_range() {
 (fail (check (= wsum (LogicalAdd a b))))
 (fail (check (= wprod (LogicalMul a b))))
 (fail (check (= wtotal (LogicalReduceSum a 0))))
-(check (= (value-lower-bound-of wsum) (bigint -2147483648)))
-(check (= (value-upper-bound-of wsum) (bigint 2147483647)))
-(check (= (value-lower-bound-of wcumsum) (bigint -2147483648)))
-(check (= (value-upper-bound-of wcumprod) (bigint 2147483647)))
+(check (= (value-lower-bound-constant-of wsum) (bigint -2147483648)))
+(check (= (value-upper-bound-constant-of wsum) (bigint 2147483647)))
+(check (= (value-lower-bound-constant-of wcumsum) (bigint -2147483648)))
+(check (= (value-upper-bound-constant-of wcumprod) (bigint 2147483647)))
 ",
         inputs("Int", None)
     ));
     run(&format!(
         "{}{SCHEDULE}
 (fail (check (= wsum (LogicalAdd a b))))
-(check (= (value-upper-bound-of wtotal) (bigint 9223372036854775807)))
-(check (= (value-lower-bound-of wcumprod) (bigint -9223372036854775808)))
+(check (= (value-upper-bound-constant-of wtotal) (bigint 9223372036854775807)))
+(check (= (value-lower-bound-constant-of wcumprod) (bigint -9223372036854775808)))
 ",
         inputs("Int64", None)
     ));

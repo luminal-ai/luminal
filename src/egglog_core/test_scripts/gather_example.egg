@@ -67,8 +67,8 @@
 
 ; Iota authoring contract: every constructed iota demands its expression's
 ; bounds — an absent entry fails the check loudly at the fixpoint.
-(check (= ?demanded_lower (lower-bound-of (CoordVar lookup_shape 0))))
-(check (= ?demanded_upper (upper-bound-of (CoordVar lookup_shape 0))))
+(check (= ?demanded_lower (lower-bound-constant-of (CoordVar lookup_shape 0))))
+(check (= ?demanded_upper (upper-bound-constant-of (CoordVar lookup_shape 0))))
 
 ; --- dtype: the result carries the DATA's dtype ---
 (check (= (dtype-of lookup_logical) (F32)))
@@ -98,10 +98,10 @@
        (LayoutTensorCons (LayoutTensorLit lookup_logical lookup_layout) (LayoutTensorNil)))))
 
 ; Iota authoring contract for the transpose coordinates.
-(check (= ?demanded_lower (lower-bound-of (CoordVar transpose_shape 0))))
-(check (= ?demanded_upper (upper-bound-of (CoordVar transpose_shape 0))))
-(check (= ?demanded_lower2 (lower-bound-of (CoordVar transpose_shape 1))))
-(check (= ?demanded_upper2 (upper-bound-of (CoordVar transpose_shape 1))))
+(check (= ?demanded_lower (lower-bound-constant-of (CoordVar transpose_shape 0))))
+(check (= ?demanded_upper (upper-bound-constant-of (CoordVar transpose_shape 0))))
+(check (= ?demanded_lower2 (lower-bound-constant-of (CoordVar transpose_shape 1))))
+(check (= ?demanded_upper2 (upper-bound-constant-of (CoordVar transpose_shape 1))))
 
 ; --- the unification: two routes, one class ---
 (check (= transposed_gather transposed_view))

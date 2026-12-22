@@ -19,8 +19,8 @@
 (let coord_outer
   (CoordVar (ShapeLit (IntExprCons (IntLit 12) (IntExprCons (IntLit 4) (IntExprNil)))) 1))
 (let seq_len (IntVar "seq_len"))
-(set (lower-bound-of seq_len) (bigint 1))
-(set (upper-bound-of seq_len) (bigint 4096))
+(set (lower-bound-constant-of seq_len) (bigint 1))
+(set (upper-bound-constant-of seq_len) (bigint 4096))
 
 ; The concrete bridge: a composed-view-shaped offset times the bit width
 ; against its hand-expanded strided form.

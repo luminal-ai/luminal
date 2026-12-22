@@ -3,14 +3,14 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (>= ?rhs_lower (bigint 1))
   )
   (
-    (set (value-lower-bound-of ?out)
+    (set (value-lower-bound-constant-of ?out)
       (- (bigint 1) (max ?rhs_upper (- (bigint 0) ?rhs_lower))))
-    (set (value-upper-bound-of ?out)
+    (set (value-upper-bound-constant-of ?out)
       (- (max ?rhs_upper (- (bigint 0) ?rhs_lower)) (bigint 1)))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: symmetric magnitude bound, positive divisor"
@@ -18,14 +18,14 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (<= ?rhs_upper (bigint -1))
   )
   (
-    (set (value-lower-bound-of ?out)
+    (set (value-lower-bound-constant-of ?out)
       (- (bigint 1) (max ?rhs_upper (- (bigint 0) ?rhs_lower))))
-    (set (value-upper-bound-of ?out)
+    (set (value-upper-bound-constant-of ?out)
       (- (max ?rhs_upper (- (bigint 0) ?rhs_lower)) (bigint 1)))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: symmetric magnitude bound, negative divisor"
@@ -39,15 +39,15 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?lhs_lower (value-lower-bound-of ?lhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?lhs_lower (value-lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (>= ?lhs_lower (bigint 0))
     (>= ?rhs_lower (bigint 1))
   )
   (
-    (set (value-lower-bound-of ?out) (bigint 0))
-    (set (value-upper-bound-of ?out) (- ?rhs_upper (bigint 1)))
+    (set (value-lower-bound-constant-of ?out) (bigint 0))
+    (set (value-upper-bound-constant-of ?out) (- ?rhs_upper (bigint 1)))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: sign-aware bound, dividend >= 0 and divisor > 0"
 )
@@ -55,15 +55,15 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?lhs_upper (value-upper-bound-of ?lhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?lhs_upper (value-upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (<= ?lhs_upper (bigint 0))
     (>= ?rhs_lower (bigint 1))
   )
   (
-    (set (value-lower-bound-of ?out) (- (bigint 0) (- ?rhs_upper (bigint 1))))
-    (set (value-upper-bound-of ?out) (bigint 0))
+    (set (value-lower-bound-constant-of ?out) (- (bigint 0) (- ?rhs_upper (bigint 1))))
+    (set (value-upper-bound-constant-of ?out) (bigint 0))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: sign-aware bound, dividend <= 0 and divisor > 0"
 )
@@ -71,15 +71,15 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?lhs_lower (value-lower-bound-of ?lhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?lhs_lower (value-lower-bound-constant-of ?lhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (>= ?lhs_lower (bigint 0))
     (<= ?rhs_upper (bigint -1))
   )
   (
-    (set (value-lower-bound-of ?out) (bigint 0))
-    (set (value-upper-bound-of ?out) (- (- (bigint 0) ?rhs_lower) (bigint 1)))
+    (set (value-lower-bound-constant-of ?out) (bigint 0))
+    (set (value-upper-bound-constant-of ?out) (- (- (bigint 0) ?rhs_lower) (bigint 1)))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: sign-aware bound, dividend >= 0 and divisor < 0"
 )
@@ -87,15 +87,15 @@
 (rule
   (
     (= ?out (LogicalTruncRem ?lhs ?rhs))
-    (= ?lhs_upper (value-upper-bound-of ?lhs))
-    (= ?rhs_lower (value-lower-bound-of ?rhs))
-    (= ?rhs_upper (value-upper-bound-of ?rhs))
+    (= ?lhs_upper (value-upper-bound-constant-of ?lhs))
+    (= ?rhs_lower (value-lower-bound-constant-of ?rhs))
+    (= ?rhs_upper (value-upper-bound-constant-of ?rhs))
     (<= ?lhs_upper (bigint 0))
     (<= ?rhs_upper (bigint -1))
   )
   (
-    (set (value-lower-bound-of ?out) (+ ?rhs_lower (bigint 1)))
-    (set (value-upper-bound-of ?out) (bigint 0))
+    (set (value-lower-bound-constant-of ?out) (+ ?rhs_lower (bigint 1)))
+    (set (value-upper-bound-constant-of ?out) (bigint 0))
   )
   :ruleset main_ruleset :name "trunc_rem/value_bounds: sign-aware bound, dividend <= 0 and divisor < 0"
 )

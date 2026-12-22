@@ -280,7 +280,7 @@
   :ruleset backend)
 (rule
   ((element-stride-axis-walk ?layout (IntExprCons ?extent ?remaining_extents) ?stride_expressions)
-   (>= (lower-bound-of ?extent) (bigint 1)))
+   (>= (lower-bound-constant-of ?extent) (bigint 1)))
   ((cublaslt-positive-extent ?extent))
   :ruleset backend)
 (cublaslt-unit-element-stride (ElementStrideAny))
@@ -292,7 +292,7 @@
   :name "cublaslt: correlated symbolic bound")
 (rule
   ((cublaslt-greater-than-or-equal-demand ?left_expression ?right_expression)
-   (>= (lower-bound-of ?left_expression) (upper-bound-of ?right_expression)))
+   (>= (lower-bound-constant-of ?left_expression) (upper-bound-constant-of ?right_expression)))
   ((cublaslt-greater-than-or-equal ?left_expression ?right_expression))
   :ruleset backend
   :name "cublaslt: interval bound")
