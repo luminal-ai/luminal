@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use cudarc::{
     driver::{CudaContext, CudaStream, result, sys as cu},
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
+    nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts, result as nvrtc, sys as nvrtc_sys},
 };
 use luminal::{
     bufferize::{BufferId, SlotDescriptor},
@@ -22,7 +22,7 @@ use luminal::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    ffi::CString,
+    ffi::{CStr, CString},
     rc::Rc,
     sync::Arc,
 };
@@ -130,6 +130,96 @@ pub fn compile_kernel(source: &str) -> Result<String> {
     Ok(ptx)
 }
 
+/// The device's `sm_XY` number when the loaded NVRTC can emit SASS for it.
+fn nvrtc_device_sm(ctx: &CudaContext) -> Option<i32> {
+    static SUPPORTED: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    let supported = SUPPORTED.get_or_init(|| unsafe {
+        let mut n = 0;
+        if nvrtc_sys::nvrtcGetNumSupportedArchs(&mut n)
+            .result()
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut archs = vec![0; usize::try_from(n).unwrap_or(0)];
+        if nvrtc_sys::nvrtcGetSupportedArchs(archs.as_mut_ptr())
+            .result()
+            .is_err()
+        {
+            return Vec::new();
+        }
+        archs
+    });
+    let (major, minor) = ctx.compute_capability().ok()?;
+    let sm = major * 10 + minor;
+    supported.contains(&sm).then_some(sm)
+}
+
+/// Compile one kernel's CUDA source to a cubin for `sm_{sm}`. The same
+/// source and architecture are compiled once per process.
+///
+/// A cubin needs no driver JIT, so CUDA minor-version compatibility covers
+/// it and an NVRTC newer than the driver still works. PTX from such an
+/// NVRTC does not: the driver rejects it with
+/// `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`, for example NVRTC 13.4 under a
+/// driver that supports CUDA 13.3. Kernels also see the device's real
+/// `__CUDA_ARCH__` instead of NVRTC's default target.
+fn compile_kernel_cubin(source: &str, sm: i32) -> Result<Arc<Vec<u8>>> {
+    type Cache = std::sync::Mutex<HashMap<(i32, String), Arc<Vec<u8>>>>;
+    static COMPILED: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let compiled = COMPILED.get_or_init(Default::default);
+    let key = (sm, source.to_string());
+    if let Some(cubin) = compiled.lock().unwrap().get(&key) {
+        return Ok(cubin.clone());
+    }
+    let src = CString::new(source)?;
+    let prog = nvrtc::create_program(&src, None).map_err(|e| anyhow!("NVRTC: {e:?}"))?;
+    let mut options: Vec<String> = nvrtc_compile_options()
+        .include_paths
+        .iter()
+        .map(|path| format!("--include-path={path}"))
+        .collect();
+    options.push(format!("--gpu-architecture=sm_{sm}"));
+    let cubin = unsafe {
+        match nvrtc::compile_program(prog, &options) {
+            Err(e) => {
+                let log = nvrtc::get_program_log(prog)
+                    .map(|log| CStr::from_ptr(log.as_ptr()).to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Err(anyhow!("NVRTC: {e:?} {options:?}\n{log}\n{source}"))
+            }
+            Ok(()) => {
+                let mut size = 0;
+                nvrtc_sys::nvrtcGetCUBINSize(prog, &mut size)
+                    .result()
+                    .and_then(|()| {
+                        let mut cubin = vec![0u8; size];
+                        nvrtc_sys::nvrtcGetCUBIN(prog, cubin.as_mut_ptr().cast())
+                            .result()
+                            .map(|()| cubin)
+                    })
+                    .map_err(|e| anyhow!("NVRTC: {e:?}"))
+            }
+        }
+    };
+    unsafe {
+        let _ = nvrtc::destroy_program(prog);
+    }
+    let cubin = Arc::new(cubin?);
+    compiled.lock().unwrap().insert(key, cubin.clone());
+    Ok(cubin)
+}
+
+/// Compile CUDA source for `ctx`'s device the way the runtime compiles a
+/// kernel it loads from source, for host ops and other code that loads its
+/// own module: a cubin when this NVRTC targets the device, otherwise PTX.
+pub fn compile_for_device(ctx: &CudaContext, source: &str) -> Result<Ptx> {
+    Ok(match nvrtc_device_sm(ctx) {
+        Some(sm) => Ptx::from_binary(compile_kernel_cubin(source, sm)?.to_vec()),
+        None => Ptx::from_src(compile_kernel(source)?),
+    })
+}
+
 /// Cumulative counters for inspecting replay, dynamic updates, and arena reuse.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GraphStats {
@@ -160,9 +250,9 @@ struct Module {
 type ModuleCache = Rc<std::cell::RefCell<HashMap<String, Module>>>;
 
 /// The loaded function of one kernel: from the device's module cache, or
-/// loaded into it now. A kernel that is still source is compiled first, and
-/// counted in `compilations`; one that was compiled ahead is loaded as it
-/// is.
+/// loaded into it now. A kernel that is still source is compiled first, to
+/// a cubin for this device when NVRTC targets it, and counted in
+/// `compilations`; PTX that was compiled ahead is loaded as it is.
 fn load_kernel(
     cache: &mut HashMap<String, Module>,
     ctx: &Arc<CudaContext>,
@@ -173,14 +263,21 @@ fn load_kernel(
     if let Some(module) = cache.get(code.text()) {
         return Ok(module.func);
     }
-    let ptx = match code {
+    let image = match code {
         KernelCode::Source(source) => {
             *compilations += 1;
-            compile_kernel(source).with_context(|| format!("compile {label}"))?
+            match nvrtc_device_sm(ctx) {
+                Some(sm) => compile_kernel_cubin(source, sm)
+                    .with_context(|| format!("compile {label}"))?
+                    .to_vec(),
+                None => CString::new(
+                    compile_kernel(source).with_context(|| format!("compile {label}"))?,
+                )?
+                .into_bytes_with_nul(),
+            }
         }
-        KernelCode::Ptx(ptx) => ptx.clone(),
+        KernelCode::Ptx(ptx) => CString::new(ptx.as_str())?.into_bytes_with_nul(),
     };
-    let image = CString::new(ptx)?;
     let raw = unsafe { result::module::load_data(image.as_ptr().cast()) }?;
     let mut module = Module {
         raw,
@@ -1672,5 +1769,24 @@ mod tests {
             }
         }
         created.expect("a device handle created while another stream captures");
+    }
+
+    /// When NVRTC targets the device, a kernel compiled from source is SASS
+    /// for that device, so the driver never JITs PTX from a possibly newer
+    /// toolchain.
+    #[test]
+    fn source_kernels_compile_to_a_cubin_for_the_device() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let Some(sm) = nvrtc_device_sm(&ctx) else {
+            eprintln!("this NVRTC does not target device 0; PTX fallback in use");
+            return;
+        };
+        let source = r#"extern "C" __global__ void k(float* x) { x[threadIdx.x] += 1.0f; }"#;
+        let cubin = compile_kernel_cubin(source, sm).expect("compile");
+        assert_eq!(&cubin[..4], b"\x7fELF", "expected a cubin for sm_{sm}");
+        let module = ctx
+            .load_module(compile_for_device(&ctx, source).expect("compile"))
+            .expect("load cubin");
+        module.load_function("k").expect("entry point");
     }
 }
