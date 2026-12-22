@@ -867,6 +867,35 @@ pub(super) mod tests {
         assert_eq!(x.sign().id, x.id, "sign() on Bool must be the identity");
     }
 
+    /// `relu`, `clip`, `maximum_f32` and `minimum_f32` on integer tensors
+    /// build their bound as an integer constant. They used to cast an F32
+    /// constant to the tensor's dtype, which the float -> int cast ruling
+    /// refuses, so any of them panicked on an integer input.
+    #[test]
+    fn integer_relu_and_clip_bounds_build_without_float_casts() {
+        let mut cx = Graph::new();
+        let x = cx.tensor(vec![5], DType::Int);
+        let r = x.relu();
+        let c = x.clip(-2.0, 3.0);
+        let hi = x.minimum_f32(1.0);
+        let rt = luminal_reference::harness::run_reference(
+            &cx,
+            &[(x.id, vec![i32::MIN, -7, 0, 9, i32::MAX].into())],
+        );
+        assert_exact(rt.get_i32(r.id).unwrap(), &[0, 0, 0, 9, i32::MAX]);
+        assert_exact(rt.get_i32(c.id).unwrap(), &[-2, -2, 0, 3, 3]);
+        assert_exact(rt.get_i32(hi.id).unwrap(), &[i32::MIN, -7, 0, 1, 1]);
+
+        let mut cx = Graph::new();
+        let x = cx.tensor(vec![4], DType::I64);
+        let r = x.relu();
+        let rt = luminal_reference::harness::run_reference(
+            &cx,
+            &[(x.id, vec![i64::MIN, -1, 0, i64::MAX].into())],
+        );
+        assert_exact(rt.get_i64(r.id).unwrap(), &[0, 0, 0, i64::MAX]);
+    }
+
     /// A cumulative product is exact: the sign of each prefix is carried,
     /// not reconstructed.
     #[test]
