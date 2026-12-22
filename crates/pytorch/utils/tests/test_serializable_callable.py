@@ -105,10 +105,13 @@ def _run_without_compiler(tmp_path, data, calls, load):
         installed_entry_points = metadata.entry_points
 
         def entry_points(**params):
+            found = installed_entry_points(**params)
+            # Without a selection, Python 3.10 and 3.11 return the entry
+            # points grouped by name, as a dict, not one collection.
+            if isinstance(found, dict):
+                found = [entry for group in found.values() for entry in group]
             return metadata.EntryPoints(
-                entry
-                for entry in installed_entry_points(**params)
-                if entry.module.split(".")[0] not in blocked
+                entry for entry in found if entry.module.split(".")[0] not in blocked
             )
 
         metadata.entry_points = entry_points
