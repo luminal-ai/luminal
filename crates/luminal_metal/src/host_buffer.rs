@@ -12,7 +12,7 @@ pub struct HostBuffer {
 pub fn dtype_bytes(dtype: PlanDtype) -> Result<usize> {
     Ok(match dtype {
         PlanDtype::F32 => 4,
-        PlanDtype::F16 => 2,
+        PlanDtype::F16 | PlanDtype::Bf16 => 2,
         PlanDtype::Int => 4,
         PlanDtype::Int64 => 8,
         PlanDtype::Bool | PlanDtype::Bool8 => 1,
