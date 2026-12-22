@@ -600,20 +600,22 @@ mod strided {
     }
 
     /// One thread per output stays when the reduced axis is not innermost
-    /// (neighbouring threads already read neighbouring elements) or when
-    /// there is only one element to fold.
+    /// and there are enough outputs to occupy the device (neighbouring
+    /// threads already read neighbouring elements), or when there is only
+    /// one element to fold.
     #[test]
     fn other_reduces_keep_one_thread_per_output() {
         let outer = ops::reduce_sum::ReduceSumDps { axis: 1 };
         let single = ops::reduce_max::ReduceMaxDps { axis: 0 };
         for (op, input, output) in [
-            (&outer as &dyn BufferTensorIrOp, vec![6, 4], vec![4]),
+            (&outer as &dyn BufferTensorIrOp, vec![6, 5000], vec![5000]),
             (&single, vec![6, 1], vec![6]),
         ] {
             let kernel = generate_kernel(op, &[slot(input), slot(output.clone())], &[slot(output)]);
             let source = kernel.source;
             assert!(kernel.launch.is_none(), "default launch:\n{source}");
             assert!(!source.contains("lane_xor"), "no lane exchange:\n{source}");
+            assert!(!source.contains("__shared__"), "no slices:\n{source}");
             assert_contains(
                 &source,
                 &["for (unsigned long long r = 0;", "out[i] = acc;"],
@@ -621,9 +623,52 @@ mod strided {
         }
     }
 
+    /// A reduction over an axis that is not innermost, with few outputs,
+    /// splits each output's axis across slices of a 256-thread block: about
+    /// 8192 threads in all, at most 32 slices, and no more slices than the
+    /// next power of two above the extent. The launch covers
+    /// `outputs * slices` threads.
+    #[test]
+    fn strided_reduce_with_few_outputs_splits_across_slices() {
+        for (extent, outputs, slices) in [
+            (1000i64, 3i64, 32usize),
+            (5, 64, 8),
+            (300, 280, 16),
+            (2, 4096, 2),
+        ] {
+            let op = ops::reduce_sum::ReduceSumDps { axis: 1 };
+            let kernel = generate_kernel(
+                &op,
+                &[slot(vec![extent, outputs]), slot(vec![outputs])],
+                &[slot(vec![outputs])],
+            );
+            let source = &kernel.source;
+            let cols = 256 / slices;
+            assert_contains(
+                source,
+                &[
+                    &format!("__shared__ float part[{slices}][{cols}];"),
+                    &format!("const unsigned int slice = threadIdx.x / {cols};"),
+                    &format!("r < {extent}LL; r += {slices})"),
+                    &format!("for (unsigned int s = 1; s < {slices}; ++s)"),
+                    "float v = part[s][col];",
+                    "out[i] = acc;",
+                ],
+            );
+            assert!(!source.contains("lane_xor"), "no lane exchange:\n{source}");
+            let launch = kernel.launch.as_ref().expect("slices declare their launch");
+            assert_eq!(
+                launch.grid[0].to_string(),
+                format!("luminal_ceil_div({}LL, 256LL)", outputs as usize * slices)
+            );
+            assert_eq!(launch.block[0].to_string(), "256LL");
+            assert_no_traps(source);
+        }
+    }
+
     /// A 16-bit float sum accumulates in its storage type, so it keeps the
     /// index order that `precision_contract.rs` pins. A 16-bit maximum is
-    /// the same in any order and still folds across lanes.
+    /// the same in any order and still folds across lanes or slices.
     #[test]
     fn half_sums_stay_sequential_and_half_maxima_use_lanes() {
         for dtype in [PlanDtype::F16, PlanDtype::Bf16] {
@@ -647,6 +692,28 @@ mod strided {
             );
             assert!(max.launch.is_some(), "{dtype:?} max:\n{}", max.source);
             assert_contains(&max.source, &["lane_xor(acc, mask)", "r += 32)"]);
+
+            // The same holds over an axis that is not innermost: the sum
+            // keeps one thread per output and the maximum uses slices.
+            let operands = [slot_dt(vec![64, 5], dtype), slot_dt(vec![5], dtype)];
+            let sum = generate_kernel(
+                &ops::reduce_sum::ReduceSumDps { axis: 1 },
+                &operands,
+                &results,
+            );
+            assert!(sum.launch.is_none(), "{dtype:?} sum:\n{}", sum.source);
+            assert!(
+                !sum.source.contains("__shared__"),
+                "{dtype:?} sum:\n{}",
+                sum.source
+            );
+            let max = generate_kernel(
+                &ops::reduce_max::ReduceMaxDps { axis: 1 },
+                &operands,
+                &results,
+            );
+            assert!(max.launch.is_some(), "{dtype:?} max:\n{}", max.source);
+            assert_contains(&max.source, &["part[32][8];", "r += 32)"]);
         }
     }
 

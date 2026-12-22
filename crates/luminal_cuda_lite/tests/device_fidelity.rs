@@ -372,6 +372,147 @@ fn innermost_reductions_across_lane_groups() {
     }
 }
 
+/// Reductions over an axis that is not innermost, with few outputs, split
+/// each output's axis across slices of a block. The `[outer, extent, inner]`
+/// shapes cover 32 slices for three outputs (most of the block's columns
+/// out of range), idle slices (extent 5 under 8 slices), blocks whose
+/// outputs span two outer indices (`inner` 70 under 16 columns), two
+/// slices, and enough outputs (5000) for one thread each. Values and sums
+/// are exact in any order, as above.
+#[test]
+fn strided_reductions_across_slices() {
+    for (outer, extent, inner) in [
+        (1usize, 1000usize, 3usize),
+        (1, 5, 64),
+        (4, 300, 70),
+        (1, 2, 4096),
+        (1, 7, 5000),
+    ] {
+        // The index-order fold of each output, with NaN propagation for max.
+        let expected = |data: &[f32], max: bool| -> Vec<f32> {
+            let mut out = Vec::with_capacity(outer * inner);
+            for o in 0..outer {
+                for i in 0..inner {
+                    let column = (0..extent).map(|r| data[(o * extent + r) * inner + i]);
+                    out.push(if !max {
+                        column.sum()
+                    } else if column.clone().any(f32::is_nan) {
+                        f32::NAN
+                    } else {
+                        column.fold(f32::NEG_INFINITY, f32::max)
+                    });
+                }
+            }
+            out
+        };
+        let shape = format!("{outer}x{extent}x{inner}");
+        let values: Vec<f32> = (0..outer * extent * inner)
+            .map(|i| ((i * 37 % 101) as f32 - 50.) / 8.)
+            .collect();
+        let mut cx = Graph::new();
+        let a = cx.tensor(vec![outer, extent, inner], DType::F32);
+        let out = a.sum(vec![1]);
+        let (want, got) = run_both(&cx, &[(a.id, values.clone())], out.id);
+        assert_exact_both(
+            &want,
+            &got,
+            &expected(&values, false),
+            &format!("sum of {shape}"),
+        );
+
+        // Put a NaN in every third output, at varying reduced positions.
+        let mut with_nan = values;
+        for o in 0..outer {
+            for i in (0..inner).step_by(3) {
+                let r = (i * 7 + 1) % extent;
+                with_nan[(o * extent + r) * inner + i] = f32::NAN;
+            }
+        }
+        let mut cx = Graph::new();
+        let a = cx.tensor(vec![outer, extent, inner], DType::F32);
+        let out = a.max(vec![1]);
+        let (want, got) = run_both(&cx, &[(a.id, with_nan.clone())], out.id);
+        assert_exact_both_with_nan(
+            &want,
+            &got,
+            &expected(&with_nan, true),
+            &format!("max of {shape}"),
+        );
+    }
+}
+
+/// Search and run `cx` on the device with one input, and download `out`.
+fn run_device(cx: &Graph, input: NodeIndex, data: HostBuffer, out: NodeIndex) -> HostBuffer {
+    let mut rt = CudaRuntime::load(cx).expect("device load");
+    let inputs: FxHashMap<NodeIndex, HostBuffer> = [(input, data.clone())].into_iter().collect();
+    rt.search(
+        &Default::default(),
+        &Default::default(),
+        &inputs,
+        &luminal_cuda_lite::harness_search_options(),
+    )
+    .expect("device search");
+    let mut arena = support::allocate_arena(&rt).expect("allocate execution arena");
+    rt.upload(&mut arena, input, data).expect("upload input");
+    let mut staging = rt.allocate_staging().expect("dimension staging");
+    rt.execute(arena.arena(), &mut staging)
+        .expect("device execute");
+    rt.download(&arena, out).expect("download output").0
+}
+
+/// Integer sums wrap, and wrapping addition is associative, so a sum split
+/// across slices equals the index-order wrapping sum exactly.
+#[test]
+fn int_strided_sum_across_slices_wraps() {
+    let (extent, inner) = (600usize, 5usize);
+    let input: Vec<i32> = (0..extent * inner)
+        .map(|i| i32::MAX - (i as i32 * 7919) % 1000)
+        .collect();
+    let expected: Vec<i32> = (0..inner)
+        .map(|i| (0..extent).fold(0i32, |acc, r| acc.wrapping_add(input[r * inner + i])))
+        .collect();
+    let mut cx = Graph::new();
+    let a = cx.tensor(vec![extent, inner], DType::Int);
+    let out = a.sum(vec![0]);
+    let got = run_device(&cx, a.id, input.into(), out.id);
+    assert_eq!(got.as_i32().unwrap(), expected);
+}
+
+/// A 16-bit maximum also splits across slices, keeping its partial values
+/// in shared memory of its own type.
+#[test]
+fn half_strided_max_across_slices() {
+    let (extent, inner) = (300usize, 6usize);
+    // Multiples of 1/8 below 7 in magnitude: exact in F16 and BF16.
+    let mut values: Vec<f32> = (0..extent * inner)
+        .map(|i| ((i * 37 % 101) as f32 - 50.) / 8.)
+        .collect();
+    // Six outputs take 32 slices. Give output `i` a unique maximum in slice
+    // `i + 1`, so each maximum has to cross shared memory.
+    let expected: Vec<f32> = (0..inner).map(|i| 7. + i as f32 / 8.).collect();
+    for (i, &max) in expected.iter().enumerate() {
+        values[(64 + i + 1) * inner + i] = max;
+    }
+    for (dtype, plan_dtype) in [
+        (DType::F16, luminal::dtype::PlanDtype::F16),
+        (DType::Bf16, luminal::dtype::PlanDtype::Bf16),
+    ] {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| match dtype {
+                DType::F16 => half::f16::from_f32(v).to_bits().to_ne_bytes(),
+                _ => half::bf16::from_f32(v).to_bits().to_ne_bytes(),
+            })
+            .collect();
+        let mut cx = Graph::new();
+        let a = cx.tensor(vec![extent, inner], dtype);
+        let out = a.max(vec![0]).cast(DType::F32);
+        let data = HostBuffer::new(plan_dtype, bytes).unwrap();
+        let got = run_device(&cx, a.id, data, out.id);
+        assert_eq!(got.as_f32().unwrap(), expected, "{dtype:?}");
+    }
+}
+
 /// Once the running maximum meets a NaN it stays NaN.
 #[test]
 fn cummax_propagates_nan() {

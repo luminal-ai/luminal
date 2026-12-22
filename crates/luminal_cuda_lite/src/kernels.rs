@@ -781,12 +781,18 @@ pub(crate) fn elementwise(
 
 /// Generate a reduction over one axis. Axis 0 is the last input dimension.
 ///
-/// Each output is folded either by one thread looping over the reduced axis,
-/// or, when the reduced axis is the innermost one, by a group of lanes in one
-/// warp (see [`reduce_lanes`]). Each lane folds every `lanes`-th element and
-/// the lanes then combine their partial values with warp shuffles. Both forms
-/// apply the same `fold` and differ only in association order. Lanes are
-/// used only when `order` is [`FoldOrder::Any`].
+/// Each output is folded in one of three ways:
+/// - by one thread looping over the reduced axis;
+/// - when the reduced axis is the innermost one, by a group of lanes in one
+///   warp (see [`reduce_lanes`]). Each lane folds every `lanes`-th element
+///   and the lanes then combine their partial values with warp shuffles;
+/// - when the reduced axis is not innermost and there are few outputs, by
+///   `slices` threads of one block (see [`reduce_slices`]). Each slice folds
+///   every `slices`-th element and slice 0 then folds the other slices'
+///   partial values from shared memory in slice order.
+///
+/// All forms apply the same `fold` and differ only in association order.
+/// Lanes and slices are used only when `order` is [`FoldOrder::Any`].
 pub(crate) fn reduce(
     ctx: &CodegenCtx,
     axis_from_end: usize,
@@ -874,6 +880,49 @@ extern "C" __global__ void k(const {ta}* a, {to}* out, const long long* params) 
         kernel.launch = Some(KernelLaunch::linear(n * Expr::from(lanes), REDUCE_BLOCK));
         return Ok(vec![kernel]);
     }
+    let slices = match order {
+        FoldOrder::Any => reduce_slices(&inner, &n, &extent),
+        FoldOrder::Sequential => None,
+    };
+    if let Some(slices) = slices {
+        // A block holds `cols` neighbouring outputs, so each slice's threads
+        // read neighbouring elements, as one thread per output does.
+        let cols = REDUCE_BLOCK / slices;
+        // Indent the coordinates and index code inside `if (i < n)` and the loop.
+        let coords = coords.replace("    ", "        ");
+        let chain = chain.replace("    ", "            ");
+        let source = format!(
+            r#"extern "C" __global__ void k(const {ta}* a, {to}* out, const long long* params) {{
+    __shared__ {ta} part[{slices}][{cols}];
+    const unsigned long long n = {n};
+    const unsigned int col = threadIdx.x % {cols};
+    const unsigned int slice = threadIdx.x / {cols};
+    const unsigned long long i = (unsigned long long)blockIdx.x * {cols} + col;
+    {ta} acc = {init};
+    if (i < n) {{
+        unsigned long long outer = i / {inner};
+        unsigned long long inner = i % {inner};
+{coords}        for (unsigned long long r = slice; r < {extent}; r += {slices}) {{
+            long long c{axis} = (long long)r;
+{chain}            {ta} v = a[{idx}];
+            acc = {fold};
+        }}
+    }}
+    part[slice][col] = acc;
+    __syncthreads();
+    if (i < n && slice == 0) {{
+        for (unsigned int s = 1; s < {slices}; ++s) {{
+            {ta} v = part[s][col];
+            acc = {fold};
+        }}
+        out[i] = acc;
+    }}
+}}"#
+        );
+        let mut kernel = KernelSource::plain(source, n.clone());
+        kernel.launch = Some(KernelLaunch::linear(n * Expr::from(slices), REDUCE_BLOCK));
+        return Ok(vec![kernel]);
+    }
     // Indent the generated index code inside the loop.
     let chain = chain.replace("    ", "        ");
     let source = format!(
@@ -898,7 +947,8 @@ extern "C" __global__ void k(const {ta}* a, {to}* out, const long long* params) 
 /// The order in which [`reduce`] may apply its fold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoldOrder {
-    /// Any association: lanes may fold partial values and then combine them.
+    /// Any association: lanes or slices may fold partial values and then
+    /// combine them.
     Any,
     /// In index order along the reduced axis, one thread per output.
     Sequential,
@@ -914,7 +964,8 @@ const REDUCE_BLOCK: usize = 256;
 /// Then neighbouring lanes read neighbouring elements of one output's
 /// reduction, while one thread per output would make neighbouring threads
 /// read `extent` elements apart. When `inner > 1`, one thread per output
-/// already reads neighbouring elements across threads, so it is kept.
+/// already reads neighbouring elements across threads; [`reduce_slices`]
+/// covers that case when there are too few outputs to occupy the device.
 ///
 /// A known extent uses the next power of two up to a warp, so short
 /// reductions do not leave most lanes idle. A symbolic extent uses a full
@@ -928,6 +979,37 @@ fn reduce_lanes(inner: &Expr, extent: &Expr) -> Option<usize> {
         Some(extent) => Some(extent.next_power_of_two().min(32)),
         None => Some(32),
     }
+}
+
+/// About how many threads a reduction needs before one thread per output
+/// stops being latency-bound. Measured on an RTX 4070 SUPER: from about
+/// 4096 outputs up, one thread per output already reaches memory bandwidth.
+const REDUCE_TARGET_THREADS: usize = 8192;
+
+/// The number of threads that split one output's reduced axis in [`reduce`],
+/// or `None` for one thread per output.
+///
+/// Slices apply when the reduced axis is not the innermost one (`inner > 1`,
+/// which [`reduce_lanes`] leaves alone) and the output count is known. With
+/// one thread per output, `n` outputs give only `n` threads, each walking
+/// the whole extent, and a few thousand outputs cannot fill the device.
+/// Slices bring the launch up to about [`REDUCE_TARGET_THREADS`] threads:
+/// the largest power of two at most `REDUCE_TARGET_THREADS / n`, at most 32,
+/// and no more than a known extent needs.
+fn reduce_slices(inner: &Expr, n: &Expr, extent: &Expr) -> Option<usize> {
+    if inner.literal() == Some(1) {
+        return None;
+    }
+    let n = n.literal()?;
+    if n == 0 || n > REDUCE_TARGET_THREADS / 2 {
+        return None;
+    }
+    let mut slices = 1usize << (REDUCE_TARGET_THREADS / n).ilog2();
+    slices = slices.min(32);
+    if let Some(extent) = extent.literal() {
+        slices = slices.min(extent.next_power_of_two());
+    }
+    (slices > 1).then_some(slices)
 }
 
 /// Inclusive scan along one axis: one thread per (outer, inner) pair folds
