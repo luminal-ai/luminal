@@ -1,0 +1,23 @@
+; Eight Bools can spell a byte that is no legal Bool8, and a Metal kernel cannot
+; trap on one.
+(rule
+  (
+    (= ?in_layout_tensor (LayoutTensorLit ?in_logical ?in_layout))
+    (= ?out_layout_tensor (LayoutTensorLit ?out_logical ?out_layout))
+    (= ?out_layout (RightMajorContiguousElementLayoutLit ?out_rm_shape ?out_rm_bits))
+    (= ?out_logical (LogicalBoolsToBits ?in_logical ?dtype))
+    (!= ?dtype (Bool8))
+    (= (bits-of ?dtype) (BitWidthLit ?width))
+    (= (injectivity-of ?out_layout_tensor) (Injective))
+  )
+  (
+    (let ?layout_tensor_op
+      (LayoutTensorOpLit
+        (LayoutTensorCons ?in_layout_tensor (LayoutTensorNil))
+        (LayoutTensorCons ?out_layout_tensor (LayoutTensorNil))))
+    (union ?layout_tensor_op
+      (LayoutTensorOpBoolsToBitsGeneric ?in_layout_tensor ?dtype ?width ?out_layout))
+  )
+  :ruleset backend
+  :name "metal/bools_to_bits/match_functional: pack Bools into encodings"
+)

@@ -3,6 +3,9 @@
 
 pub mod add;
 pub mod all_gather;
+pub mod and;
+pub mod bits_to_bools;
+pub mod bools_to_bits;
 pub mod cast;
 pub mod ceil;
 pub mod constant;
@@ -13,6 +16,7 @@ pub mod exp;
 pub mod exp2;
 pub mod floor;
 pub mod gather;
+pub mod hypot;
 pub mod index_map_apply_materialize;
 pub mod index_map_apply_view;
 pub mod iota;
@@ -25,10 +29,14 @@ pub mod materialize_layout_copy;
 pub mod modulo;
 pub mod mul;
 pub mod mul_reduce_sum;
+pub mod not;
+pub mod or;
+pub mod polygamma;
 pub mod recip;
 pub mod reduce_max;
 pub mod reduce_sum;
 pub mod round;
+pub mod round_decimals;
 pub mod rounding_cast;
 pub mod scatter;
 pub mod select;
@@ -39,6 +47,11 @@ pub mod trunc;
 pub mod trunc_cast;
 pub mod trunc_div;
 pub mod trunc_rem;
+pub mod wrapping_add;
+pub mod wrapping_left_sequential_scan_prod;
+pub mod wrapping_left_sequential_scan_sum;
+pub mod wrapping_mul;
+pub mod wrapping_reduce_sum;
 
 use luminal::layout_ir::{LayoutIrOp, OpMatcher};
 
@@ -155,6 +168,46 @@ pub fn metal_registry() -> Vec<RegisteredOp> {
         reg(less_than::LessThanMatcher, less_than::LessThan),
         reg(cast::CastMatcher, cast::Cast),
         reg(select::SelectFunctionalMatcher, select::SelectFunctional),
+        reg(and::AndMatcher, and::And),
+        reg(or::OrMatcher, or::Or),
+        reg(not::NotMatcher, not::Not),
+        reg(
+            bits_to_bools::BitsToBoolsMatcher,
+            bits_to_bools::BitsToBools { width: 32 },
+        ),
+        reg(
+            bools_to_bits::BoolsToBitsMatcher,
+            bools_to_bits::BoolsToBits { width: 32 },
+        ),
+        reg(hypot::HypotFunctionalMatcher, hypot::HypotFunctional),
+        reg(
+            polygamma::PolygammaFunctionalMatcher,
+            polygamma::PolygammaFunctional { order: 0 },
+        ),
+        reg(
+            round_decimals::RoundDecimalsFunctionalMatcher,
+            round_decimals::RoundDecimalsFunctional { decimals: 0 },
+        ),
+        reg(
+            wrapping_add::WrappingAddFunctionalMatcher,
+            wrapping_add::WrappingAddFunctional,
+        ),
+        reg(
+            wrapping_mul::WrappingMulFunctionalMatcher,
+            wrapping_mul::WrappingMulFunctional,
+        ),
+        reg(
+            wrapping_reduce_sum::WrappingReduceSumMatcher,
+            wrapping_reduce_sum::WrappingReduceSum { axis: 0 },
+        ),
+        reg(
+            wrapping_left_sequential_scan_sum::WrappingLeftSequentialScanSumMatcher,
+            wrapping_left_sequential_scan_sum::WrappingLeftSequentialScanSum { axis: 0 },
+        ),
+        reg(
+            wrapping_left_sequential_scan_prod::WrappingLeftSequentialScanProdMatcher,
+            wrapping_left_sequential_scan_prod::WrappingLeftSequentialScanProd { axis: 0 },
+        ),
         reg(
             index_map_apply_materialize::IndexMapApplyMaterializeMatcher,
             index_map_apply_materialize::IndexMapApplyMaterialize { entries: None },
