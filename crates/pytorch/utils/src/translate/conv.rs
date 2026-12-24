@@ -1,9 +1,13 @@
 //! Convolution lowerings (port batch 4).
 
-use anyhow::Result;
+use std::ops::Range;
+
+use anyhow::{Context, Result};
+use luminal::graph::MapEntry;
 use luminal::prelude::*;
 
-use super::Translator;
+use super::pooling::expand_spatial;
+use super::{Translator, is_float};
 use crate::pt2_schema::{Argument, Node};
 
 const CONV_INPUT_ARG: usize = 0;
@@ -50,6 +54,11 @@ impl Translator<'_> {
     /// conv{N}d.default can show up as just `(input, weight)` for the no-bias, stride=1,
     /// padding=0, dilation=1, groups=1 case.
     pub(super) fn translate_conv(&mut self, node: &Node) -> Result<GraphTensor> {
+        let is_convolution = node.target.ends_with("convolution.default");
+        if is_convolution && self.get_bool_arg(node, CONVOLUTION_TRANSPOSED_ARG)? {
+            return self.translate_conv_transpose(node);
+        }
+
         let input = self.get_input_tensor(node, CONV_INPUT_ARG)?;
         let weight = self.get_input_tensor(node, CONV_WEIGHT_ARG)?;
         let bias = self.get_input_tensor(node, CONV_BIAS_ARG).ok();
@@ -57,7 +66,6 @@ impl Translator<'_> {
         let rank = input.rank();
         anyhow::ensure!(rank >= 3, "conv: input rank {rank} is invalid");
         let spatial = rank - 2;
-        let is_convolution = node.target.ends_with("convolution.default");
 
         if let Some(mode) = string_arg(node, CONV_PADDING_ARG) {
             anyhow::bail!("conv: string padding mode {mode:?} is not ported");
@@ -72,13 +80,6 @@ impl Translator<'_> {
             .get_ints_arg(node, CONV_DILATION_ARG)
             .unwrap_or_else(|_| vec![1; spatial]);
         let groups = if is_convolution {
-            let transposed = self
-                .get_bool_arg(node, CONVOLUTION_TRANSPOSED_ARG)
-                .unwrap_or(false);
-            anyhow::ensure!(
-                !transposed,
-                "conv: ConvTranspose / transposed=true is not ported"
-            );
             let output_padding = self
                 .get_ints_arg(node, CONVOLUTION_OUTPUT_PADDING_ARG)
                 .unwrap_or_else(|_| vec![0; spatial]);
@@ -222,6 +223,181 @@ impl Translator<'_> {
         }
 
         Ok(out.cast(in_dtype))
+    }
+
+    /// Translate `aten.convolution.default` with `transposed=true`.
+    ///
+    /// Each input element adds a scaled copy of the kernel to the output. The
+    /// products are computed first, then each output position sums the ones
+    /// that land on it. An ordinary convolution over a zero-filled input would
+    /// also multiply the zeros by the kernel, and an infinite weight would
+    /// then give NaN where PyTorch's result is finite.
+    fn translate_conv_transpose(&mut self, node: &Node) -> Result<GraphTensor> {
+        let input = self.get_input_tensor(node, CONV_INPUT_ARG)?;
+        let weight = self.get_input_tensor(node, CONV_WEIGHT_ARG)?;
+        let bias = self.optional_tensor_operand(&node.inputs[CONV_BIAS_ARG])?;
+
+        let rank = input.rank();
+        anyhow::ensure!(
+            rank >= 3 && weight.rank() == rank,
+            "conv_transpose: input rank {rank} and weight rank {} are invalid",
+            weight.rank()
+        );
+        anyhow::ensure!(
+            is_float(input.dtype) || input.dtype == DType::I64,
+            "conv_transpose: {:?} inputs are not supported",
+            input.dtype
+        );
+        let spatial = rank - 2;
+        let stride = expand_spatial(&self.get_ints_arg(node, CONV_STRIDE_ARG)?, spatial, 1)?;
+        let padding = expand_spatial(&self.get_ints_arg(node, CONV_PADDING_ARG)?, spatial, 0)?;
+        let dilation = expand_spatial(&self.get_ints_arg(node, CONV_DILATION_ARG)?, spatial, 1)?;
+        let output_padding = expand_spatial(
+            &self.get_ints_arg(node, CONVOLUTION_OUTPUT_PADDING_ARG)?,
+            spatial,
+            0,
+        )?;
+        anyhow::ensure!(
+            stride.iter().chain(&dilation).all(|&value| value > 0),
+            "conv_transpose: stride {stride:?} and dilation {dilation:?} must be positive"
+        );
+
+        // The weight is [C_in, C_out / groups, *kernel].
+        let x_dims = input.dims();
+        let w_dims = weight
+            .dims()
+            .iter()
+            .map(|dim| dim.to_usize())
+            .collect::<Option<Vec<_>>>()
+            .context("conv_transpose: weight dims must be concrete")?;
+        let ch_in = x_dims[1]
+            .to_usize()
+            .context("conv_transpose: input C_in must be concrete")?;
+        let groups = self.get_int_arg(node, CONVOLUTION_GROUPS_ARG)? as usize;
+        anyhow::ensure!(
+            w_dims.iter().all(|&dim| dim > 0) && w_dims[0] == ch_in && ch_in.is_multiple_of(groups),
+            "conv_transpose: invalid group configuration (C_in={ch_in}, weight={w_dims:?}, groups={groups})"
+        );
+        let group_in = ch_in / groups;
+        let group_out = w_dims[1];
+        let kernel = &w_dims[2..];
+        let in_spatial = &x_dims[2..];
+
+        let out_spatial = (0..spatial)
+            .map(|index| {
+                let size = ((in_spatial[index] - 1) * stride[index]
+                    + dilation[index] * (kernel[index] - 1)
+                    + output_padding[index]
+                    + 1
+                    - 2 * padding[index])
+                    .simplify();
+                anyhow::ensure!(
+                    size.as_num().is_none_or(|size| size > 0),
+                    "conv_transpose: output size {size} of spatial dimension {index} is not positive"
+                );
+                Ok(size)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // [G, N * in_spatial, C_in / G] @ [G, C_in / G, C_out / G * kernel]
+        let mut order = vec![1, 0];
+        order.extend(3..3 + spatial);
+        order.push(2);
+        let mut x = input.view().split_dims(1, group_in).permute(order);
+        let mut w = weight.view().split_dims(0, group_in);
+        for _ in 0..spatial {
+            x = x.merge_dims(1, 2);
+            w = w.merge_dims(2, 3);
+        }
+        let products = self.torch_matmul(x.finish(), w.finish());
+
+        // Split the products into [N, *in_spatial, G, C_out / G, *kernel]. The
+        // static axes stay innermost, which keeps symbolic sizes out of their
+        // strides.
+        let mut dims = vec![x_dims[0]];
+        dims.extend(in_spatial);
+        dims.extend([groups, group_out].map(IntExpr::from));
+        dims.extend(kernel.iter().map(|&size| IntExpr::from(size)));
+        let merged = |first: usize, axes: Range<usize>| {
+            axes.fold(coord(&dims, first), |flat, axis| {
+                MapEntry::Add(
+                    Box::new(MapEntry::Mul(Box::new(flat), dims[axis])),
+                    Box::new(coord(&dims, axis)),
+                )
+            })
+        };
+        let entries = vec![
+            coord(&dims, 1 + spatial),
+            merged(0, 1..1 + spatial),
+            merged(2 + spatial, 3 + spatial..3 + 2 * spatial),
+        ];
+        let mut out = products.record_view_map(entries, dims.clone());
+
+        // One spatial dimension at a time, last to first, so that each index
+        // expression involves a single symbolic size. Kernel element `k` reaches
+        // output `o` from input `(o + padding - k * dilation) / stride`, if that
+        // is a whole number within the input. The view clamps the input index;
+        // `reached` drops the entries that have none.
+        for index in (0..spatial).rev() {
+            let (axis, kernel_axis) = (1 + index, 3 + spatial + index);
+            let mut dims = out.dims();
+            dims[axis] = out_spatial[index];
+            let lit = |value: IntExpr| Box::new(MapEntry::Lit(value));
+            let offset = MapEntry::Add(
+                Box::new(MapEntry::Add(
+                    Box::new(coord(&dims, axis)),
+                    Box::new(MapEntry::Mul(
+                        Box::new(coord(&dims, kernel_axis)),
+                        -IntExpr::from(dilation[index]),
+                    )),
+                )),
+                lit(padding[index].into()),
+            );
+            let mut entries: Vec<_> = (0..dims.len()).map(|axis| coord(&dims, axis)).collect();
+            entries[axis] = MapEntry::Min(
+                Box::new(MapEntry::Div(
+                    Box::new(MapEntry::Max(Box::new(offset), lit(0.into()))),
+                    stride[index].into(),
+                )),
+                lit((in_spatial[index] - 1).simplify()),
+            );
+            let placed = out.record_view_map(entries, dims.clone());
+
+            let reached = self
+                .cx
+                .iota(vec![dims[axis], dims[kernel_axis]], |c| {
+                    let offset = c[0] - c[1] * dilation[index] + padding[index];
+                    offset.gte(0)
+                        * (offset % stride[index]).lt(1)
+                        * offset.lt(in_spatial[index] * stride[index])
+                })
+                .cast(DType::Bool)
+                .expand_to_shape_on_axes(
+                    dims,
+                    (0..kernel_axis)
+                        .filter(|&other| other != axis)
+                        .collect::<Vec<_>>(),
+                );
+            let zero = self.constant_like(placed, 0.0);
+            out = self.torch_sum(reached.select(placed, zero), vec![kernel_axis]);
+        }
+        let mut order = vec![0, 1 + spatial, 2 + spatial];
+        order.extend(1..1 + spatial);
+        let mut out = out.view().permute(order).merge_dims(1, 2).finish();
+
+        if let Some(bias) = bias {
+            let bias = bias.expand_lhs(vec![x_dims[0]]).expand_rhs(out_spatial);
+            out = self.torch_add(out, bias);
+        }
+        Ok(out)
+    }
+}
+
+/// The index-map entry that reads axis `axis` of a view with shape `dims`.
+fn coord(dims: &[IntExpr], axis: usize) -> MapEntry {
+    MapEntry::Coord {
+        from_end: dims.len() - 1 - axis,
+        extent: dims[axis],
     }
 }
 

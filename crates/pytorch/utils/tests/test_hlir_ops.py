@@ -3,7 +3,11 @@ from collections.abc import Callable
 import pytest
 import torch
 import torch._dynamo
-from backend_test_utils import luminal_backend
+from backend_test_utils import (
+    CompileCounter,
+    eager_or_skip_unsupported,
+    luminal_backend,
+)
 from test_models import (
     AcoshTestModel,
     AcosTestModel,
@@ -3630,6 +3634,224 @@ def test_grouped_conv2d_groups3_batch4(device: torch.device):
     original: torch.Tensor = model(x)
     output: torch.Tensor = model_compiled(x)
     assert torch.allclose(output, original, atol=1e-3)
+
+
+# (input shape, weight shape, options), the weight as (C_in, C_out / groups, *kernel).
+_CONV_TRANSPOSE_CASES = {
+    "1d": ((2, 3, 6), (3, 2, 4), {}),
+    "1d_stride_output_padding": (
+        (2, 3, 6),
+        (3, 2, 4),
+        {"stride": 3, "padding": 2, "output_padding": 1},
+    ),
+    "1d_cropped": ((1, 3, 6), (3, 2, 3), {"stride": 2, "padding": 4}),
+    "2d_stride": ((1, 3, 8, 8), (3, 4, 2, 2), {"stride": 2}),
+    "2d_kernel_smaller_than_stride": ((1, 3, 4, 5), (3, 2, 2, 1), {"stride": 3}),
+    "2d_output_padding_below_dilation": (
+        (1, 3, 4, 5),
+        (3, 2, 3, 2),
+        {"dilation": 3, "output_padding": 2},
+    ),
+    "2d_cropped": ((1, 3, 6, 7), (3, 2, 2, 3), {"stride": 2, "padding": (3, 4)}),
+    "2d_depthwise": ((2, 4, 5, 4), (4, 1, 4, 3), {"stride": 2, "groups": 4}),
+    "2d_all_options": (
+        (2, 6, 5, 6),
+        (6, 2, 3, 2),
+        {
+            "stride": (3, 2),
+            "padding": (1, 2),
+            "output_padding": (2, 1),
+            "dilation": (1, 2),
+            "groups": 3,
+        },
+    ),
+    "2d_unbatched": ((3, 5, 4), (3, 2, 3, 2), {"stride": 2, "padding": 1}),
+    "2d_empty_batch": ((0, 3, 5, 4), (3, 2, 3, 2), {"stride": 2, "padding": 1}),
+    "3d": ((1, 2, 3, 4, 2), (2, 3, 2, 3, 1), {"stride": 2}),
+    "3d_all_options": (
+        (2, 4, 3, 4, 2),
+        (4, 3, 3, 2, 2),
+        {
+            "stride": (2, 1, 3),
+            "padding": (1, 0, 2),
+            "output_padding": (1, 0, 2),
+            "dilation": (2, 1, 1),
+            "groups": 2,
+        },
+    ),
+}
+
+
+def _conv_transpose(weight: torch.Tensor) -> Callable:
+    functional = torch.nn.functional
+    return (
+        functional.conv_transpose1d,
+        functional.conv_transpose2d,
+        functional.conv_transpose3d,
+    )[weight.dim() - 3]
+
+
+@pytest.mark.parametrize("bias", (False, True), ids=("no_bias", "bias"))
+@pytest.mark.parametrize("case", sorted(_CONV_TRANSPOSE_CASES))
+def test_conv_transpose(device: torch.device, case: str, bias: bool):
+    """Kernels and channel counts are asymmetric, so a missed kernel flip or
+    channel swap changes the result."""
+    x_shape, w_shape, options = _CONV_TRANSPOSE_CASES[case]
+    x = torch.randn(x_shape, device=device)
+    weight = torch.randn(w_shape, device=device)
+    channels = w_shape[1] * options.get("groups", 1)
+    args = (x, weight, torch.randn(channels, device=device) if bias else None)
+
+    def forward(x, weight, bias):
+        return _conv_transpose(weight)(x, weight, bias, **options)
+
+    original = forward(*args)
+    output = torch.compile(forward, backend=luminal_backend, fullgraph=True)(*args)
+    assert output.shape == original.shape
+    assert torch.allclose(output, original, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_conv_transpose_half_precision(device: torch.device, dtype: torch.dtype):
+    """Half inputs compute in float32 and round once, like ordinary conv."""
+    args = tuple(
+        torch.randn(shape, device=device, dtype=dtype)
+        for shape in ((2, 4, 5, 6), (4, 3, 4, 3), (6,))
+    )
+
+    def forward(x, weight, bias):
+        return torch.nn.functional.conv_transpose2d(
+            x, weight, bias, stride=2, padding=1, groups=2
+        )
+
+    expected = forward(*(arg.float() for arg in args)).to(dtype)
+    output = torch.compile(forward, backend=luminal_backend, fullgraph=True)(*args)
+    assert output.dtype == dtype
+    assert torch.allclose(output, expected, rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+    eager_atol = 1e-1 if dtype == torch.bfloat16 else 2e-2
+    assert torch.allclose(output, forward(*args), rtol=2e-2, atol=eager_atol)
+
+
+def test_conv_transpose_int64(device: torch.device):
+    """Integer results are exact and wrap past 64 bits."""
+    x = torch.randint(-50, 50, (2, 3, 6), device=device)
+    x[0, 0, 0] = 2**62
+    weight = torch.randint(-50, 50, (3, 2, 4), device=device)
+
+    def forward(x, weight):
+        return torch.nn.functional.conv_transpose1d(x, weight, stride=2, padding=1)
+
+    original = eager_or_skip_unsupported(forward, x, weight)
+    output = torch.compile(forward, backend=luminal_backend, fullgraph=True)(x, weight)
+    assert torch.equal(output, original)
+
+
+def test_conv_transpose_nonfinite_weight(device: torch.device):
+    """An infinite weight affects only the outputs its kernel element lands on."""
+    x = torch.tensor([[[1.0, 2.0, 3.0]]], device=device)
+    weight = torch.tensor([[[1.0, float("inf"), 2.0]]], device=device)
+
+    def forward(x, weight):
+        return torch.nn.functional.conv_transpose1d(x, weight, stride=2)
+
+    output = torch.compile(forward, backend=luminal_backend, fullgraph=True)(x, weight)
+    inf = float("inf")
+    expected = torch.tensor([[[1.0, inf, 4.0, inf, 7.0, inf, 6.0]]], device=device)
+    assert torch.equal(output, expected)
+
+
+def test_conv_transpose_length_one_options(device: torch.device):
+    """``torch.convolution`` applies a one-element list to every spatial axis."""
+    x = torch.randn(1, 3, 4, 5, device=device)
+    weight = torch.randn(3, 2, 3, 2, device=device)
+
+    def forward(x, weight):
+        return torch.convolution(x, weight, None, [2], [1], [3], True, [1], 1)
+
+    original = forward(x, weight)
+    output = torch.compile(forward, backend=luminal_backend, fullgraph=True)(x, weight)
+    assert output.shape == original.shape
+    assert torch.allclose(output, original, atol=1e-4)
+
+
+# (weight shape, options, dynamic axes, input shapes). Three symbolic spatial
+# sizes take over a minute to compile, so the 3d case keeps its spatial sizes.
+_DYNAMIC_CONV_TRANSPOSE_CASES = {
+    "1d": (
+        (4, 3, 3),
+        {"stride": 2, "padding": 1, "output_padding": 1, "groups": 2},
+        (0, 2),
+        ((2, 4, 5), (3, 4, 7), (4, 4, 2)),
+    ),
+    "2d": (
+        (4, 3, 3, 4),
+        {"stride": (2, 3), "padding": 1, "output_padding": 1, "groups": 2},
+        (0, 2, 3),
+        ((2, 4, 5, 6), (3, 4, 7, 4), (4, 4, 2, 9)),
+    ),
+    "3d": (
+        (4, 3, 2, 3, 2),
+        {"stride": (1, 2, 3), "padding": (0, 1, 1), "groups": 2},
+        (0,),
+        ((2, 4, 3, 4, 2), (3, 4, 3, 4, 2)),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DYNAMIC_CONV_TRANSPOSE_CASES))
+def test_conv_transpose_dynamic_sizes(device: torch.device, case: str):
+    """One compile serves every batch and spatial size."""
+    w_shape, options, axes, x_shapes = _DYNAMIC_CONV_TRANSPOSE_CASES[case]
+    weight = torch.randn(w_shape, device=device)
+
+    def forward(x, weight):
+        return _conv_transpose(weight)(x, weight, **options)
+
+    counter = CompileCounter(luminal_backend)
+    compiled = torch.compile(forward, backend=counter, fullgraph=True, dynamic=False)
+    for x_shape in x_shapes:
+        x = torch.randn(x_shape, device=device)
+        for axis in axes:
+            torch._dynamo.mark_dynamic(x, axis, min=2, max=16)
+        original = forward(x, weight)
+        output = compiled(x, weight)
+        assert output.shape == original.shape
+        assert torch.allclose(output, original, atol=1e-4)
+    assert counter.count == 1
+
+
+def test_conv_transpose_autoencoder(device: torch.device):
+    """A strided convolution followed by two transposed ones."""
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(3, 16, 3, stride=2, padding=1),
+        torch.nn.ReLU(),
+        torch.nn.ConvTranspose2d(16, 8, 4, stride=2, padding=1, bias=False),
+        torch.nn.BatchNorm2d(8),
+        torch.nn.ReLU(),
+        torch.nn.ConvTranspose2d(8, 3, 3, stride=2, padding=1, output_padding=1),
+    )
+    model = model.eval().to(device)
+    x = torch.randn(2, 3, 16, 16, device=device)
+    original = model(x)
+    output = torch.compile(model, backend=luminal_backend, fullgraph=True)(x)
+    assert output.shape == original.shape == (2, 3, 32, 32)
+    assert torch.allclose(output, original, atol=1e-4)
+
+
+def test_conv_output_padding_requires_transposed(device: torch.device):
+    """``output_padding`` stays refused on an ordinary convolution."""
+
+    def forward(x, weight):
+        return torch.convolution(x, weight, None, [2], [0], [1], False, [1], 1)
+
+    compiled = torch.compile(forward, backend=luminal_backend, fullgraph=True)
+    with pytest.raises(
+        torch._dynamo.exc.BackendCompilerFailed,
+        match="output_padding is not supported for non-transposed convolution",
+    ):
+        compiled(
+            torch.randn(1, 1, 5, device=device), torch.randn(1, 1, 2, device=device)
+        )
 
 
 def test_mamba_conv_block(device: torch.device):
