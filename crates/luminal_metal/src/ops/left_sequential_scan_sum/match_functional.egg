@@ -7,6 +7,11 @@
     (= ?value_dtype (dtype-of ?out_logical))
     (!= ?value_dtype (Int))
     (!= ?value_dtype (Int64))
+    ; These dtypes carry no value bounds, so nothing can prove that every
+    ; partial fits. The reference checks each one while it runs.
+    (!= ?value_dtype (I8))
+    (!= ?value_dtype (U8))
+    (!= ?value_dtype (I16))
     (= (injectivity-of ?out_layout_tensor) (Injective))
   )
   (
@@ -18,5 +23,5 @@
       (LayoutTensorOpLeftSequentialScanSum ?in_layout_tensor ?axis ?out_layout))
   )
   :ruleset backend
-  :name "metal/left_sequential_scan_sum/match_functional: LeftSequentialScanSum match, dtypes other than Int/Int64"
+  :name "metal/left_sequential_scan_sum/match_functional: LeftSequentialScanSum match, dtypes other than Int/Int64/I8/U8/I16"
 )

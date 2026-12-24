@@ -4,7 +4,23 @@ use luminal::layout_ir::{
 };
 
 use crate::kernels::{CodegenCtx, KernelOp, KernelSource, metal_type, unary};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use luminal::dtype::PlanDtype;
+
+/// Integers convert to each other modulo the target's width. A kernel cannot
+/// report an element that does not fit, so any other pair with I8, U8, I16 or
+/// U64 needs a target that holds every value.
+fn has_arm(from: PlanDtype, to: PlanDtype) -> bool {
+    use PlanDtype::{Bool, Bool8, F16, F32, I8, I16, Int, Int64, U8, UInt64};
+    match (from, to) {
+        (Bool | Bool8 | Int | Int64 | UInt64 | I8 | U8 | I16, UInt64 | I8 | U8 | I16)
+        | (UInt64 | I8 | U8 | I16, Int | Int64)
+        | (I8 | U8 | I16, F32)
+        | (I8 | U8, F16) => true,
+        (UInt64 | I8 | U8 | I16, _) | (_, UInt64 | I8 | U8 | I16) => false,
+        _ => true,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cast;
@@ -81,7 +97,12 @@ impl LayoutIrOp for CastDps {}
 
 impl KernelOp for CastDps {
     fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
-        let to = metal_type(ctx.dest_dtypes[0])?;
+        let (from, to) = (ctx.operand_dtypes[0], ctx.dest_dtypes[0]);
+        ensure!(
+            has_arm(from, to),
+            "Metal cast has no {from:?} -> {to:?} arm"
+        );
+        let to = metal_type(to)?;
         unary(ctx, &format!("({to})a[i]"))
     }
 }

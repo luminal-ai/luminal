@@ -407,6 +407,10 @@ pub(crate) fn metal_type(dtype: PlanDtype) -> Result<&'static str> {
         PlanDtype::F16 => "half",
         PlanDtype::Int => "int",
         PlanDtype::Int64 => "long",
+        PlanDtype::UInt64 => "ulong",
+        PlanDtype::I8 => "char",
+        PlanDtype::U8 => "unsigned char",
+        PlanDtype::I16 => "short",
         PlanDtype::Bool | PlanDtype::Bool8 => "unsigned char",
         other => bail!("Metal has no device type for {other:?}"),
     })
@@ -432,7 +436,9 @@ pub(crate) fn max_identity(dtype: PlanDtype) -> String {
     match dtype {
         PlanDtype::Int => "(-2147483647 - 1)".to_string(),
         PlanDtype::Int64 => "(-9223372036854775807L - 1L)".to_string(),
-        PlanDtype::Bool | PlanDtype::Bool8 => "0".to_string(),
+        PlanDtype::I8 => "-128".to_string(),
+        PlanDtype::I16 => "-32768".to_string(),
+        PlanDtype::UInt64 | PlanDtype::U8 | PlanDtype::Bool | PlanDtype::Bool8 => "0".to_string(),
         _ => metal_f64_literal(f64::NEG_INFINITY),
     }
 }
@@ -450,6 +456,17 @@ pub(crate) fn max_fold(dtype: PlanDtype) -> Result<String> {
         }
         _ => "v > acc ? v : acc".to_string(),
     })
+}
+
+/// The reference computes these operations on floats only. MSL would compile the
+/// integer form of a division and store a truncated quotient.
+pub(crate) fn require_float(ctx: &CodegenCtx) -> Result<()> {
+    let dtype = ctx.operand_dtypes[0];
+    ensure!(
+        matches!(dtype, PlanDtype::F32 | PlanDtype::F16 | PlanDtype::Bf16),
+        "Metal computes this operation on floats only, not {dtype:?}"
+    );
+    Ok(())
 }
 
 pub(crate) fn numel(dims: &[Expr]) -> Expr {

@@ -4,7 +4,8 @@ use luminal::layout_ir::{
 };
 
 use crate::kernels::{CodegenCtx, KernelOp, KernelSource, metal_type, unary};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use luminal::dtype::PlanDtype;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TruncCast;
@@ -81,7 +82,12 @@ impl LayoutIrOp for TruncCastDps {}
 
 impl KernelOp for TruncCastDps {
     fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
-        let to = metal_type(ctx.dest_dtypes[0])?;
+        let to = ctx.dest_dtypes[0];
+        ensure!(
+            matches!(to, PlanDtype::Int | PlanDtype::Int64),
+            "Metal trunc_cast has no {to:?} target"
+        );
+        let to = metal_type(to)?;
         unary(ctx, &format!("({to})trunc(a[i])"))
     }
 }
