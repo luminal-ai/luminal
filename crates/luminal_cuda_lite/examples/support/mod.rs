@@ -115,17 +115,38 @@ pub mod device {
     /// EVALUATES that layout — `luminal_cuda_lite::layouts::dense_f32`,
     /// this runtime reading its own vocabulary. A dense election
     /// evaluates the identity, so this is the universal readback.
-    fn walked_dense(rt: &CudaRuntime, arena: &Allocation, out: NodeIndex) -> Result<Vec<f32>> {
+    fn walked_dense(
+        rt: &CudaRuntime,
+        arena: &Allocation,
+        out: NodeIndex,
+        dtype: DType,
+    ) -> Result<Vec<f32>> {
         let range = rt.output_arena_range(out)?;
         let binding = rt.output_layout(out)?;
-        let data = HostBuffer::new(
-            luminal::dtype::PlanDtype::F32,
-            arena.read(range.offset, range.bytes)?,
-        )?;
-        let bytes = data
-            .as_f32()
-            .with_context(|| format!("output is {}, not f32", data.type_name()))?;
-        luminal_cuda_lite::layouts::dense_f32(&bytes, &binding.layout)
+        let raw = arena.read(range.offset, range.bytes)?;
+        // The backing bytes are the output's own element width, so decode by dtype.
+        let backing: Vec<f32> = match dtype {
+            DType::F32 => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_ne_bytes(*c))
+                .collect(),
+            DType::F16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::f16::from_bits(u16::from_ne_bytes(*c)).to_f32())
+                .collect(),
+            DType::Bf16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::bf16::from_bits(u16::from_ne_bytes(*c)).to_f32())
+                .collect(),
+            other => bail!("output dtype {other:?} has no readback arm"),
+        };
+        luminal_cuda_lite::layouts::dense_f32(&backing, &binding.layout)
             .context("reading the output through its returned layout")
     }
 
@@ -245,7 +266,9 @@ pub mod device {
         println!("{name}: execute {execute_ms} ms");
 
         for (label, id) in outputs {
-            let got = walked_dense(&rt, &arena, *id).with_context(|| format!("device {label}"))?;
+            let dtype = cx.logical.value_dtype(*id);
+            let got =
+                walked_dense(&rt, &arena, *id, dtype).with_context(|| format!("device {label}"))?;
             if let Some((index, value)) = got
                 .iter()
                 .copied()
