@@ -90,8 +90,12 @@ interpret the disclosed layout. Supplied storage must satisfy the declared layou
 storage types are F32, F16, Int, Int64, and byte booleans. Other dtypes fail
 explicitly. Arithmetic obeys the core's integer proof gates.
 
-The primitive registry covers arithmetic, comparisons, casts, reductions,
-gather/scatter, iota, and materialized or folded index maps. A fused F32
+The primitive registry covers arithmetic, wrapping integer arithmetic,
+comparisons, boolean and encoding-bit operations, casts, reductions,
+gather/scatter, iota, and materialized or folded index maps. Polygamma stops at
+order 1, because matching the reference at higher orders needs F64.
+`round_decimals` refuses 38 decimals, where the smallest F32 result is
+subnormal and the GPU flushes it to zero. A fused F32
 multiply/reduce matcher avoids broadcast-product temporaries in matrix products;
 matching stays in egglog. This port uses MSL kernels, without MPS-specific
 matmul or the retired HLIR fusion passes. Pipelines are cached; command buffers
