@@ -34,7 +34,7 @@ Let's learn the same lesson in ML. If you want to know how something is achieved
 
 How simple *could* an ML library get? Surely after you made a linear algebra library you'd need to deal with datatypes, devices, backprop, and all the usual list of ML concerns, right? What if you could throw all those things away and just worry about doing the minimum to support arbitrary neural networks?
 
-It turns out, it can get extremely simple. The core of Luminal is a few thousand lines of code and only 12 operations, which allows anyone to understand the whole thing in an afternoon.
+It turns out, it can get extremely simple. In the core of Luminal, your model is just a graph of basic operations, like add, multiply, sum and gather. The core doesn't need to know what device you'll run them on.
 
 But wouldn't that make your library so limited it's useless? **No!** Not if you can use compilers to add functionality back, in a composable, isolated way.
 
@@ -43,24 +43,24 @@ Let's see what we can do.
 #### Devices
 Since devices aren't handled by the core library, what if we had a compiler take each op present in the network and swap it out with equivalent operations on other devices, like CUDA GPUs? Or TPUs? Or quantum photonic retro-encabulators?
 
-If you only have 12 ops, it's extremely straightforward. We can also have the compilers insert copy-to-device and copy-from-device ops so our data is moved correctly without us thinking about it.
+If you only have basic ops, it's pretty straightforward. A backend can start with one kernel per op, then add faster kernels that cover several ops at once. Each backend is its own crate, like `luminal_cuda_lite` for NVIDIA GPUs and `luminal_metal` for Apple GPUs, and your model code doesn't change between them.
 
 So compilers get us support for other devices.
 
 #### Datatypes
-We want more than just fp32. If you tilt your head and squint, other datatypes are the same as other devices. It's just another seperate set of ops that processes your tensors slightly differently. So we can have a compiler insert the ops that support our desired datatype, and insert conversion to and from fp32 ops.
+We want more than just fp32. This is one thing we don't leave up to the compiler, because changing the datatype changes the results. Instead it's part of your model. You choose a datatype when you create a tensor, like `cx.tensor(vec![3, 4], DType::F16)`, and convert it with `.cast(DType::F32)`.
 
-So we get datatypes back as well, through compilers.
+The compiler's job is to find kernels for the datatypes you chose. If a backend can't run one of them, you get an error instead of a silent conversion.
 
 #### Training
 Whether or not a library will support training is one of the first decisions a developer makes when starting out. So surely, if the core of luminal doesn't support training, there's no way it'll be added in externally, right?
 
-Nope! Compilers to the rescue again. With a limited op set, we can easily handle all possible cases of operations and derive the local gradients to get a full backward graph, and then connect it to the existing forward graph.
+Nope! Compilers to the rescue again. With a limited op set, a compiler can handle all possible cases of operations and derive the local gradients to get a full backward graph, and then connect it to the existing forward graph.
 
-Boom! We now have access to gradients! With a few more convenience functions, we can use those gradients to update the model's weights. Training has arrived!
+Today the way to train is through PyTorch. When you train a model with `torch.compile`, PyTorch derives the backward graph and Luminal compiles both graphs. There's also a Rust autograd crate in the repo, `luminal_training`, but it can't be used with the current graph API yet.
 
 ## In conclusion
 
-By now you should be seeing a trend. Everything we've removed from the core library we can add back in with external compilers. But now all that functionality is external to the core, hackable, and isolated. You can use the Autograd compiler with the CudaFp16 compiler (or any other device / datatype compiler) and be confident it will Just Work™.
+By now you should be seeing a trend. A lot of what we've removed from the core library we can add back in with external crates. But now all that functionality is external to the core, hackable, and isolated. You can write your model once, run it on the CPU, CUDA or Metal, and add your own kernels to a backend without touching the core.
 
-In the coming months you can expect to see advanced features like full 3D-parallel training, low-bit quantizations, and RL coming to Luminal, by way of external crates. Which means if you want to add something big, you probably can do it by writing your own compiler!
+In the coming months you can expect to see advanced features like full 3D-parallel training, low-bit quantizations, and RL coming to Luminal, by way of external crates. Which means if you want to add something big, you probably can do it by writing your own crate! The [Compilers](/docs/compilers) page shows where to start.
