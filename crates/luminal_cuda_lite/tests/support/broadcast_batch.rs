@@ -392,9 +392,11 @@ mod execution {
             let (raw, binding) = runtime.download(&arena, out.id).unwrap();
             let physical: Vec<f32> = if narrow {
                 raw.bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|bytes| {
-                        let bits = u16::from_ne_bytes(bytes.try_into().unwrap());
+                        let bits = u16::from_ne_bytes(*bytes);
                         if dtype == DType::F16 {
                             half::f16::from_bits(bits).to_f32()
                         } else {

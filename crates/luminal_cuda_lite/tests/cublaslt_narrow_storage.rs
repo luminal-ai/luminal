@@ -399,9 +399,11 @@ mod execution {
     }
     fn decode(data: &HostBuffer) -> Vec<f32> {
         data.bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|bytes| {
-                let bits = u16::from_ne_bytes(bytes.try_into().unwrap());
+                let bits = u16::from_ne_bytes(*bytes);
                 match data.dtype {
                     PlanDtype::F16 => half::f16::from_bits(bits).to_f32(),
                     PlanDtype::Bf16 => half::bf16::from_bits(bits).to_f32(),
