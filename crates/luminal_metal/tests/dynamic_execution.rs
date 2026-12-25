@@ -126,3 +126,39 @@ fn profiling_and_serving_share_dynamic_graph_execution() {
     rt.execute(arena_rt.buffer()).unwrap();
     assert_eq!(rt.read_f32(&arena_rt, out.id).unwrap(), vec![9f32; 9]);
 }
+
+/// A symbolic concat axis can be 0 at run time inside its declared range:
+/// the empty branch's clamped view computes index -1, which the materialize
+/// kernel must never read — the select takes the other operand everywhere.
+#[test]
+fn empty_axis_concat_never_reads_the_empty_parent() {
+    let mut g = Graph::new();
+    let s = IntExpr::from('s');
+    let past = g.tensor(vec![s], DType::F32);
+    let new = g.tensor(vec![IntExpr::from(1)], DType::F32);
+    let out = past.concat_along(new, 0);
+    let mut rt = MetalRuntime::load(&g).unwrap();
+    rt.search(
+        &luminal::shape::SymbolBounds::from_ranges([('s'.into(), (0, 8))]).unwrap(),
+        &[('s'.into(), 4)].into_iter().collect(),
+        &[
+            (past.id, vec![1f32, 2., 3., 4.].into()),
+            (new.id, vec![9f32].into()),
+        ]
+        .into_iter()
+        .collect(),
+        &harness_search_options(),
+    )
+    .unwrap();
+    let mut arena_rt = support::allocate_arena(&rt).expect("allocate execution arena");
+    for n in 0..=8usize {
+        rt.set_dim('s', n);
+        let past_data: Vec<f32> = (0..n).map(|i| i as f32 + 1.).collect();
+        let mut want = past_data.clone();
+        want.push(9.);
+        rt.upload(&mut arena_rt, past.id, past_data).unwrap();
+        rt.upload(&mut arena_rt, new.id, vec![9f32]).unwrap();
+        rt.execute(arena_rt.buffer()).unwrap();
+        assert_eq!(rt.read_f32(&arena_rt, out.id).unwrap(), want, "s = {n}");
+    }
+}

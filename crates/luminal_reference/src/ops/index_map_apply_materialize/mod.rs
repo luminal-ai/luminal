@@ -239,6 +239,14 @@ pub(crate) fn kernel(
         entries.len(),
         parent_dims.len()
     );
+    // An empty parent axis has no element any entry can name: pad and
+    // concat's clamped view computes `min(coord, dim - 1)` = -1 there, and
+    // the select never reads those positions, so the view's value is never
+    // observed. Define it as zero instead of indexing the empty parent.
+    if parent_dims.contains(&0) {
+        ctx.dests[0] = ctx.dests[0].zeroed_like();
+        return Ok(());
+    }
     let mut parent_strides = vec![1usize; parent_dims.len()];
     for k in (0..parent_dims.len().saturating_sub(1)).rev() {
         parent_strides[k] = parent_strides[k + 1] * parent_dims[k + 1];

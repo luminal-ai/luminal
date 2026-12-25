@@ -108,6 +108,22 @@ impl KernelOp for IndexMapApplyMaterializeDps {
         let to = metal_type(ctx.dest_dtypes[0])?;
         let n = numel(out_dims);
         let prelude = coord_prelude(out_dims);
+        // A symbolic parent extent can be 0 at run time inside its declared
+        // range; the clamped pad/concat view then computes index -1. An empty
+        // parent has no element to read — the select never takes those
+        // positions — so the view's value is defined as zero. Positive
+        // literal extents are statically non-empty and emit no guard.
+        let empty_guard = if parent_dims
+            .iter()
+            .any(|dim| dim.literal().is_none_or(|v| v == 0))
+        {
+            format!(
+                "    if ({} == 0) {{ out[i] = ({to})0; return; }}\n",
+                numel(parent_dims)
+            )
+        } else {
+            String::new()
+        };
         let mut body = String::from("    long idx;\n");
         for (k, entry) in entries.iter().enumerate() {
             let value = lower_expr(entry, out_dims.len())?;
@@ -127,7 +143,7 @@ impl KernelOp for IndexMapApplyMaterializeDps {
     const ulong n = {n};
     ulong i = gid;
     if (i >= n) return;
-{prelude}{body}    out[i] = parent[{pidx}];
+{empty_guard}{prelude}{body}    out[i] = parent[{pidx}];
 }}"#
         );
         Ok(vec![KernelSource::plain(source, n)])
@@ -214,4 +230,70 @@ fn parse_entry_list(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbolic::Expr;
+    use luminal::dtype::PlanDtype;
+    use luminal::layouts::{
+        BitWidthTerm, DecodedLayout, IntExprTerm, RightMajorContiguousElementLayout, ShapeTerm,
+    };
+
+    fn layout(dims: &[Expr]) -> DecodedLayout {
+        DecodedLayout::of(
+            RightMajorContiguousElementLayout {
+                shape: ShapeTerm(dims.iter().map(|d| d.0.clone()).collect()),
+                width: BitWidthTerm(32),
+            },
+            Some(PlanDtype::F32),
+        )
+    }
+
+    /// operand_info = [parent read, dest write]; one F32 result.
+    fn ctx(parent: Vec<Expr>, out: Vec<Expr>) -> CodegenCtx {
+        let parent_layout = layout(&parent);
+        let out_layout = layout(&out);
+        CodegenCtx {
+            operand_dims: vec![parent, out.clone()],
+            operand_dtypes: vec![PlanDtype::F32; 2],
+            dest_dims: vec![out.clone()],
+            dest_dtypes: vec![PlanDtype::F32],
+            operand_layouts: vec![parent_layout, out_layout],
+        }
+    }
+
+    fn source(parent: Vec<Expr>, out: Vec<Expr>) -> String {
+        let op = IndexMapApplyMaterializeDps {
+            entries: Some(vec![IotaExpr::Coord(0)]),
+        };
+        let launches = op
+            .codegen(&ctx(parent, out))
+            .expect("materialize codegen succeeds");
+        assert_eq!(launches.len(), 1, "materialize is a single-launch op");
+        launches.into_iter().next().unwrap().source
+    }
+
+    /// Statically non-empty parents keep the kernel they always had: no
+    /// empty-parent guard is emitted.
+    #[test]
+    fn static_parent_emits_no_empty_guard() {
+        let source = source(vec![4usize.into()], vec![4usize.into()]);
+        assert!(!source.contains("== 0) {"), "unexpected guard:\n{source}");
+        assert!(source.contains("out[i] = parent["), "{source}");
+    }
+
+    /// A symbolic extent can be 0 at run time inside its declared range, so
+    /// the kernel guards the parent read and defines the view as zero.
+    #[test]
+    fn symbolic_parent_emits_empty_guard() {
+        let dim = || Expr(IntExprTerm::Var("s".into()));
+        let source = source(vec![dim()], vec![dim()]);
+        assert!(
+            source.contains("luminal_dim_73")
+                && source.contains("== 0) { out[i] = (float)0; return; }"),
+            "missing empty-parent guard:\n{source}"
+        );
+    }
 }
