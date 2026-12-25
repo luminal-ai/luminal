@@ -64,6 +64,64 @@ fn mul_device(dtype: DType, a: HostBuffer, b: HostBuffer) -> Vec<u8> {
 }
 
 #[test]
+fn integer_max_and_cummax_run_from_the_dtype_minimum() {
+    for (dtype, plan, width, signed) in [
+        (DType::I8, PlanDtype::I8, 1, true),
+        (DType::I16, PlanDtype::I16, 2, true),
+        (DType::Int, PlanDtype::Int, 4, true),
+        (DType::I64, PlanDtype::Int64, 8, true),
+        (DType::U8, PlanDtype::U8, 1, false),
+        (DType::U16, PlanDtype::U16, 2, false),
+        (DType::U64, PlanDtype::UInt64, 8, false),
+    ] {
+        let min: i128 = if signed { -(1 << (8 * width - 1)) } else { 0 };
+        let (input, max, cummax) = if signed {
+            (
+                [-5, -3, -9, 4, -7, 2, min, min, min],
+                [-3, 4, min],
+                [-5, -3, -3, 4, 4, 4, min, min, min],
+            )
+        } else {
+            (
+                [5, 3, 9, 4, 7, 2, min, min, min],
+                [9, 7, min],
+                [5, 5, 9, 4, 7, 7, min, min, min],
+            )
+        };
+        let bytes = |values: &[i128]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes().into_iter().take(width))
+                .collect()
+        };
+
+        let mut cx = Graph::new();
+        let x = cx.tensor(vec![3, 3], dtype);
+        let reduced = x.max(vec![1]);
+        let scanned = x.cummax(vec![1]);
+        let a = host(plan, bytes(&input));
+        let data: FxHashMap<_, _> = [(x.id, a.clone())].into_iter().collect();
+        let mut rt = CudaRuntime::load(&cx).expect("load");
+        rt.search(
+            &Default::default(),
+            &Default::default(),
+            &data,
+            &harness_search_options(),
+        )
+        .expect("search integer maxima");
+        let mut arena_rt = support::allocate_arena(&rt).expect("allocate execution arena");
+        let mut staging_arena_rt = rt.allocate_staging().expect("allocate execution arena");
+        rt.upload(&mut arena_rt, x.id, a).unwrap();
+        rt.execute(arena_rt.arena(), &mut staging_arena_rt)
+            .expect("execute");
+        let got = rt.download(&arena_rt, reduced.id).expect("fetch").0.bytes;
+        assert_eq!(got, bytes(&max), "{dtype:?} max");
+        let got = rt.download(&arena_rt, scanned.id).expect("fetch").0.bytes;
+        assert_eq!(got, bytes(&cummax), "{dtype:?} cummax");
+    }
+}
+
+#[test]
 fn f16_multiply_round_trips() {
     let a = host(PlanDtype::F16, f16_bytes(&[1.5, 1.5, 1.5, 1.5]));
     let b = host(PlanDtype::F16, f16_bytes(&[2.0, 2.0, 2.0, 2.0]));
