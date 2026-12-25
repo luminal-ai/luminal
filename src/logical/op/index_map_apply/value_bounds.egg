@@ -3,16 +3,16 @@
 (rule
   (
     (= ?out (LogicalIndexMapApply ?parent ?map ?shape))
-    (= ?lower (value-lower-bound-of ?parent))
+    (= ?lower (value-lower-bound-constant-of ?parent))
   )
-  ((set (value-lower-bound-of ?out) ?lower))
+  ((set (value-lower-bound-constant-of ?out) ?lower))
   :ruleset main_ruleset :name "index_map_apply/value_bounds: LogicalIndexMapApply carries the parent lower bound"
 )
 (rule
   (
     (= ?out (LogicalIndexMapApply ?parent ?map ?shape))
-    (= ?upper (value-upper-bound-of ?parent))
+    (= ?upper (value-upper-bound-constant-of ?parent))
   )
-  ((set (value-upper-bound-of ?out) ?upper))
+  ((set (value-upper-bound-constant-of ?out) ?upper))
   :ruleset main_ruleset :name "index_map_apply/value_bounds: LogicalIndexMapApply carries the parent upper bound"
 )

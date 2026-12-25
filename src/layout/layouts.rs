@@ -79,7 +79,7 @@ pub enum IntExprTerm {
     CeilDiv(Box<IntExprTerm>, Box<IntExprTerm>),
     Min(Box<IntExprTerm>, Box<IntExprTerm>),
     Max(Box<IntExprTerm>, Box<IntExprTerm>),
-    /// The bool bridge's indicator: `IntCastFromBool(BoolLessThanInt(a, b))`.
+    /// The bool bridge's indicator: `IntCastFromBool(BoolExpressionLessThanInt(a, b))`.
     LessThanCast(Box<IntExprTerm>, Box<IntExprTerm>),
 }
 
@@ -1064,7 +1064,7 @@ fn parse_int_expr_uncached(
         let Some(bool_class) = cast.child(0) else {
             continue;
         };
-        let Some(less_than) = bool_class.nodes_named("BoolLessThanInt").next() else {
+        let Some(less_than) = bool_class.nodes_named("BoolExpressionLessThanInt").next() else {
             continue;
         };
         let Some(lhs_class) = less_than.child(0) else {

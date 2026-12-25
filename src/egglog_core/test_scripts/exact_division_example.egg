@@ -13,25 +13,25 @@
 
 ; --- material ---
 (let tile_index (IntVar "tile_index"))
-(set (lower-bound-of tile_index) (bigint 0))
-(set (upper-bound-of tile_index) (bigint 100))
+(set (lower-bound-constant-of tile_index) (bigint 0))
+(set (upper-bound-constant-of tile_index) (bigint 100))
 (let payload (IntVar "payload"))
-(set (lower-bound-of payload) (bigint 5))
-(set (upper-bound-of payload) (bigint 9))
+(set (lower-bound-constant-of payload) (bigint 5))
+(set (upper-bound-constant-of payload) (bigint 9))
 ; sign-indeterminate: bounds span zero, so NO sign-gated bridge could
 ; ever fire — exactness rescues the collapse anyway
 (let spanning_index (IntVar "spanning_index"))
-(set (lower-bound-of spanning_index) (bigint -5))
-(set (upper-bound-of spanning_index) (bigint 59))
+(set (lower-bound-constant-of spanning_index) (bigint -5))
+(set (upper-bound-constant-of spanning_index) (bigint 59))
 (let nonneg_size (IntVar "nonneg_size"))
-(set (lower-bound-of nonneg_size) (bigint 1))
-(set (upper-bound-of nonneg_size) (bigint 4096))
+(set (lower-bound-constant-of nonneg_size) (bigint 1))
+(set (upper-bound-constant-of nonneg_size) (bigint 4096))
 (let negative_step (IntVar "negative_step"))
-(set (lower-bound-of negative_step) (bigint -9))
-(set (upper-bound-of negative_step) (bigint -3))
+(set (lower-bound-constant-of negative_step) (bigint -9))
+(set (upper-bound-constant-of negative_step) (bigint -3))
 (let maybe_zero_divisor (IntVar "maybe_zero_divisor"))
-(set (lower-bound-of maybe_zero_divisor) (bigint 0))
-(set (upper-bound-of maybe_zero_divisor) (bigint 8))
+(set (lower-bound-constant-of maybe_zero_divisor) (bigint 0))
+(set (upper-bound-constant-of maybe_zero_divisor) (bigint 8))
 
 ; the tiling round trip
 (let tiled_offset (IntMul tile_index (IntLit 64)))
@@ -90,8 +90,8 @@
 (check (= self_ceiling (IntLit 1)))
 (check (= negative_self_quotient (IntLit 1)))
 (check (= self_quotient (IntLit 1)))
-(check (= (lower-bound-of self_quotient) (bigint 1)))
-(check (= (upper-bound-of self_quotient) (bigint 1)))
+(check (= (lower-bound-constant-of self_quotient) (bigint 1)))
+(check (= (upper-bound-constant-of self_quotient) (bigint 1)))
 (check (= self_remainder (IntLit 0)))
 ; the one-factor elimination consumes the fact
 (check (= scaled_by_self_ratio payload))

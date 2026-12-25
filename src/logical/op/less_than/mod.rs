@@ -98,14 +98,14 @@ mod tests {
 (let always_int (LogicalCast always (Int)))
 (let always_wide (LogicalCast always (Int64)))
 {SCHEDULE}
-(check (= (value-lower-bound-of never) (bigint 0)))
-(check (= (value-upper-bound-of never) (bigint 0)))
-(check (= (value-lower-bound-of always) (bigint 1)))
-(check (= (value-upper-bound-of always) (bigint 1)))
-(check (= (value-upper-bound-of never_int) (bigint 0)))
-(check (= (value-upper-bound-of never_wide) (bigint 0)))
-(check (= (value-lower-bound-of always_int) (bigint 1)))
-(check (= (value-lower-bound-of always_wide) (bigint 1)))
+(check (= (value-lower-bound-constant-of never) (bigint 0)))
+(check (= (value-upper-bound-constant-of never) (bigint 0)))
+(check (= (value-lower-bound-constant-of always) (bigint 1)))
+(check (= (value-upper-bound-constant-of always) (bigint 1)))
+(check (= (value-upper-bound-constant-of never_int) (bigint 0)))
+(check (= (value-upper-bound-constant-of never_wide) (bigint 0)))
+(check (= (value-lower-bound-constant-of always_int) (bigint 1)))
+(check (= (value-lower-bound-constant-of always_wide) (bigint 1)))
 "#
         ));
     }
@@ -124,12 +124,12 @@ mod tests {
 (let touching (LogicalLessThan position last))
 (let mixed_int (LogicalCast mixed (Int)))
 {SCHEDULE}
-(check (= (value-lower-bound-of mixed) (bigint 0)))
-(check (= (value-upper-bound-of mixed) (bigint 1)))
-(check (= (value-lower-bound-of touching) (bigint 0)))
-(check (= (value-upper-bound-of touching) (bigint 1)))
-(check (= (value-lower-bound-of mixed_int) (bigint 0)))
-(check (= (value-upper-bound-of mixed_int) (bigint 1)))
+(check (= (value-lower-bound-constant-of mixed) (bigint 0)))
+(check (= (value-upper-bound-constant-of mixed) (bigint 1)))
+(check (= (value-lower-bound-constant-of touching) (bigint 0)))
+(check (= (value-upper-bound-constant-of touching) (bigint 1)))
+(check (= (value-lower-bound-constant-of mixed_int) (bigint 0)))
+(check (= (value-upper-bound-constant-of mixed_int) (bigint 1)))
 "#
         ));
     }
@@ -144,14 +144,14 @@ mod tests {
 (let shape (ShapeLit (IntExprCons (IntLit 16) (IntExprNil))))
 (let a (LogicalTensorInputLit (LogicalIdLit "a") shape (F32)))
 (let b (LogicalTensorInputLit (LogicalIdLit "b") shape (F32)))
-(set (value-lower-bound-of a) (bigint 0)) (set (value-upper-bound-of a) (bigint 3))
-(set (value-lower-bound-of b) (bigint 5)) (set (value-upper-bound-of b) (bigint 9))
+(set (value-lower-bound-constant-of a) (bigint 0)) (set (value-upper-bound-constant-of a) (bigint 3))
+(set (value-lower-bound-constant-of b) (bigint 5)) (set (value-upper-bound-constant-of b) (bigint 9))
 (let less (LogicalLessThan a b))
 {SCHEDULE}
 (check (= (dtype-of less) (Bool)))
-(check (= ?operand_lower (value-lower-bound-of a)))
-(fail (check (= ?lower (value-lower-bound-of less))))
-(fail (check (= ?upper (value-upper-bound-of less))))
+(check (= ?operand_lower (value-lower-bound-constant-of a)))
+(fail (check (= ?lower (value-lower-bound-constant-of less))))
+(fail (check (= ?upper (value-upper-bound-constant-of less))))
 "#
         ));
     }

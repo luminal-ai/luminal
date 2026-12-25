@@ -446,7 +446,7 @@ impl Translator<'_> {
             );
             for axis in 0..sorted_axis {
                 anyhow::ensure!(
-                    same_dim(query.dims()[axis], sorted.dims()[axis]),
+                    same_dim(&self.cx, query.dims()[axis], sorted.dims()[axis]),
                     "batched searchsorted prefix dimensions must match"
                 );
             }
@@ -594,12 +594,12 @@ impl Translator<'_> {
         // require the source shape to match the selected slice, so equal
         // shapes and a zero start prove full coverage on every axis.
         if step == 1
-            && same_dim(start, IntExpr::from(0))
+            && same_dim(&self.cx, start, IntExpr::from(0))
             && source
                 .dims()
                 .iter()
                 .zip(destination.dims())
-                .all(|(source, destination)| same_dim(*source, destination))
+                .all(|(source, destination)| same_dim(&self.cx, *source, destination))
         {
             return Ok(source);
         }

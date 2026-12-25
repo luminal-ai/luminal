@@ -31,11 +31,11 @@
 ; symbolic dim (lower = 0: correctly UNcertifiable — an empty-instance
 ; pin may legally put it in the zero class).
 (let seq_len (IntVar "seq_len"))
-(set (lower-bound-of seq_len) (bigint 1))
-(set (upper-bound-of seq_len) (bigint 4096))
+(set (lower-bound-constant-of seq_len) (bigint 1))
+(set (upper-bound-constant-of seq_len) (bigint 4096))
 (let maybe_empty_dim (IntVar "maybe_empty_dim"))
-(set (lower-bound-of maybe_empty_dim) (bigint 0))
-(set (upper-bound-of maybe_empty_dim) (bigint 64))
+(set (lower-bound-constant-of maybe_empty_dim) (bigint 0))
+(set (upper-bound-constant-of maybe_empty_dim) (bigint 64))
 
 ; THE BUCKETING DOCTRINE, captured: full ring optimization on a dynamic
 ; dim requires its coordinates certified, and certification requires the
@@ -49,8 +49,8 @@
 ; gap, refused by BOTH certificates, because whether it is identically
 ; zero depends on a pin that has not happened.
 (let bucketed_two_plus_dim (IntVar "bucketed_two_plus_dim"))
-(set (lower-bound-of bucketed_two_plus_dim) (bigint 2))
-(set (upper-bound-of bucketed_two_plus_dim) (bigint 4000))
+(set (lower-bound-constant-of bucketed_two_plus_dim) (bigint 2))
+(set (upper-bound-constant-of bucketed_two_plus_dim) (bigint 4000))
 (let bucketed_coordinate
   (CoordVar (ShapeLit (IntExprCons bucketed_two_plus_dim (IntExprNil))) 0))
 (let gap_coordinate (CoordVar (ShapeLit (IntExprCons seq_len (IntExprNil))) 0))

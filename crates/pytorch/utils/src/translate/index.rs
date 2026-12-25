@@ -66,14 +66,14 @@ fn idx_numel(dims: &[IntExpr]) -> Option<usize> {
 const MAX_UNROLLED_SCATTER_UPDATES: usize = 4096;
 
 /// Whether `from` broadcasts to `to` right-aligned.
-fn idx_can_broadcast_to(from: &[IntExpr], to: &[IntExpr]) -> bool {
+fn idx_can_broadcast_to(cx: &Graph, from: &[IntExpr], to: &[IntExpr]) -> bool {
     if from.len() > to.len() {
         return false;
     }
     let offset = to.len() - from.len();
     from.iter()
         .enumerate()
-        .all(|(i, dim)| dim.to_usize() == Some(1) || util::same_dim(*dim, to[offset + i]))
+        .all(|(i, dim)| dim.to_usize() == Some(1) || util::same_dim(cx, *dim, to[offset + i]))
 }
 
 /// PyTorch advanced-indexing layout for `index.Tensor`/`index_put`:
@@ -154,7 +154,7 @@ impl Translator<'_> {
     /// `t` broadcast to `target`, or a refusal naming both shapes when it
     /// does not broadcast (rather than core's assertion).
     fn idx_broadcast_to(&mut self, mut t: GraphTensor, target: &[IntExpr]) -> Result<GraphTensor> {
-        if !idx_can_broadcast_to(&t.dims(), target) {
+        if !idx_can_broadcast_to(&self.cx, &t.dims(), target) {
             bail!(
                 "indexing: a tensor of shape {:?} does not broadcast to {:?}",
                 t.dims(),
@@ -173,7 +173,7 @@ impl Translator<'_> {
             if axis >= updates.rank() {
                 break;
             }
-            if util::same_dim(updates.dims()[axis], *want) {
+            if util::same_dim(&self.cx, updates.dims()[axis], *want) {
                 continue;
             }
             updates = updates.slice_along(IntExpr::from(0)..*want, axis);
@@ -207,7 +207,7 @@ impl Translator<'_> {
                 && t.dims()
                     .iter()
                     .zip(&shape)
-                    .all(|(a, b)| util::same_dim(*a, *b));
+                    .all(|(a, b)| util::same_dim(&self.cx, *a, *b));
             if !aligned {
                 tensors[axis] = Some(self.idx_broadcast_to(t, &shape)?);
             }
@@ -313,7 +313,7 @@ impl Translator<'_> {
                 .dims()
                 .iter()
                 .zip(&source.dims())
-                .all(|(a, b)| util::same_dim(*a, *b))
+                .all(|(a, b)| util::same_dim(&self.cx, *a, *b))
         {
             bail!(
                 "{}: a boolean index must match the input shape",
@@ -1232,7 +1232,7 @@ impl Translator<'_> {
                     entries.len() - 1 + mask.rank() <= data.rank()
                         && mask.dims().iter().enumerate().all(|(i, dim)| {
                             dims.get(axis + i)
-                                .is_some_and(|other| util::same_dim(*dim, *other))
+                                .is_some_and(|other| util::same_dim(&self.cx, *dim, *other))
                         }),
                     "index_put: boolean mask must match the indexed input axes"
                 );
@@ -1251,7 +1251,7 @@ impl Translator<'_> {
                 aligned.extend_from_slice(&value_dims);
                 selected[axis] = aligned[axis];
                 anyhow::ensure!(
-                    idx_can_broadcast_to(&aligned, &selected),
+                    idx_can_broadcast_to(&self.cx, &aligned, &selected),
                     "index_put: values do not broadcast to the boolean-indexed result"
                 );
                 if idx_numel(&value_dims) == Some(0) {
@@ -1467,11 +1467,11 @@ impl Translator<'_> {
         if source.rank() != data.rank() {
             bail!("{op} source rank must match self");
         }
-        if !util::same_dim(source.dims()[dim], index.dims()[0]) {
+        if !util::same_dim(&self.cx, source.dims()[dim], index.dims()[0]) {
             bail!("{op} index length must equal source size along the reduced dimension");
         }
         for axis in 0..data.rank() {
-            if axis != dim && !util::same_dim(source.dims()[axis], data.dims()[axis]) {
+            if axis != dim && !util::same_dim(&self.cx, source.dims()[axis], data.dims()[axis]) {
                 bail!("{op} source/self sizes must match outside the reduced dimension");
             }
         }

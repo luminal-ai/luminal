@@ -31,12 +31,12 @@
 
 ; Iota authoring contract: every constructed iota demands its expression's
 ; bounds — an absent entry fails the check loudly at the fixpoint.
-(check (= ?demanded_lower (lower-bound-of window_expr)))
-(check (= ?demanded_upper (upper-bound-of window_expr)))
-(check (= ?demanded_lower (lower-bound-of (IntAdd (IntLit 2) (IntLit 3)))))
-(check (= ?demanded_upper (upper-bound-of (IntAdd (IntLit 2) (IntLit 3)))))
-(check (= ?demanded_lower (lower-bound-of (IntLit 5))))
-(check (= ?demanded_upper (upper-bound-of (IntLit 5))))
+(check (= ?demanded_lower (lower-bound-constant-of window_expr)))
+(check (= ?demanded_upper (upper-bound-constant-of window_expr)))
+(check (= ?demanded_lower (lower-bound-constant-of (IntAdd (IntLit 2) (IntLit 3)))))
+(check (= ?demanded_upper (upper-bound-constant-of (IntAdd (IntLit 2) (IntLit 3)))))
+(check (= ?demanded_lower (lower-bound-constant-of (IntLit 5))))
+(check (= ?demanded_upper (upper-bound-constant-of (IntLit 5))))
 
 ; --- dtype: index data is Int, unconditionally ---
 (check (= (dtype-of linear_iota) (Int)))

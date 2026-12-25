@@ -152,7 +152,7 @@ impl Translator<'_> {
             .zip(&normalized)
         {
             ensure!(
-                util::same_dim(*actual, IntExpr::from(*expected)),
+                util::same_dim(&self.cx, *actual, IntExpr::from(*expected)),
                 "RMS normalization shape mismatch"
             );
         }

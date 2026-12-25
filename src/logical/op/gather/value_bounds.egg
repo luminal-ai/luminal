@@ -3,16 +3,16 @@
 (rule
   (
     (= ?out (LogicalGather ?data ?coords))
-    (= ?lower (value-lower-bound-of ?data))
+    (= ?lower (value-lower-bound-constant-of ?data))
   )
-  ((set (value-lower-bound-of ?out) ?lower))
+  ((set (value-lower-bound-constant-of ?out) ?lower))
   :ruleset main_ruleset :name "gather/value_bounds: LogicalGather carries the data lower bound"
 )
 (rule
   (
     (= ?out (LogicalGather ?data ?coords))
-    (= ?upper (value-upper-bound-of ?data))
+    (= ?upper (value-upper-bound-constant-of ?data))
   )
-  ((set (value-upper-bound-of ?out) ?upper))
+  ((set (value-upper-bound-constant-of ?out) ?upper))
   :ruleset main_ruleset :name "gather/value_bounds: LogicalGather carries the data upper bound"
 )

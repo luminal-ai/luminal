@@ -24,12 +24,11 @@ def _capturing_backend(captured):
     return backend
 
 
-def test_kv_cache_decode_loop(device: torch.device, monkeypatch):
+# Allow both prefill and decode compilations (the suite allows one).
+@torch._dynamo.config.patch(recompile_limit=2)
+def test_kv_cache_decode_loop(device: torch.device):
     """Full prefill -> decode loop through luminal with KV cache."""
     from transformers import LlamaConfig, LlamaForCausalLM
-
-    # Allow both prefill and decode compilations (conftest sets limit=1)
-    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 2)
 
     config = LlamaConfig(
         hidden_size=64,

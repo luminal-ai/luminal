@@ -154,8 +154,8 @@ fn dynamic_extent_crossing_one_keeps_the_authored_exact_witness() {
         &mut g,
         r#"
 (let m (IntVar "m"))
-(set (lower-bound-of m) (bigint 1))
-(set (upper-bound-of m) (bigint 8))
+(set (lower-bound-constant-of m) (bigint 1))
+(set (upper-bound-constant-of m) (bigint 8))
 "#,
     );
     run(
@@ -279,8 +279,8 @@ fn late_singleton_proof_adds_freedom_without_merging_exact_values() {
         &mut g,
         r#"
 (let extent (IntVar "late-singleton"))
-(set (lower-bound-of extent) (bigint 1))
-(set (upper-bound-of extent) (bigint 8))
+(set (lower-bound-constant-of extent) (bigint 1))
+(set (upper-bound-constant-of extent) (bigint 8))
 "#,
     );
     run(
@@ -397,8 +397,8 @@ fn symbolic_affine_unfold_map_composes_exact_element_strides() {
     run(
         &mut g,
         r#"
-(set (lower-bound-of (IntVar "n")) (bigint 2))
-(set (upper-bound-of (IntVar "n")) (bigint 10))
+(set (lower-bound-constant-of (IntVar "n")) (bigint 2))
+(set (upper-bound-constant-of (IntVar "n")) (bigint 10))
 (let windows (IntTruncDiv (IntVar "n") (IntLit 2)))
 (let unfold_shape (ShapeLit (IntExprCons (IntLit 2)
  (IntExprCons windows (IntExprCons (IntLit 2) (IntExprNil))))))
@@ -668,8 +668,8 @@ fn diagonal_composition_adds_coefficients_and_dynamic_transpose_keeps_exact() {
     run(
         &mut g,
         r#"
-(set (lower-bound-of (IntVar "m")) (bigint 1))
-(set (upper-bound-of (IntVar "m")) (bigint 8))
+(set (lower-bound-constant-of (IntVar "m")) (bigint 1))
+(set (upper-bound-constant-of (IntVar "m")) (bigint 8))
 (let dshape (ShapeLit (IntExprCons (IntLit 3) (IntExprNil))))
 (let diagonal (LogicalIndexMapApply square_logical
  (IndexMapLit (IntExprCons (CoordVar dshape 0) (IntExprCons (CoordVar dshape 0) (IntExprNil))) square_shape) dshape))
@@ -900,4 +900,99 @@ fn read_comparator_requires_naive_rules_and_returns_boolean_for_all_readings() {
         &mut g,
         &rule.replace(":ruleset backend)", ":ruleset backend :naive)"),
     );
+}
+
+/// A strided layout dense in some order of its axes is injective, whatever
+/// the order and however its strides are spelled; overlapping, broadcast,
+/// reversed and unanchored strides are not proved. The binding states one
+/// `strided-axis` row per axis and the walk's start.
+#[test]
+fn layouts_dense_in_some_axis_order_are_injective() {
+    let product = |a: &str, b: &str| format!("(IntMul {a} {b})");
+    let (seven, s, u, one) = (
+        "(IntLit 7)",
+        "(IntVar \"s\")",
+        "(IntVar \"u\")",
+        "(IntLit 1)",
+    );
+    // torch spells the stride of a dense axis after one of u elements
+    // 7 * max(1, u): 7 * u wherever u >= 1.
+    let torch_stride = product(seven, &format!("(IntMax (IntLit 1) {u})"));
+    let dims = [seven, s, u];
+    let cases: [(&str, [String; 3], i64, bool); 8] = [
+        (
+            "axes permuted",
+            [one.into(), torch_stride.clone(), seven.into()],
+            1,
+            true,
+        ),
+        (
+            "u may be 0",
+            [one.into(), torch_stride.clone(), seven.into()],
+            0,
+            false,
+        ),
+        (
+            "two axes of stride 7",
+            [one.into(), seven.into(), seven.into()],
+            1,
+            false,
+        ),
+        (
+            "two axes of stride 1",
+            [one.into(), one.into(), seven.into()],
+            1,
+            false,
+        ),
+        (
+            "a stride of 7 * s over s",
+            [one.into(), product(seven, s), seven.into()],
+            1,
+            false,
+        ),
+        (
+            "a broadcast axis",
+            [one.into(), "(IntLit 0)".into(), seven.into()],
+            1,
+            false,
+        ),
+        (
+            "a reversed axis",
+            [one.into(), "(IntLit -7)".into(), seven.into()],
+            1,
+            false,
+        ),
+        (
+            "no axis of stride 1",
+            [seven.into(), product(seven, seven), product(seven, u)],
+            1,
+            false,
+        ),
+    ];
+    for (name, strides, u_lower, injective) in cases {
+        let mut g = graph();
+        let strides: Vec<&str> = strides.iter().map(String::as_str).collect();
+        run(&mut g, &layout("dense", &dims, &strides));
+        run(
+            &mut g,
+            &format!(
+                "(set (lower-bound-constant-of {u}) (bigint {u_lower}))
+                 (set (upper-bound-constant-of {u}) (bigint 8))
+                 (set (lower-bound-constant-of {s}) (bigint 1))
+                 (set (upper-bound-constant-of {s}) (bigint 8))"
+            ),
+        );
+        for (axis, (dim, stride)) in dims.iter().zip(&strides).enumerate() {
+            run(
+                &mut g,
+                &format!("(strided-axis dense_lt {} {dim} {stride})", 1 << axis),
+            );
+        }
+        run(&mut g, "(dense-with-axes-remaining dense_lt 7 (IntLit 1))");
+        run(&mut g, SATURATE);
+        let proved = g
+            .parse_and_run_program(None, "(check (= (injectivity-of dense_lt) (Injective)))")
+            .is_ok();
+        assert_eq!(proved, injective, "{name}");
+    }
 }

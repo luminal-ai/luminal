@@ -3,13 +3,6 @@ use itertools::Itertools;
 use crate::graph::{MapEntry, Movement, movement_entries};
 use crate::prelude::*;
 
-/// Extent equality is semantic, not a property of one expression spelling.
-/// Keep the original expressions on recorded shapes; simplification is only
-/// the proof used to choose between an identity coordinate and a broadcast.
-fn equivalent_extent(left: IntExpr, right: IntExpr) -> bool {
-    left == right || left.simplify().egglog_equal(right.simplify())
-}
-
 /// ONE-APPLY view composer for macro interiors (Austin's ratified rule
 /// 2026-08-26: "one user call = one view node; macro interiors also mint
 /// ONE apply per logical construct, never per-axis loops"). A chain of
@@ -131,9 +124,8 @@ impl ViewChain {
         let old_dim = self.dims[axis];
         let outer_dim = (old_dim / new_dim_size).simplify();
         assert!(
-            (outer_dim * new_dim_size)
-                .simplify()
-                .egglog_equal(old_dim.simplify()),
+            self.tensor
+                .require_extents_equal((outer_dim * new_dim_size).simplify(), old_dim),
             "split_dims requires the old dimension ({old_dim}) to be exactly divisible by the inner dimension ({new_dim_size})"
         );
         self.step(Movement::SplitDims {
@@ -156,26 +148,29 @@ impl ViewChain {
             .dims
             .iter()
             .zip(&target)
-            .all(|(&left, &right)| equivalent_extent(left, right))
+            .all(|(&left, &right)| self.tensor.extents_agree(left, right))
         {
             return self;
         }
         let rank = target.len();
         let step_entries: Vec<MapEntry> = (0..rank)
             .map(|p| {
-                if equivalent_extent(self.dims[p], target[p]) {
+                // A size-1 axis broadcasts unless it already is the target;
+                // every other axis must equal its target.
+                if self.dims[p] == IntExpr::from(1)
+                    && !self.tensor.extents_agree(self.dims[p], target[p])
+                {
+                    MapEntry::Lit(0.into())
+                } else {
+                    assert!(
+                        self.tensor.require_extents_equal(self.dims[p], target[p]),
+                        "expand: axis {p} is {}, only size-1 axes broadcast",
+                        self.dims[p]
+                    );
                     MapEntry::Coord {
                         from_end: rank - 1 - p,
                         extent: target[p],
                     }
-                } else {
-                    assert_eq!(
-                        self.dims[p],
-                        IntExpr::from(1),
-                        "expand: axis {p} is {}, only size-1 axes broadcast",
-                        self.dims[p]
-                    );
-                    MapEntry::Lit(0.into())
                 }
             })
             .collect();
@@ -338,25 +333,26 @@ impl GraphTensor {
         if current
             .iter()
             .zip(&target)
-            .all(|(&left, &right)| equivalent_extent(left, right))
+            .all(|(&left, &right)| self.extents_agree(left, right))
         {
             return self;
         }
         let entries: Vec<crate::graph::MapEntry> = (0..rank)
             .map(|p| {
-                if equivalent_extent(current[p], target[p]) {
+                // A size-1 axis broadcasts unless it already is the target;
+                // every other axis must equal its target.
+                if current[p] == IntExpr::from(1) && !self.extents_agree(current[p], target[p]) {
+                    crate::graph::MapEntry::Lit(0.into())
+                } else {
+                    assert!(
+                        self.require_extents_equal(current[p], target[p]),
+                        "expand: axis {p} is {}, only size-1 axes broadcast",
+                        current[p]
+                    );
                     crate::graph::MapEntry::Coord {
                         from_end: rank - 1 - p,
                         extent: target[p],
                     }
-                } else {
-                    assert_eq!(
-                        current[p],
-                        IntExpr::from(1),
-                        "expand: axis {p} is {}, only size-1 axes broadcast",
-                        current[p]
-                    );
-                    crate::graph::MapEntry::Lit(0.into())
                 }
             })
             .collect();
@@ -419,9 +415,7 @@ impl GraphTensor {
         // stored, never rendered into the model).
         let outer_dim = (old_dim / new_dim_size).simplify();
         assert!(
-            (outer_dim * new_dim_size)
-                .simplify()
-                .egglog_equal(old_dim.simplify()),
+            self.require_extents_equal((outer_dim * new_dim_size).simplify(), old_dim),
             "split_dims requires the old dimension ({old_dim}) to be exactly divisible by the inner dimension ({new_dim_size})"
         );
         let current_dims = self.dims();
@@ -1175,7 +1169,7 @@ impl GraphTensor {
         assert_eq!(self.dtype, rhs.dtype, "concat dtypes must match");
         for (dim, (left, right)) in dims.iter().zip(&rhs_dims).enumerate() {
             assert!(
-                dim == axis || left.simplify().egglog_equal(right.simplify()),
+                dim == axis || self.require_extents_equal(*left, *right),
                 "non-concatenated dimensions must match"
             );
         }

@@ -1247,8 +1247,14 @@ impl Translator<'_> {
             })
             .unwrap_or("Runtime assertion failed")
             .to_string();
-        // torch asserts the condition on every call the program serves: it
-        // is also a fact the graph's dimensions are compared under.
+        // torch asserts the condition on every call the program serves.
+        self.require_on_every_call(condition, message);
+    }
+
+    /// Hold `condition`, a 1-or-0 expression over the program's symbols,
+    /// on every call: a runtime check refuses a call where it is 0, so it
+    /// is also a fact the graph's dimensions are compared under.
+    pub(super) fn require_on_every_call(&mut self, condition: IntExpr, message: String) {
         self.cx.logical.assume(condition);
         self.checks.push(RuntimeCheck { condition, message });
     }
@@ -1476,7 +1482,9 @@ impl Translator<'_> {
                 let a = self.operand(&n[0])?;
                 let b = self.operand(&n[1])?;
                 anyhow::ensure!(
-                    a.rank() == 1 && b.rank() == 1 && util::same_dim(a.dims()[0], b.dims()[0]),
+                    a.rank() == 1
+                        && b.rank() == 1
+                        && util::same_dim(&self.cx, a.dims()[0], b.dims()[0]),
                     "dot requires equal length vectors"
                 );
                 let products = self.torch_mul(a, b);

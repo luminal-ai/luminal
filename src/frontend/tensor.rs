@@ -95,16 +95,27 @@ impl GraphTensor {
     /// saturation per dim (`IntExpr::egglog_equal` — ruling
     /// 2026-08-13: `a + b` and `b + a` are the same extent, and the
     /// authoring surface must know it, not panic on spelling).
-    /// Whether the two tensors' dims are equal on every call: equal under
-    /// the expression algebra and the facts the graph states
-    /// ([`crate::shape::DimFacts`]).
-    pub(crate) fn dims_agree(&self, rhs: &GraphTensor) -> bool {
+    /// Require the two tensors' dims to be equal on every call; `false`
+    /// when the ranks differ or a pair of dims cannot be
+    /// ([`crate::logical::LogicalGraph::require_extents_equal`]).
+    pub(crate) fn require_dims_equal(&self, rhs: &GraphTensor) -> bool {
         let (a, b) = (self.dims(), rhs.dims());
-        let facts = self.graph().logical.facts();
         a.len() == b.len()
             && a.iter()
                 .zip(&b)
-                .all(|(x, y)| x == y || x.egglog_equal_under(*y, facts))
+                .all(|(x, y)| self.require_extents_equal(*x, *y))
+    }
+
+    /// Whether two extents are equal on every call, under the facts the
+    /// graph states ([`crate::logical::LogicalGraph::extents_agree`]).
+    pub(crate) fn extents_agree(&self, left: IntExpr, right: IntExpr) -> bool {
+        self.graph().logical.extents_agree(left, right)
+    }
+
+    /// Require two extents to be equal on every call
+    /// ([`crate::logical::LogicalGraph::require_extents_equal`]).
+    pub(crate) fn require_extents_equal(&self, left: IntExpr, right: IntExpr) -> bool {
+        self.graph().logical.require_extents_equal(left, right)
     }
 
     /// The tensor's rank — the public shape surface is dims()/rank()
@@ -174,5 +185,123 @@ impl Debug for GraphTensor {
             .map(|d| d.resolve_vars(&self.graph().dyn_map))
             .collect();
         writeln!(f, "Tensor with Shape: {shape:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    /// A graph whose dimensions `a` and `b` are distinct symbols that the
+    /// graph states are equal on every call, and the extents `a + 1` and
+    /// `b + 1` that only that fact makes equal.
+    fn graph_stating_a_equals_b(state_it: bool) -> (Graph, IntExpr, IntExpr) {
+        let mut cx = Graph::new();
+        let (a, b) = (IntExpr::from('a'), IntExpr::from('b'));
+        if state_it {
+            cx.logical.assume(a.gte(b) * b.gte(a));
+        }
+        (cx, a + 1, b + 1)
+    }
+
+    /// One fact gives every shape check the same answer: an elementwise op,
+    /// a matmul contraction, a concat, an expand and a split all accept
+    /// extents the graph states are equal.
+    #[test]
+    fn every_shape_check_accepts_extents_a_fact_makes_equal() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(true);
+        let x = cx.tensor(vec![a1], DType::F32);
+        let y = cx.tensor(vec![b1], DType::F32);
+        assert_eq!((x + y).dims(), vec![a1]);
+
+        let lhs = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let rhs = cx.tensor(vec![b1, IntExpr::from(3)], DType::F32);
+        assert_eq!(lhs.matmul(rhs).dims(), vec![IntExpr::from(2), 3.into()]);
+
+        let top = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let bottom = cx.tensor(vec![IntExpr::from(3), b1], DType::F32);
+        let joined = top.concat_along(bottom, 0);
+        assert_eq!(joined.dims()[1], a1);
+
+        let source = cx.tensor(vec![a1], DType::F32);
+        assert_eq!(
+            source.expand(vec![b1]).id,
+            source.id,
+            "an equal axis is no broadcast"
+        );
+
+        // `c` is stated to be `4b`, so it splits into rows of 4.
+        let c = IntExpr::from('c');
+        cx.logical
+            .assume(c.gte(IntExpr::from('b') * 4) * (IntExpr::from('b') * 4).gte(c));
+        let split = cx.tensor(vec![c], DType::F32).split_dims(0, 4);
+        assert_eq!(split.rank(), 2);
+    }
+
+    /// Whether recording stated that `left` and `right` must be equal: the
+    /// condition the compile e-graph proves at saturation, under the
+    /// binding's bounds, or refuses the program for.
+    fn states_extents_equal(cx: &Graph, left: IntExpr, right: IntExpr) -> bool {
+        cx.logical
+            .contracts()
+            .contains(&crate::logical_ir::Contract::ExtentsEqual { left, right })
+    }
+
+    /// An extent pair that no fact makes equal is not refused while
+    /// recording: the shape check states it, and saturation decides it.
+    #[test]
+    fn shape_checks_state_extents_no_fact_makes_equal() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let x = cx.tensor(vec![a1], DType::F32);
+        let y = cx.tensor(vec![b1], DType::F32);
+        let _ = x + y;
+        assert!(states_extents_equal(&cx, a1, b1), "elementwise");
+
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let lhs = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let rhs = cx.tensor(vec![b1, IntExpr::from(3)], DType::F32);
+        let _ = lhs.matmul(rhs);
+        assert!(states_extents_equal(&cx, a1, b1), "matmul");
+
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let top = cx.tensor(vec![IntExpr::from(2), a1], DType::F32);
+        let bottom = cx.tensor(vec![IntExpr::from(3), b1], DType::F32);
+        let _ = top.concat_along(bottom, 0);
+        assert!(states_extents_equal(&cx, a1, b1), "concat");
+
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(false);
+        let _ = cx.tensor(vec![a1], DType::F32).expand(vec![b1]);
+        assert!(states_extents_equal(&cx, a1, b1), "expand");
+
+        let mut cx = Graph::new();
+        let c = IntExpr::from('c');
+        let _ = cx.tensor(vec![c], DType::F32).split_dims(0, 4);
+        assert!(
+            cx.logical.contracts().iter().any(|contract| matches!(
+                contract,
+                crate::logical_ir::Contract::ExtentsEqual { right, .. } if *right == c
+            )),
+            "split"
+        );
+    }
+
+    /// Extents a fact makes equal state no condition.
+    #[test]
+    fn extents_a_fact_makes_equal_state_no_condition() {
+        let (mut cx, a1, b1) = graph_stating_a_equals_b(true);
+        let x = cx.tensor(vec![a1], DType::F32);
+        let y = cx.tensor(vec![b1], DType::F32);
+        let _ = x + y;
+        assert!(cx.logical.contracts().is_empty());
+    }
+
+    /// Two different literal extents are refused while recording.
+    #[test]
+    #[should_panic(expected = "matmul contract dim mismatch")]
+    fn matmul_refuses_two_different_literal_extents() {
+        let mut cx = Graph::new();
+        let lhs = cx.tensor(vec![2, 3], DType::F32);
+        let rhs = cx.tensor(vec![4, 5], DType::F32);
+        let _ = lhs.matmul(rhs);
     }
 }

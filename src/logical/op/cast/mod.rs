@@ -154,14 +154,14 @@ mod tests {
 (let trip (LogicalCast (LogicalCast sum (Int64)) (Int)))
 {SCHEDULE}
 (fail (check (= trip sum)))
-(check (= (value-upper-bound-of sum) (bigint 4294967294)))
+(check (= (value-upper-bound-constant-of sum) (bigint 4294967294)))
 "#
         ));
         // The same add with operands proven small.
         run(&format!(
             r#"{inputs}
-(set (value-lower-bound-of a) (bigint -100)) (set (value-upper-bound-of a) (bigint 100))
-(set (value-lower-bound-of b) (bigint -100)) (set (value-upper-bound-of b) (bigint 100))
+(set (value-lower-bound-constant-of a) (bigint -100)) (set (value-upper-bound-constant-of a) (bigint 100))
+(set (value-lower-bound-constant-of b) (bigint -100)) (set (value-upper-bound-constant-of b) (bigint 100))
 (let sum (LogicalAdd a b))
 (let trip (LogicalCast (LogicalCast sum (Int64)) (Int)))
 {SCHEDULE}
