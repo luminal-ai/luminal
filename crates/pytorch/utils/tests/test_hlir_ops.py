@@ -3667,6 +3667,11 @@ _CONV_TRANSPOSE_CASES = {
     ),
     "2d_unbatched": ((3, 5, 4), (3, 2, 3, 2), {"stride": 2, "padding": 1}),
     "2d_empty_batch": ((0, 3, 5, 4), (3, 2, 3, 2), {"stride": 2, "padding": 1}),
+    "2d_empty_batch_and_height": (
+        (0, 3, 0, 4),
+        (3, 2, 3, 2),
+        {"stride": 2, "output_padding": 1},
+    ),
     "3d": ((1, 2, 3, 4, 2), (2, 3, 2, 3, 1), {"stride": 2}),
     "3d_all_options": (
         (2, 4, 3, 4, 2),

@@ -299,6 +299,14 @@ impl Translator<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // With an empty batch, PyTorch also accepts empty spatial dimensions,
+        // which the views below cannot index.
+        if x_dims[0].to_usize() == Some(0) {
+            let mut dims = vec![x_dims[0], IntExpr::from(groups * group_out)];
+            dims.extend(out_spatial);
+            return Ok(self.typed_scalar(0.0, input.dtype).expand_rhs(dims));
+        }
+
         // [G, N * in_spatial, C_in / G] @ [G, C_in / G, C_out / G * kernel]
         let mut order = vec![1, 0];
         order.extend(3..3 + spatial);
