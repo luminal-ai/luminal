@@ -397,14 +397,18 @@ mod execution {
         match buffer.dtype {
             PlanDtype::F32 => buffer
                 .bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_ne_bytes(x.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| f32::from_ne_bytes(*x))
                 .collect(),
             dtype => buffer
                 .bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|x| {
-                    let bits = u16::from_ne_bytes(x.try_into().unwrap());
+                    let bits = u16::from_ne_bytes(*x);
                     match dtype {
                         PlanDtype::F16 => half::f16::from_bits(bits).to_f32(),
                         PlanDtype::Bf16 => half::bf16::from_bits(bits).to_f32(),

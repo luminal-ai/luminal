@@ -161,13 +161,17 @@ fn execute_call(stream: &Arc<CudaStream>, call: &LtCall, alias: bool) {
     };
     let actual: Vec<f32> = match call.d_dtype {
         PlanDtype::F32 => bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
             .collect(),
         dtype => bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| {
-                let bits = u16::from_ne_bytes(b.try_into().unwrap());
+                let bits = u16::from_ne_bytes(*b);
                 match dtype {
                     PlanDtype::F16 => half::f16::from_bits(bits).to_f32(),
                     PlanDtype::Bf16 => half::bf16::from_bits(bits).to_f32(),
@@ -545,7 +549,12 @@ fn widened_bf16_storage_product_is_elected_and_executes_through_cublaslt() {
     let result = runtime.download(&arena, out.id).unwrap().0;
     let expected = half::bf16::from_f32(8.0).to_bits();
     assert_eq!(result.dtype, PlanDtype::Bf16);
-    assert!(result.bytes.chunks_exact(2).all(|chunk| {
-        u16::from_ne_bytes(chunk.try_into().expect("two-byte BF16 element")) == expected
-    }));
+    assert!(
+        result
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|chunk| u16::from_ne_bytes(*chunk) == expected)
+    );
 }

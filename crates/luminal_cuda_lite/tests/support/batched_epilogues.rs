@@ -42,14 +42,18 @@ fn raw(dtype: PlanDtype, values: &[f32]) -> Vec<u8> {
 fn decode(dtype: PlanDtype, bytes: &[u8]) -> Vec<f32> {
     if dtype == PlanDtype::F32 {
         bytes
-            .chunks_exact(4)
-            .map(|x| f32::from_ne_bytes(x.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|x| f32::from_ne_bytes(*x))
             .collect()
     } else {
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|x| {
-                let bits = u16::from_ne_bytes(x.try_into().unwrap());
+                let bits = u16::from_ne_bytes(*x);
                 if dtype == PlanDtype::F16 {
                     half::f16::from_bits(bits).to_f32()
                 } else {

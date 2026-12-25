@@ -627,27 +627,31 @@ mod execution {
         match buffer.dtype {
             PlanDtype::F32 => buffer
                 .bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_ne_bytes(x.try_into().unwrap()) as f64)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| f32::from_ne_bytes(*x) as f64)
                 .collect(),
             PlanDtype::F64 => buffer
                 .bytes
-                .chunks_exact(8)
-                .map(|x| f64::from_ne_bytes(x.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|x| f64::from_ne_bytes(*x))
                 .collect(),
             PlanDtype::F16 => buffer
                 .bytes
-                .chunks_exact(2)
-                .map(|x| {
-                    half::f16::from_bits(u16::from_ne_bytes(x.try_into().unwrap())).to_f32() as f64
-                })
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| half::f16::from_bits(u16::from_ne_bytes(*x)).to_f32() as f64)
                 .collect(),
             PlanDtype::Bf16 => buffer
                 .bytes
-                .chunks_exact(2)
-                .map(|x| {
-                    half::bf16::from_bits(u16::from_ne_bytes(x.try_into().unwrap())).to_f32() as f64
-                })
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| half::bf16::from_bits(u16::from_ne_bytes(*x)).to_f32() as f64)
                 .collect(),
             _ => unreachable!(),
         }

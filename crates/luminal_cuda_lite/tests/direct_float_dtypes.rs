@@ -47,19 +47,25 @@ fn decoded_f64(buffer: &HostBuffer) -> Vec<f64> {
     match buffer.dtype {
         PlanDtype::F32 => buffer
             .bytes
-            .chunks_exact(4)
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()) as f64)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_ne_bytes(*bytes) as f64)
             .collect(),
         PlanDtype::F64 => buffer.as_f64().unwrap(),
         PlanDtype::F16 => buffer
             .bytes
-            .chunks_exact(2)
-            .map(|bytes| f16::from_bits(u16::from_ne_bytes(bytes.try_into().unwrap())).to_f64())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| f16::from_bits(u16::from_ne_bytes(*bytes)).to_f64())
             .collect(),
         PlanDtype::Bf16 => buffer
             .bytes
-            .chunks_exact(2)
-            .map(|bytes| bf16::from_bits(u16::from_ne_bytes(bytes.try_into().unwrap())).to_f64())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| bf16::from_bits(u16::from_ne_bytes(*bytes)).to_f64())
             .collect(),
         other => panic!("unexpected output dtype {other:?}"),
     }
