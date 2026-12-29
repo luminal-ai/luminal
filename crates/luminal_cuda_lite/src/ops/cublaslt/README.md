@@ -439,7 +439,8 @@ canonical padded pitch from Any. Overlapping nonzero batch strides, negative
 strides, and unproved geometry cannot become matrix readings.
 
 A and B may **independently share one matrix** across that batch axis. The
-frontend states this with an explicit broadcast, for example:
+frontend states this with a rank-two or singleton operand, which `matmul`
+broadcasts by itself, or with an explicit broadcast, for example:
 
 ```rust,ignore
 let a = graph.tensor([g, m, k], DType::F32);
