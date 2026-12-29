@@ -77,6 +77,88 @@
   ((cublaslt-strided-batch-coordinate ?product_shape (IntLit 0)))
   :ruleset backend
   :name "cublaslt: singleton batch coordinate is zero")
+; matmul broadcasts a matrix with no batch axis, or with a singleton one, straight
+; into the contraction domain. Factor that map through the [batch,rows,columns]
+; view an explicit broadcast would record, so the contraction below sees one
+; spelling. The view is an IndexMapApply over the same storage: batch stride zero.
+(rule
+  ((= ?output_expression (LogicalReduceSum ?products 0))
+   (= ?products (LogicalMul ?A_broadcast ?B_broadcast))
+   (= ?product_shape (shape-of ?products))
+   (= ?product_shape (ShapeLit
+     (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?n (IntExprCons ?k (IntExprNil)))))))
+   (= ?matrix_shape (ShapeLit (IntExprCons ?m (IntExprCons ?k (IntExprNil)))))
+   (= ?A_broadcast (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 2)
+       (IntExprCons (CoordVar ?product_shape 0) (IntExprNil))) ?matrix_shape) ?product_shape)))
+  ((let ?shared_shape (ShapeLit (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?k (IntExprNil))))))
+   (let ?shared (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (CoordVar ?shared_shape 1)
+       (IntExprCons (CoordVar ?shared_shape 0) (IntExprNil))) ?matrix_shape) ?shared_shape))
+   (union ?A_broadcast (LogicalIndexMapApply ?shared
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 3) (IntExprCons (CoordVar ?product_shape 2)
+       (IntExprCons (CoordVar ?product_shape 0) (IntExprNil)))) ?shared_shape) ?product_shape)))
+  :ruleset backend
+  :name "cublaslt: rank two A is one matrix shared by the whole batch")
+(rule
+  ((= ?output_expression (LogicalReduceSum ?products 0))
+   (= ?products (LogicalMul ?A_broadcast ?B_broadcast))
+   (= ?product_shape (shape-of ?products))
+   (= ?product_shape (ShapeLit
+     (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?n (IntExprCons ?k (IntExprNil)))))))
+   (= ?matrix_shape (ShapeLit (IntExprCons (IntLit 1) (IntExprCons ?m (IntExprCons ?k (IntExprNil))))))
+   (!= ?BatchCount (IntLit 1))
+   (= ?A_broadcast (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (IntLit 0) (IntExprCons (CoordVar ?product_shape 2)
+       (IntExprCons (CoordVar ?product_shape 0) (IntExprNil)))) ?matrix_shape) ?product_shape)))
+  ((let ?shared_shape (ShapeLit (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?k (IntExprNil))))))
+   (let ?shared (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (IntLit 0) (IntExprCons (CoordVar ?shared_shape 1)
+       (IntExprCons (CoordVar ?shared_shape 0) (IntExprNil)))) ?matrix_shape) ?shared_shape))
+   (union ?A_broadcast (LogicalIndexMapApply ?shared
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 3) (IntExprCons (CoordVar ?product_shape 2)
+       (IntExprCons (CoordVar ?product_shape 0) (IntExprNil)))) ?shared_shape) ?product_shape)))
+  :ruleset backend
+  :name "cublaslt: singleton A is one matrix shared by the whole batch")
+(rule
+  ((= ?output_expression (LogicalReduceSum ?products 0))
+   (= ?products (LogicalMul ?A_broadcast ?B_broadcast))
+   (= ?product_shape (shape-of ?products))
+   (= ?product_shape (ShapeLit
+     (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?n (IntExprCons ?k (IntExprNil)))))))
+   (= ?matrix_shape (ShapeLit (IntExprCons ?k (IntExprCons ?n (IntExprNil)))))
+   (= ?B_broadcast (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 0)
+       (IntExprCons (CoordVar ?product_shape 1) (IntExprNil))) ?matrix_shape) ?product_shape)))
+  ((let ?shared_shape (ShapeLit (IntExprCons ?BatchCount (IntExprCons ?k (IntExprCons ?n (IntExprNil))))))
+   (let ?shared (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (CoordVar ?shared_shape 1)
+       (IntExprCons (CoordVar ?shared_shape 0) (IntExprNil))) ?matrix_shape) ?shared_shape))
+   (union ?B_broadcast (LogicalIndexMapApply ?shared
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 3) (IntExprCons (CoordVar ?product_shape 0)
+       (IntExprCons (CoordVar ?product_shape 1) (IntExprNil)))) ?shared_shape) ?product_shape)))
+  :ruleset backend
+  :name "cublaslt: rank two B is one matrix shared by the whole batch")
+(rule
+  ((= ?output_expression (LogicalReduceSum ?products 0))
+   (= ?products (LogicalMul ?A_broadcast ?B_broadcast))
+   (= ?product_shape (shape-of ?products))
+   (= ?product_shape (ShapeLit
+     (IntExprCons ?BatchCount (IntExprCons ?m (IntExprCons ?n (IntExprCons ?k (IntExprNil)))))))
+   (= ?matrix_shape (ShapeLit (IntExprCons (IntLit 1) (IntExprCons ?k (IntExprCons ?n (IntExprNil))))))
+   (!= ?BatchCount (IntLit 1))
+   (= ?B_broadcast (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (IntLit 0) (IntExprCons (CoordVar ?product_shape 0)
+       (IntExprCons (CoordVar ?product_shape 1) (IntExprNil)))) ?matrix_shape) ?product_shape)))
+  ((let ?shared_shape (ShapeLit (IntExprCons ?BatchCount (IntExprCons ?k (IntExprCons ?n (IntExprNil))))))
+   (let ?shared (LogicalIndexMapApply ?matrix
+     (IndexMapLit (IntExprCons (IntLit 0) (IntExprCons (CoordVar ?shared_shape 1)
+       (IntExprCons (CoordVar ?shared_shape 0) (IntExprNil)))) ?matrix_shape) ?shared_shape))
+   (union ?B_broadcast (LogicalIndexMapApply ?shared
+     (IndexMapLit (IntExprCons (CoordVar ?product_shape 3) (IntExprCons (CoordVar ?product_shape 0)
+       (IntExprCons (CoordVar ?product_shape 1) (IntExprNil)))) ?shared_shape) ?product_shape)))
+  :ruleset backend
+  :name "cublaslt: singleton B is one matrix shared by the whole batch")
 (rule
   ((= ?output_expression (LogicalReduceSum ?products 0))
    (= ?products (LogicalMul ?A_broadcast ?B_broadcast))

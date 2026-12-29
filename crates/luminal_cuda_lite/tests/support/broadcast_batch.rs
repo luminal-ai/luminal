@@ -92,6 +92,54 @@ fn explicit_broadcasts_admit_either_or_both_shared_operands() {
     }
 }
 
+/// `matmul` broadcasts a missing or singleton batch axis by itself. The shared
+/// matrix is read in place, exactly as when the graph spells the broadcast out.
+#[test]
+fn matmul_broadcasts_admit_either_shared_operand() {
+    for shared_a in [false, true] {
+        for singleton_source in [false, true] {
+            for (batch, bounds) in [
+                (IntExpr::from(1), SymbolBounds::default()),
+                (IntExpr::from(2), SymbolBounds::default()),
+                (
+                    IntExpr::from('b'),
+                    SymbolBounds::from_ranges([('b'.into(), (1, 3))]).unwrap(),
+                ),
+            ] {
+                let mut model = Graph::new();
+                let mut operand = |shared: bool, rows: usize, cols: usize| {
+                    let mut shape = vec![rows.into(), cols.into()];
+                    if !shared {
+                        shape.insert(0, batch);
+                    } else if singleton_source {
+                        shape.insert(0, 1.into());
+                    }
+                    model.tensor(shape, DType::F32)
+                };
+                let a = operand(shared_a, 3, 4);
+                let b = operand(!shared_a, 4, 5);
+                let _out = a.matmul(b);
+                let runtime = CudaRuntime::load(&model).unwrap();
+                let (ops, _) = calls(&runtime.saturated_egraph(&bounds).unwrap());
+                let dims = [('b'.into(), 2)].into_iter().collect();
+                assert!(
+                    ops.iter().any(|op| {
+                        let call = op.resolve(&dims);
+                        // One batch may use any pitch; more must share the matrix.
+                        let shared = |stride| stride == 0 || call.a.batch_count == 1;
+                        shared(if shared_a {
+                            call.a.batch_stride_in_elements
+                        } else {
+                            call.b.batch_stride_in_elements
+                        }) && call.d.batch_stride_in_elements > 0
+                    }),
+                    "A shared={shared_a}, singleton={singleton_source}, batch={batch}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn shared_operands_still_require_a_complete_whitelist_row() {
     let model = graph_with_sharing(DType::F32, true, false, true, false, false, (true, true));
@@ -156,7 +204,14 @@ mod execution {
         }
     }
 
-    fn run(dtype: DType, sharing: (bool, bool), device: bool, alias: bool, dynamic: bool) {
+    fn run(
+        dtype: DType,
+        sharing: (bool, bool),
+        expand: bool,
+        device: bool,
+        alias: bool,
+        dynamic: bool,
+    ) {
         let _execution = DEVICE_EXECUTION.lock().unwrap();
         if matches!(dtype, DType::Bf16 | DType::TF32)
             && cudarc::driver::CudaContext::new(0)
@@ -200,10 +255,10 @@ mod execution {
             &[0, 2, 1][..]
         });
         let mut b = wide(b_source);
-        if shared_a {
+        if shared_a && expand {
             a = a.expand_dim(0, count);
         }
-        if shared_b {
+        if shared_b && expand {
             b = b.expand_dim(0, count);
         }
         let alpha = device.then(|| graph.tensor(Vec::<usize>::new(), DType::F32));
@@ -431,7 +486,7 @@ mod execution {
         for dtype in [DType::F32, DType::F16, DType::Bf16, DType::TF32] {
             for sharing in [(true, false), (false, true), (true, true)] {
                 for alias in [false, true] {
-                    run(dtype, sharing, sharing.0 != alias, alias, false);
+                    run(dtype, sharing, true, sharing.0 != alias, alias, false);
                 }
             }
         }
@@ -441,7 +496,19 @@ mod execution {
     fn symbolic_broadcasts_replay_singleton_and_larger_batches_with_device_scalars() {
         for sharing in [(true, false), (false, true), (true, true)] {
             for alias in [false, true] {
-                run(DType::F32, sharing, true, alias, true);
+                run(DType::F32, sharing, true, true, alias, true);
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_broadcasts_execute_one_shared_matrix_against_reference() {
+        for sharing in [(true, false), (false, true)] {
+            for alias in [false, true] {
+                for dtype in [DType::F32, DType::F16, DType::Bf16, DType::TF32] {
+                    run(dtype, sharing, false, sharing.0 != alias, alias, false);
+                }
+                run(DType::F32, sharing, false, true, alias, true);
             }
         }
     }
