@@ -2,10 +2,10 @@
 
 import pytest
 import torch
-from backend_test_utils import reset_dynamo, torch_settings_restored
+from backend_test_utils import initial_torch_settings, reset_dynamo
 from reference_xfails import apply_reference_xfails
 
-__all__ = ["reset_dynamo", "torch_settings_restored"]
+__all__ = ["initial_torch_settings", "reset_dynamo"]
 
 
 @pytest.fixture

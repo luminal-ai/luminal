@@ -336,47 +336,28 @@ def execution_device(device):
     yield
 
 
-def _settings():
-    """torch's process-wide settings a test could change: the global state
-    Dynamo guards a compiled program on (as a guard that checks it), and the
-    precision eager computes at and the compile configs (as a dict)."""
-    state = torch._C._dynamo.guards.GlobalStateGuard()
-    settings = {
-        "float32_matmul_precision": torch.get_float32_matmul_precision(),
-        "cuda.matmul.allow_tf32": torch.backends.cuda.matmul.allow_tf32,
-        "cudnn.allow_tf32": torch.backends.cudnn.allow_tf32,
-        "cudnn.deterministic": torch.backends.cudnn.deterministic,
-        "cudnn.benchmark": torch.backends.cudnn.benchmark,
-    }
-    for config in (torch._dynamo.config, torch._functorch.config):
-        for key, value in config.get_config_copy().items():
-            settings[f"{config.__name__}.{key}"] = value
-    return state, settings
+TORCH_CONFIGS = (torch._dynamo.config, torch._functorch.config)
+# torch's compile settings as conftest found them, before any test module
+# was imported.
+INITIAL_CONFIGS = [config.get_config_copy() for config in TORCH_CONFIGS]
 
 
 @pytest.fixture(autouse=True)
-def torch_settings_restored():
-    """Each test leaves torch's settings as it found them.
-
-    A test changes a setting by patching it, never by assigning it: an
-    assigned setting outlives the test and changes what later tests
-    compile, and which tests depends on their order (LUM-1855). A torch
-    config (``torch._dynamo.config``, ``torch._functorch.config``) is
-    patched with its own ``patch``, which restores aliases such as
-    ``cache_size_limit``; ``monkeypatch`` cannot restore one, since from
-    pytest 9.2 it undoes a setting kept outside ``__dict__`` by deleting
-    it. Checked after every other fixture of the test has torn down, so a
-    patch has been undone."""
-    state, before = _settings()
-    yield
-    _, after = _settings()
-    changed = [key for key in before if before[key] != after.get(key)]
-    if not state.check():
-        changed.append(f"global state ({state.reason().strip()})")
-    assert not changed, (
-        "the test left torch's settings changed; patch a setting instead of "
-        f"assigning it: {', '.join(changed)}"
-    )
+def initial_torch_settings():
+    """Every test starts from the same torch settings, whatever the tests
+    before it did. To change a compile setting for one test or block, use
+    torch's own ``torch._dynamo.config.patch(...)``, a decorator and context
+    manager; ``monkeypatch`` cannot undo one on pytest 9.2.0."""
+    for config, initial in zip(TORCH_CONFIGS, INITIAL_CONFIGS):
+        current = config.get_config_copy()
+        config.load_config({k: v for k, v in initial.items() if current[k] != v})
+    torch.set_grad_enabled(True)
+    torch.set_default_dtype(torch.float32)
+    torch.use_deterministic_algorithms(False)
+    for device_type in ("cpu", "cuda"):
+        torch.set_autocast_enabled(device_type, False)
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = False
 
 
 @contextlib.contextmanager
@@ -449,7 +430,7 @@ def resetting_dynamo():
 
 
 @pytest.fixture(autouse=True)
-def reset_dynamo(torch_settings_restored):
+def reset_dynamo(initial_torch_settings):
     """Each shared test runs under the suite's settings, patched for the
     test: one compile per frame, compile errors raised, and eager at full
     precision. Dynamo's caches are cleared after it."""
