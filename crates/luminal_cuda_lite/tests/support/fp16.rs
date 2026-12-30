@@ -104,8 +104,10 @@ pub fn execute_call(stream: &Arc<CudaStream>, call: &LtCall, alias: bool) {
     };
     let bytes = stream.clone_dtoh(output).unwrap();
     let actual: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|bytes| half::f16::from_bits(u16::from_ne_bytes(bytes.try_into().unwrap())).to_f32())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| half::f16::from_bits(u16::from_ne_bytes(*bytes)).to_f32())
         .collect();
     for batch in 0..call.d.batch_count as usize {
         for row in 0..call.m as usize {

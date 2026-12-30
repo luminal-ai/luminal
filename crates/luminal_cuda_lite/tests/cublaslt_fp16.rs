@@ -717,8 +717,10 @@ fn run_compiled_half_case(
         let (actual, binding) = runtime.download(arena, out.id).unwrap();
         let decode = |data: &HostBuffer| {
             data.bytes
-                .chunks_exact(2)
-                .map(|v| half::f16::from_bits(u16::from_ne_bytes(v.try_into().unwrap())).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| half::f16::from_bits(u16::from_ne_bytes(*v)).to_f32())
                 .collect::<Vec<_>>()
         };
         let actual =
@@ -870,10 +872,12 @@ fn vendor_half_gelu_capability_classifies_nan_and_infinity() {
         let actual = stream.clone_dtoh(output).unwrap();
         for (bytes, expected) in
             actual
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .zip([f32::NAN, f32::INFINITY, f32::NAN, 0.0, 0.0, 0.0])
         {
-            let got = half::f16::from_bits(u16::from_ne_bytes(bytes.try_into().unwrap())).to_f32();
+            let got = half::f16::from_bits(u16::from_ne_bytes(*bytes)).to_f32();
             assert!(
                 if expected.is_nan() {
                     got.is_nan()

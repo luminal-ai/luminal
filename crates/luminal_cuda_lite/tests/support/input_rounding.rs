@@ -72,9 +72,11 @@ pub fn execute(
         luminal::dtype::PlanDtype::F32 => data.as_f32().unwrap(),
         dtype => data
             .bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|bytes| {
-                let bits = u16::from_ne_bytes(bytes.try_into().unwrap());
+                let bits = u16::from_ne_bytes(*bytes);
                 match dtype {
                     luminal::dtype::PlanDtype::Bf16 => half::bf16::from_bits(bits).to_f32(),
                     luminal::dtype::PlanDtype::F16 => half::f16::from_bits(bits).to_f32(),
