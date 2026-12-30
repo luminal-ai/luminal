@@ -1,7 +1,4 @@
-//! Dynamic pad/concat over an axis that is EMPTY at run time: the declared
-//! range admits the size, the clamped source view's `min(coord, dim - 1)`
-//! index is -1, and the materialize kernel must treat a view of an empty
-//! parent as unread rather than indexing it.
+//! A padded read can have a nonempty output even when its source is empty.
 
 use luminal::prelude::*;
 use luminal::shape::{DynMap, SymbolBounds};
@@ -15,7 +12,7 @@ fn values(len: usize) -> Vec<f32> {
 /// Each input's extent as a function of the symbolic size.
 type Inputs<'a> = &'a [(petgraph::prelude::NodeIndex, fn(usize) -> usize)];
 
-/// Compile once under `bounds`, then execute the SAME plan at every size in
+/// Compile once, then execute the same plan at every size in
 /// the range, checking each against `expected(s)`.
 ///
 /// `inputs` maps each bound input tensor to its extent; input values are
@@ -55,7 +52,10 @@ fn run_every_size(
             .unwrap_or_else(|e| panic!("size {size}: execute failed: {e:#}"));
         let want = expected(size);
         let got = runtime.get_f32(out).unwrap();
-        assert_eq!(got, want.as_slice(), "size {size}: {got:?} != {want:?}");
+        assert_eq!(got.len(), want.len(), "size {size}");
+        for (a, b) in got.iter().zip(&want) {
+            assert_eq!(a.to_bits(), b.to_bits(), "size {size}: {got:?} != {want:?}");
+        }
     }
 }
 
@@ -98,8 +98,7 @@ fn concat_with_empty_slice_at_runtime() {
     );
 }
 
-/// `F.pad(x[1:], (0,0,0,1))` — pad the (possibly empty) slice by one fill on
-/// the right; the range excludes 0 yet `x[1:]` is empty at `s = 1`.
+/// The fill must keep its sign even when the entire output is padding.
 #[test]
 fn pad_with_empty_source_at_runtime() {
     let mut cx = Graph::new();
@@ -111,4 +110,57 @@ fn pad_with_empty_source_at_runtime() {
     run_every_size(&cx, 's', (1, 8), &[(cache.id, |s| s)], out.id, |s| {
         (2..=s as i64).map(|i| i as f32).chain([-0.0]).collect()
     });
+}
+
+#[test]
+fn empty_right_operand_on_inner_axis() {
+    let mut cx = Graph::new();
+    let s = IntExpr::from('s');
+    let left = cx.tensor(vec![2, 1], DType::F32);
+    let right = cx.tensor(vec![2.into(), s], DType::F32);
+    let out = left.concat_along(right, 1);
+    run_every_size(
+        &cx,
+        's',
+        (0, 4),
+        &[(left.id, |_| 2), (right.id, |n| 2 * n)],
+        out.id,
+        |n| {
+            let rhs = values(2 * n);
+            [vec![1.], rhs[..n].to_vec(), vec![2.], rhs[n..].to_vec()].concat()
+        },
+    );
+}
+
+#[test]
+fn saved_plan_pads_an_empty_axis_with_the_requested_fill() {
+    use luminal_reference::{ReferenceBindings, runtime::DEFAULT_MEMORY_BUDGET_BYTES};
+    let mut cx = Graph::new();
+    let x = cx.tensor(vec![IntExpr::from('s')], DType::F32);
+    let out = x.pad_along(1, 1, 0, 7.);
+    let output = ReferenceBindings::leaves(&cx.logical).outputs()[0].buffer;
+    let mut rt = ReferenceRuntime::load(&cx).unwrap();
+    rt.search(
+        &SymbolBounds::from_ranges([('s'.into(), (0, 4))]).unwrap(),
+        &[('s'.into(), 2)].into_iter().collect(),
+        &[(x.id, TypedBuffer::F32(vec![1., 2.]))]
+            .into_iter()
+            .collect(),
+        &harness_search_options(),
+    )
+    .unwrap();
+    let bytes = rt.serialize_compiled(&[x.id], &[output]).unwrap();
+    let mut loaded = ReferenceRuntime::default();
+    loaded
+        .deserialize_compiled(&bytes, &[x.id], &[out.id], DEFAULT_MEMORY_BUDGET_BYTES)
+        .unwrap();
+    for n in [0, 3, 0] {
+        loaded.set_dim('s', n);
+        loaded.set_data(x.id, values(n));
+        loaded.execute().unwrap();
+        assert_eq!(
+            loaded.get_f32(out.id).unwrap(),
+            &[vec![7.], values(n), vec![7.]].concat()
+        );
+    }
 }

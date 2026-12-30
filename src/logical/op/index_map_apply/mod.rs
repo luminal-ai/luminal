@@ -68,6 +68,38 @@ impl LogicalOp for LogicalIndexMapApply {
     }
 }
 
+/// A clamped read that needs a guard until the parent is proven nonempty.
+#[derive(Debug, Clone, Copy)]
+pub struct LogicalPaddedView;
+
+impl LogicalOp for LogicalPaddedView {
+    fn egglog_constructor(&self) -> &'static str {
+        "LogicalPaddedView"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "padded_view"
+    }
+
+    fn snippets(&self) -> Vec<EgglogSnippet> {
+        vec![EgglogSnippet {
+            category: SpliceCategory::Rewrites,
+            text: include_str!("padded_view.egg"),
+        }]
+    }
+
+    fn child_ports(&self) -> &'static [(&'static str, usize)] {
+        LogicalIndexMapApply.child_ports()
+    }
+
+    fn readable_expr(&self, node: &Node, ctx: &mut dyn LogicalRender) -> String {
+        let input = ctx.child_expr(node, 0);
+        let map = ctx.child_index_map(node, 1).unwrap_or_else(|| "?".into());
+        let shape = ctx.child_shape(node, 2).unwrap_or_else(|| "?".into());
+        format!("LogicalPaddedView(input={input}, index_map={map}, shape={shape})")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::egglog_snippet::{assembled_program_for, new_egraph};

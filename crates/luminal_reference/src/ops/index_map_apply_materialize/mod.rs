@@ -15,6 +15,7 @@ use luminal::prelude::egraph_serialize;
 /// egglog name has no `Generic` suffix, so neither does the op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMapApplyMaterialize {
+    pub guard_empty: bool,
     /// The index map, numerically — one full expression tree per PARENT
     /// axis (outermost inward), evaluated at the OUT coordinates. `None` =
     /// entries beyond the parsed expression subset: extraction stays
@@ -42,6 +43,7 @@ impl Bufferizable for IndexMapApplyMaterialize {}
 impl ToDps for IndexMapApplyMaterialize {
     fn to_dps(&self) -> Option<Box<dyn LayoutIrOp>> {
         Some(Box::new(IndexMapApplyMaterializeDps {
+            guard_empty: self.guard_empty,
             entries: self.entries.clone(),
         }))
     }
@@ -57,6 +59,7 @@ impl LayoutIrOp for IndexMapApplyMaterialize {}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMapApplyMaterializeDps {
+    pub guard_empty: bool,
     /// See [`IndexMapApplyMaterialize::entries`].
     pub entries: Option<Vec<super::iota::IotaExpr>>,
 }
@@ -131,11 +134,17 @@ impl OpMatcher for IndexMapApplyMaterializeMatcher {
     }
 
     fn metadata_slots(&self) -> &'static [(&'static str, usize)] {
-        &[("index_map", 1), ("shape", 2), ("out_layout", 3)]
+        &[
+            ("index_map", 1),
+            ("shape", 2),
+            ("out_layout", 3),
+            ("guard_empty", 4),
+        ]
     }
 
     fn extract(&self, site: &ExtractionSite<'_>) -> Box<dyn LayoutIrOp> {
         Box::new(IndexMapApplyMaterialize {
+            guard_empty: site.child_i64(4) == 1,
             entries: parse_map_entries(site),
         })
     }
@@ -239,11 +248,7 @@ pub(crate) fn kernel(
         entries.len(),
         parent_dims.len()
     );
-    // An empty parent axis has no element any entry can name: pad and
-    // concat's clamped view computes `min(coord, dim - 1)` = -1 there, and
-    // the select never reads those positions, so the view's value is never
-    // observed. Define it as zero instead of indexing the empty parent.
-    if parent_dims.contains(&0) {
+    if op.guard_empty && parent_dims.contains(&0) {
         ctx.dests[0] = ctx.dests[0].zeroed_like();
         return Ok(());
     }
@@ -279,4 +284,30 @@ pub(crate) fn kernel(
     }
     let parent = ctx.operands[0].clone();
     move_gathered(&parent, &mut ctx.dests[0], &index_of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TypedBuffer;
+    use luminal::index_expr::IotaExpr;
+
+    #[test]
+    fn ordinary_view_still_rejects_a_read_from_an_empty_parent() {
+        let op = IndexMapApplyMaterializeDps {
+            entries: Some(vec![IotaExpr::Lit(0)]),
+            guard_empty: false,
+        };
+        let mut ctx = ReferenceKernelCtx {
+            operands: vec![TypedBuffer::F32(vec![]), TypedBuffer::F32(vec![0.])],
+            operand_dims: vec![vec![0], vec![1]],
+            dests: vec![TypedBuffer::F32(vec![0.])],
+            dims: Default::default(),
+        };
+        let err = kernel(&op, &mut ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("out of bounds for parent axis 0"),
+            "{err}"
+        );
+    }
 }

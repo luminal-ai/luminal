@@ -542,7 +542,10 @@ mod registry_contract {
             Box::new(AddFunctional),
             Box::new(SqrtFunctional),
             Box::new(ReduceSum { axis: 0 }),
-            Box::new(IndexMapApplyMaterialize { entries: None }),
+            Box::new(IndexMapApplyMaterialize {
+                entries: None,
+                guard_empty: false,
+            }),
         ];
         for op in &ops {
             assert!(op.alias_info().is_empty());
@@ -576,7 +579,10 @@ mod registry_contract {
             Box::new(DivFunctional),
             Box::new(ReduceSum { axis: 0 }),
             Box::new(ReduceMax { axis: 0 }),
-            Box::new(IndexMapApplyMaterialize { entries: None }),
+            Box::new(IndexMapApplyMaterialize {
+                entries: None,
+                guard_empty: false,
+            }),
         ];
         for op in &ops {
             assert!(

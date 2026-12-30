@@ -630,6 +630,7 @@ fn materialize_lowers_a_folded_input_operand() {
         };
         // The slice map: out (2,2) -> parent (3,2) coords [c0, c1].
         let op = luminal_cuda_lite::ops::index_map_apply_materialize::IndexMapApplyMaterializeDps {
+            guard_empty: false,
             // IotaExpr::Coord also counts FROM THE END: parent_c0 = out
             // c0 is Coord(1) at rank 2 (the slice map is the identity
             // into the first two rows).

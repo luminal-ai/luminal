@@ -1,2 +1,5 @@
 ; All view ops
 (constructor LogicalIndexMapApply (LogicalTensor IndexMap Shape) LogicalTensor)
+(constructor LogicalPaddedView (LogicalTensor IndexMap Shape) LogicalTensor)
+; The last field requests an empty-parent guard during materialization.
+(relation materialize-index-map (LogicalTensor LogicalTensor IndexMap Shape i64))

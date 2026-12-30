@@ -24,6 +24,7 @@ use anyhow::{Result, bail};
 /// does the op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMapApplyMaterialize {
+    pub guard_empty: bool,
     /// The index map, numerically — one full expression tree per PARENT
     /// axis (outermost inward), evaluated at the OUT coordinates.
     /// `None` = entries beyond the parsed expression subset: extraction
@@ -51,6 +52,7 @@ impl Bufferizable for IndexMapApplyMaterialize {}
 impl ToDps for IndexMapApplyMaterialize {
     fn to_dps(&self) -> Option<Box<dyn LayoutIrOp>> {
         Some(Box::new(IndexMapApplyMaterializeDps {
+            guard_empty: self.guard_empty,
             entries: self.entries.clone(),
         }))
     }
@@ -62,6 +64,8 @@ impl LayoutIrOp for IndexMapApplyMaterialize {}
 /// `IndexMapApplyMaterialize(input: read, dest0: write ↔ out0)`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexMapApplyMaterializeDps {
+    #[serde(default)]
+    pub guard_empty: bool,
     /// See [`IndexMapApplyMaterialize::entries`].
     pub entries: Option<Vec<IotaExpr>>,
 }
@@ -137,15 +141,8 @@ impl KernelOp for IndexMapApplyMaterializeDps {
         let to = cuda_type(ctx.dest_dtypes[0])?;
         let n = numel(out_dims);
         let prelude = coord_prelude(out_dims);
-        // A symbolic parent extent can be 0 at run time inside its declared
-        // range; the clamped pad/concat view then computes index -1. An empty
-        // parent has no element to read — the select never takes those
-        // positions — so the view's value is defined as zero. Positive
-        // literal extents are statically non-empty and emit no guard.
-        let empty_guard = if parent_dims
-            .iter()
-            .any(|dim| dim.literal().is_none_or(|v| v == 0))
-        {
+        // Check the logical parent before evaluating the map or its layout.
+        let empty_guard = if self.guard_empty {
             format!(
                 "    if ({} == 0) {{ out[i] = ({to})0; return; }}\n",
                 numel(parent_dims)
@@ -214,11 +211,17 @@ impl OpMatcher for IndexMapApplyMaterializeMatcher {
     }
 
     fn metadata_slots(&self) -> &'static [(&'static str, usize)] {
-        &[("index_map", 1), ("shape", 2), ("out_layout", 3)]
+        &[
+            ("index_map", 1),
+            ("shape", 2),
+            ("out_layout", 3),
+            ("guard_empty", 4),
+        ]
     }
 
     fn extract(&self, site: &ExtractionSite<'_>) -> Box<dyn LayoutIrOp> {
         Box::new(IndexMapApplyMaterialize {
+            guard_empty: site.child_i64(4) == 1,
             entries: parse_map_entries(site),
         })
     }
@@ -318,8 +321,9 @@ mod tests {
         }
     }
 
-    fn source(parent: Vec<Expr>, out: Vec<Expr>) -> String {
+    fn source(parent: Vec<Expr>, out: Vec<Expr>, guard_empty: bool) -> String {
         let op = IndexMapApplyMaterializeDps {
+            guard_empty,
             entries: Some(vec![IotaExpr::Coord(0)]),
         };
         let launches = op
@@ -329,25 +333,15 @@ mod tests {
         launches.into_iter().next().unwrap().source
     }
 
-    /// Statically non-empty parents keep the kernel they always had: no
-    /// empty-parent guard is emitted.
     #[test]
-    fn static_parent_emits_no_empty_guard() {
-        let source = source(vec![4usize.into()], vec![4usize.into()]);
-        assert!(!source.contains("== 0) {"), "unexpected guard:\n{source}");
-        assert!(source.contains("out[i] = parent["), "{source}");
-    }
-
-    /// A symbolic extent can be 0 at run time inside its declared range, so
-    /// the kernel guards the parent read and defines the view as zero.
-    #[test]
-    fn symbolic_parent_emits_empty_guard() {
+    fn only_padded_views_guard_the_parent_read() {
         let dim = || Expr(IntExprTerm::Var("s".into()));
-        let source = source(vec![dim()], vec![dim()]);
-        assert!(
-            source.contains("luminal_dim_73")
-                && source.contains("== 0) { out[i] = (float)0; return; }"),
-            "missing empty-parent guard:\n{source}"
-        );
+        let ordinary = source(vec![dim()], vec![dim()], false);
+        assert!(!ordinary.contains("== 0) {"), "{ordinary}");
+
+        let padded = source(vec![dim()], vec![4usize.into()], true);
+        let guard = padded.find("== 0) { out[i] = (float)0; return; }").unwrap();
+        let read = padded.find("out[i] = parent[").unwrap();
+        assert!(guard < read, "{padded}");
     }
 }

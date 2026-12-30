@@ -9,3 +9,7 @@
   :ruleset prop
   :name "index_map_apply/shape: LogicalIndexMapApply shape is carried in the term"
 )
+
+(rule ((= ?out (LogicalPaddedView ?parent ?map ?shape)))
+      ((set (shape-of ?out) ?shape))
+      :ruleset prop :name "padded_view/shape")

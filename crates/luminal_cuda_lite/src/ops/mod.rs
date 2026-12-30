@@ -295,7 +295,10 @@ pub fn cuda_registry_without_cublaslt() -> Vec<RegisteredOp> {
         ),
         reg(
             index_map_apply_materialize::IndexMapApplyMaterializeMatcher,
-            index_map_apply_materialize::IndexMapApplyMaterialize { entries: None },
+            index_map_apply_materialize::IndexMapApplyMaterialize {
+                entries: None,
+                guard_empty: false,
+            },
         ),
         // M4 Phase 5: the view op is ELECTABLE on this runtime — no
         // kernel, claimed through the plan-transparent class its

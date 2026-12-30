@@ -157,7 +157,10 @@ pub fn metal_registry() -> Vec<RegisteredOp> {
         reg(select::SelectFunctionalMatcher, select::SelectFunctional),
         reg(
             index_map_apply_materialize::IndexMapApplyMaterializeMatcher,
-            index_map_apply_materialize::IndexMapApplyMaterialize { entries: None },
+            index_map_apply_materialize::IndexMapApplyMaterialize {
+                entries: None,
+                guard_empty: false,
+            },
         ),
         reg(
             index_map_apply_view::IndexMapApplyViewMatcher,

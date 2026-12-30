@@ -62,7 +62,7 @@
        (LayoutTensorLit bias_constant scalar_layout)
        (IndexMapLit (IntExprNil) scalar_shape)
        bcast_shape
-       bcast_layout)
+       bcast_layout 0)
      (LayoutTensorOpLit
        (LayoutTensorCons (LayoutTensorLit bias_constant scalar_layout) (LayoutTensorNil))
        (LayoutTensorCons (LayoutTensorLit bias_field bcast_layout) (LayoutTensorNil)))))

@@ -125,9 +125,9 @@ fn concatenate_fixed_extent(
                 }
             })
             .collect();
-        let id = value.graph().logical.view_op(
+        let id = value.graph().logical.padded_view_op(
             &(value.id, value.dims()),
-            &entries,
+            entries,
             shape.clone(),
             value.dtype,
         );
@@ -174,6 +174,42 @@ mod tests {
             super::super::util::additive_constant((7 - p) + (2 + p * 2)),
             None
         );
+    }
+
+    #[test]
+    fn complementary_windows_execute_at_both_empty_endpoints() {
+        use luminal::shape::SymbolBounds;
+        use luminal_reference::{ReferenceRuntime, TypedBuffer, harness_search_options};
+
+        let mut graph = Graph::new();
+        let split = IntExpr::from('s');
+        let left = graph.tensor(vec![split], DType::F32);
+        let right = graph.tensor(vec![4 - split], DType::F32);
+        let out = super::concatenate(vec![left, right], 0, DType::F32).unwrap();
+        assert_eq!(out.dims(), vec![IntExpr::from(4)]);
+        let mut rt = ReferenceRuntime::load(&graph).unwrap();
+        rt.search(
+            &SymbolBounds::from_ranges([('s'.into(), (0, 4))]).unwrap(),
+            &[('s'.into(), 2)].into_iter().collect(),
+            &[
+                (left.id, TypedBuffer::F32(vec![1.; 2])),
+                (right.id, TypedBuffer::F32(vec![2.; 2])),
+            ]
+            .into_iter()
+            .collect(),
+            &harness_search_options(),
+        )
+        .unwrap();
+        for n in 0..=4 {
+            rt.set_dim('s', n);
+            rt.set_data(left.id, vec![1f32; n]);
+            rt.set_data(right.id, vec![2f32; 4 - n]);
+            rt.execute().unwrap();
+            assert_eq!(
+                rt.get_f32(out.id).unwrap(),
+                &[vec![1.; n], vec![2.; 4 - n]].concat()
+            );
+        }
     }
 
     #[test]
