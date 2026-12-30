@@ -27,7 +27,7 @@ fn run() -> anyhow::Result<()> {
     const SLOTS: usize = 4;
     let dims = Gemma3Dims::gemma3_4b();
     let mut cx = Graph::new();
-    let model = Gemma3::init(&mut cx, &dims);
+    let model = Gemma3::init(&mut cx, &dims, DType::F32);
     let token = cx.tensor(vec![1], DType::Int);
     let q_pos = cx.tensor(vec![1], DType::Int);
     let local_cos = cx.tensor(vec![1, dims.head_dim], DType::F32);

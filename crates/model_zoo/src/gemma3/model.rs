@@ -216,25 +216,33 @@ pub struct Gemma3 {
 }
 
 impl Gemma3 {
-    pub fn init(cx: &mut Graph, dims: &Gemma3Dims) -> Self {
-        let dtype = DType::F32;
+    pub fn init(cx: &mut Graph, dims: &Gemma3Dims, weight_storage: DType) -> Self {
         let text = Namespace::root().child("language_model").child("model");
         let blocks = (0..dims.layers)
-            .map(|l| Self::block(l, dims, dtype, cx))
+            .map(|l| Self::block(l, dims, weight_storage, cx))
             .collect();
         {
             let (final_norm_weight, final_norm_bias, final_norm_epsilon) = (
-                Some(cx.named_tensor(text.child("norm").leaf("weight"), vec![dims.hidden], dtype)),
+                Some(
+                    cx.named_tensor(
+                        text.child("norm").leaf("weight"),
+                        vec![dims.hidden],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
+                ),
                 None,
                 dims.rms_eps,
             );
             Self {
                 dims: dims.clone(),
-                embed: cx.named_tensor(
-                    text.child("embed_tokens").leaf("weight"),
-                    vec![dims.vocab, dims.hidden],
-                    dtype,
-                ),
+                embed: cx
+                    .named_tensor(
+                        text.child("embed_tokens").leaf("weight"),
+                        vec![dims.vocab, dims.hidden],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 blocks,
                 final_norm_weight,
                 final_norm_bias,
@@ -243,7 +251,7 @@ impl Gemma3 {
         }
     }
 
-    fn block(l: usize, d: &Gemma3Dims, dtype: DType, cx: &mut Graph) -> Gemma3Layer {
+    fn block(l: usize, d: &Gemma3Dims, weight_storage: DType, cx: &mut Graph) -> Gemma3Layer {
         let local = d.is_local(l);
         let ns = Namespace::root()
             .child("language_model")
@@ -254,7 +262,10 @@ impl Gemma3 {
         let mlp = ns.child("mlp");
         let rms = |ns: &Namespace, cx: &mut Graph| {
             (
-                Some(cx.named_tensor((ns).leaf("weight"), vec![d.hidden], dtype)),
+                Some(
+                    cx.named_tensor((ns).leaf("weight"), vec![d.hidden], weight_storage)
+                        .cast(DType::F32),
+                ),
                 None,
                 d.rms_eps,
             )
@@ -281,53 +292,75 @@ impl Gemma3 {
                 post_ff_norm_weight,
                 post_ff_norm_bias,
                 post_ff_norm_epsilon,
-                wq_weight: cx.named_tensor(
-                    attn.child("q_proj").leaf("weight"),
-                    vec![d.hidden, d.n_heads * d.head_dim],
-                    dtype,
-                ),
+                wq_weight: cx
+                    .named_tensor(
+                        attn.child("q_proj").leaf("weight"),
+                        vec![d.hidden, d.n_heads * d.head_dim],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 wq_bias: None,
-                wk_weight: cx.named_tensor(
-                    attn.child("k_proj").leaf("weight"),
-                    vec![d.hidden, d.kv_dim()],
-                    dtype,
-                ),
+                wk_weight: cx
+                    .named_tensor(
+                        attn.child("k_proj").leaf("weight"),
+                        vec![d.hidden, d.kv_dim()],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 wk_bias: None,
-                wv_weight: cx.named_tensor(
-                    attn.child("v_proj").leaf("weight"),
-                    vec![d.hidden, d.kv_dim()],
-                    dtype,
-                ),
+                wv_weight: cx
+                    .named_tensor(
+                        attn.child("v_proj").leaf("weight"),
+                        vec![d.hidden, d.kv_dim()],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 wv_bias: None,
-                wo_weight: cx.named_tensor(
-                    attn.child("o_proj").leaf("weight"),
-                    vec![d.n_heads * d.head_dim, d.hidden],
-                    dtype,
-                ),
+                wo_weight: cx
+                    .named_tensor(
+                        attn.child("o_proj").leaf("weight"),
+                        vec![d.n_heads * d.head_dim, d.hidden],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 wo_bias: None,
                 q_norm: cx
-                    .named_tensor(attn.child("q_norm").leaf("weight"), vec![d.head_dim], dtype)
+                    .named_tensor(
+                        attn.child("q_norm").leaf("weight"),
+                        vec![d.head_dim],
+                        weight_storage,
+                    )
                     .cast(DType::F32),
                 k_norm: cx
-                    .named_tensor(attn.child("k_norm").leaf("weight"), vec![d.head_dim], dtype)
+                    .named_tensor(
+                        attn.child("k_norm").leaf("weight"),
+                        vec![d.head_dim],
+                        weight_storage,
+                    )
                     .cast(DType::F32),
-                gate_weight: cx.named_tensor(
-                    mlp.child("gate_proj").leaf("weight"),
-                    vec![d.hidden, d.intermediate],
-                    dtype,
-                ),
+                gate_weight: cx
+                    .named_tensor(
+                        mlp.child("gate_proj").leaf("weight"),
+                        vec![d.hidden, d.intermediate],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 gate_bias: None,
-                up_weight: cx.named_tensor(
-                    mlp.child("up_proj").leaf("weight"),
-                    vec![d.hidden, d.intermediate],
-                    dtype,
-                ),
+                up_weight: cx
+                    .named_tensor(
+                        mlp.child("up_proj").leaf("weight"),
+                        vec![d.hidden, d.intermediate],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 up_bias: None,
-                down_weight: cx.named_tensor(
-                    mlp.child("down_proj").leaf("weight"),
-                    vec![d.intermediate, d.hidden],
-                    dtype,
-                ),
+                down_weight: cx
+                    .named_tensor(
+                        mlp.child("down_proj").leaf("weight"),
+                        vec![d.intermediate, d.hidden],
+                        weight_storage,
+                    )
+                    .cast(DType::F32),
                 down_bias: None,
                 local,
                 window: d.window,

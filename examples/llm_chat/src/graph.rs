@@ -9,7 +9,7 @@ use model_zoo::{
     llama3::{Llama3, Llama3Dims},
     namespace::{Namespace, named_heterogeneous_kv_cache_pool},
     qwen3::{Qwen, QwenDims},
-    qwen3_moe::{Qwen3Moe, Qwen3MoeDims},
+    qwen3_moe::{Qwen3Moe, Qwen3MoeConfig, Qwen3MoeDims},
 };
 use serde_json::Value;
 
@@ -19,28 +19,6 @@ pub enum ModelType {
     Qwen3,
     Gemma3,
     Qwen3Moe,
-}
-
-/// Storage precision for checkpoint-backed model parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum WeightDtype {
-    /// Use the checkpoint's `torch_dtype` declaration.
-    #[default]
-    Checkpoint,
-    F32,
-    F16,
-    Bf16,
-}
-
-impl WeightDtype {
-    pub fn resolve(self, checkpoint: DType) -> DType {
-        match self {
-            Self::Checkpoint => checkpoint,
-            Self::F32 => DType::F32,
-            Self::F16 => DType::F16,
-            Self::Bf16 => DType::Bf16,
-        }
-    }
 }
 
 impl ModelType {
@@ -64,6 +42,8 @@ pub enum ModelConfig {
     Qwen3Moe(Qwen3MoeDims),
 }
 
+/// The dtype `config.json` declares for the checkpoint's weights. The model
+/// declares its weights in this dtype, and loading rejects any other.
 pub fn checkpoint_dtype(root: &Value) -> Result<DType> {
     let config = root.get("text_config").unwrap_or(root);
     let name = config["torch_dtype"]
@@ -363,7 +343,7 @@ impl LlmGraph {
     ) -> Result<Self> {
         ensure!(
             matches!(weight_dtype, DType::F32 | DType::F16 | DType::Bf16),
-            "chat supports F32, F16, and BF16 weight-source storage"
+            "chat supports F32, F16, and BF16 weight storage"
         );
         ensure!(
             capacity > 0
@@ -425,10 +405,10 @@ impl LlmGraph {
         );
         let r = &ropes[0];
         let (logits, caches) = match config {
-            ModelConfig::Llama3(d) => Llama3::init(&mut cx, &d).forward(
+            ModelConfig::Llama3(d) => Llama3::init(&mut cx, &d, weight_dtype).forward(
                 tokens, positions, r.cos, r.sin, r.rot, &pool, gather, scatter,
             ),
-            ModelConfig::Qwen3(d) => Qwen::init(&mut cx, &d).forward(
+            ModelConfig::Qwen3(d) => Qwen::init(&mut cx, &d, weight_dtype).forward(
                 tokens,
                 positions,
                 r.cos,
@@ -438,7 +418,7 @@ impl LlmGraph {
                 gather,
                 scatter,
             ),
-            ModelConfig::Gemma3(d) => Gemma3::init(&mut cx, &d).forward(
+            ModelConfig::Gemma3(d) => Gemma3::init(&mut cx, &d, weight_dtype).forward(
                 tokens,
                 positions,
                 (r.cos, r.sin),
@@ -448,7 +428,15 @@ impl LlmGraph {
                 gather,
                 scatter,
             ),
-            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(&mut cx, &d).forward(
+            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(
+                &mut cx,
+                &d,
+                Qwen3MoeConfig {
+                    weight_storage: weight_dtype,
+                    round_activations_to_bf16: false,
+                },
+            )
+            .forward(
                 tokens, positions, r.cos, r.sin, r.rot, &pool, gather, scatter,
             ),
         };
@@ -478,17 +466,6 @@ impl LlmGraph {
         let mut app_inputs = vec![tokens.id, positions.id, gather.id, scatter.id, last.id];
         app_inputs.extend(state.iter().map(|s| s.input));
         app_inputs.extend(ropes.iter().flat_map(|r| [r.cos.id, r.sin.id, r.rot.id]));
-        // Model arithmetic is authored independently of checkpoint storage.
-        // Adapt only weight ports, before compilation, using visible cast nodes.
-        let weight_ports: Vec<_> = cx
-            .logical
-            .input_specs()
-            .into_iter()
-            .filter(|port| !app_inputs.contains(&port.id))
-            .collect();
-        for port in weight_ports {
-            cx.input_source(port.id, weight_dtype);
-        }
         let parameters = cx
             .logical
             .input_specs()
@@ -674,22 +651,29 @@ mod tests {
                 assert!(!graph.parameters.is_empty());
                 for parameter in &graph.parameters {
                     assert_eq!(logical.value_dtype(parameter.input), dtype);
-                    let consumers: Vec<_> = logical
-                        .petgraph()
-                        .neighbors_directed(
-                            parameter.input,
-                            luminal::prelude::petgraph::Direction::Outgoing,
-                        )
-                        .collect();
-                    assert!(!consumers.is_empty(), "parameter has no model input cast");
-                    assert!(
-                        consumers.into_iter().all(|id| matches!(
-                            logical.value_op(id),
-                            luminal::logical_ir::LogicalOp::Cast(DType::F32)
-                        )),
-                        "{name} {dtype:?}: parameter {} bypassed explicit widening",
-                        parameter.namespace
-                    );
+                    // Selecting rows of a weight moves data in its storage
+                    // dtype; everything else must read it through a widening.
+                    let mut pending = vec![parameter.input];
+                    while let Some(narrow) = pending.pop() {
+                        let consumers: Vec<_> = logical
+                            .petgraph()
+                            .neighbors_directed(
+                                narrow,
+                                luminal::prelude::petgraph::Direction::Outgoing,
+                            )
+                            .collect();
+                        assert!(!consumers.is_empty(), "narrow value is never widened");
+                        for id in consumers {
+                            match logical.value_op(id) {
+                                luminal::logical_ir::LogicalOp::Cast(DType::F32) => {}
+                                luminal::logical_ir::LogicalOp::Gather => pending.push(id),
+                                op => panic!(
+                                    "{name} {dtype:?}: parameter {} bypassed explicit widening: {op:?}",
+                                    parameter.namespace
+                                ),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -711,7 +695,11 @@ mod tests {
                 for node in graph.graph.logical.petgraph().node_weights() {
                     if matches!(node.dtype, DType::F16 | DType::Bf16) {
                         assert!(
-                            matches!(node.op, luminal::graph::LogicalOp::Input { .. }),
+                            matches!(
+                                node.op,
+                                luminal::graph::LogicalOp::Input { .. }
+                                    | luminal::graph::LogicalOp::Gather
+                            ),
                             "narrow storage leaked into model arithmetic: {:?}",
                             node.op
                         );
@@ -728,13 +716,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn weight_dtype_mode_resolves_checkpoint_and_explicit_precisions() {
-        assert_eq!(WeightDtype::Checkpoint.resolve(DType::F16), DType::F16);
-        assert_eq!(WeightDtype::Bf16.resolve(DType::F32), DType::Bf16);
-        assert_eq!(WeightDtype::F16.resolve(DType::F32), DType::F16);
-        assert_eq!(WeightDtype::F32.resolve(DType::Bf16), DType::F32);
-    }
     #[test]
     fn incompatible_checkpoint_architecture_is_rejected_before_loading() {
         let config = serde_json::json!({"model_type":"llama","hidden_size":16,"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":29,"num_hidden_layers":2,"hidden_act":"silu","intermediate_size":24,"rope_theta":10000.,"rms_norm_eps":1e-5,"rope_scaling":{"factor":8.}});

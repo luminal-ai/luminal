@@ -83,7 +83,7 @@ impl Parameter {
             tensor.shape(),
             expected
         );
-        let values = decode_f32(&self.checkpoint_name, tensor)?;
+        let values = decode_f32(&self.checkpoint_name, tensor, self.dtype)?;
         if !self.transpose {
             return TensorData::from_f32(self.dtype, values);
         }
@@ -98,32 +98,42 @@ impl Parameter {
     }
 }
 
-fn decode_f32(name: &str, tensor: &TensorView<'_>) -> Result<Vec<f32>> {
-    Ok(match tensor.dtype() {
-        Dtype::F32 => tensor
+/// Read a tensor's values, requiring it to be stored in the dtype the model
+/// declares. Loading never converts a weight to another dtype.
+fn decode_f32(name: &str, tensor: &TensorView<'_>, declared: DType) -> Result<Vec<f32>> {
+    let stored = match tensor.dtype() {
+        Dtype::F32 => DType::F32,
+        Dtype::F16 => DType::F16,
+        Dtype::BF16 => DType::Bf16,
+        dtype => bail!("{name}: checkpoint dtype {dtype:?} is unsupported by this chat adapter"),
+    };
+    ensure!(
+        stored == declared,
+        "{name}: checkpoint stores {stored:?}, but the model declares {declared:?}"
+    );
+    Ok(match stored {
+        DType::F32 => tensor
             .data()
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect(),
-        Dtype::F16 => tensor
+        DType::F16 => tensor
             .data()
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect(),
-        Dtype::BF16 => tensor
+        DType::Bf16 => tensor
             .data()
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| half::bf16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect(),
-        dtype => {
-            bail!("{name}: checkpoint dtype {dtype:?} is unsupported by this chat adapter")
-        }
+        dtype => unreachable!("{dtype:?} was rejected above"),
     })
 }
 
@@ -276,7 +286,7 @@ fn load_split_expert_bank(
                 tensor.shape(),
                 [rows_per_part, cols]
             );
-            let part = decode_f32(&name, &tensor)?;
+            let part = decode_f32(&name, &tensor, parameter.dtype)?;
             values[offset..offset + part_elements].copy_from_slice(&part);
         }
     }
@@ -299,6 +309,7 @@ mod tests {
     #[test]
     fn checkpoint_mapping_and_non_square_bf16_transpose() {
         let mut parameters = vec![param(true)];
+        parameters[0].dtype = DType::Bf16;
         apply_name_map(
             &mut parameters,
             &[("other.w".into(), "model.proj.weight".into())].into(),
@@ -310,29 +321,46 @@ mod tests {
             .flat_map(|x| half::bf16::from_f32(x).to_bits().to_le_bytes())
             .collect();
         let view = TensorView::new(Dtype::BF16, vec![3, 2], &bytes).unwrap();
-        let TensorData::F32(values) = parameters[0].decode(&view).unwrap() else {
-            panic!()
-        };
-        assert_eq!(values, vec![1., 3., 5., 2., 4., 6.]);
-        assert!(param(false).decode(&view).is_err());
-        assert!(apply_name_map(&mut parameters, &[("x".into(), "unknown".into())].into()).is_err());
-
-        let mut native = param(false);
-        native.dtype = DType::Bf16;
-        let f32_bytes: Vec<_> = [1f32, 2., 3., 4., 5., 6.]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let view = TensorView::new(Dtype::F32, vec![2, 3], &f32_bytes).unwrap();
-        let TensorData::BF16(values) = native.decode(&view).unwrap() else {
+        let TensorData::BF16(values) = parameters[0].decode(&view).unwrap() else {
             panic!()
         };
         assert_eq!(
             values,
-            (1..=6)
-                .map(|x| half::bf16::from_f32(x as f32).to_bits())
-                .collect::<Vec<_>>()
+            [1., 3., 5., 2., 4., 6.].map(|x| half::bf16::from_f32(x).to_bits())
         );
+        let mut wrong_shape = param(false);
+        wrong_shape.dtype = DType::Bf16;
+        let error = wrong_shape.decode(&view).unwrap_err().to_string();
+        assert!(error.contains("checkpoint shape"), "{error}");
+        assert!(apply_name_map(&mut parameters, &[("x".into(), "unknown".into())].into()).is_err());
+    }
+
+    #[test]
+    fn a_tensor_stored_in_another_dtype_is_rejected() {
+        let floats = [
+            (Dtype::F32, DType::F32),
+            (Dtype::F16, DType::F16),
+            (Dtype::BF16, DType::Bf16),
+        ];
+        for (stored, stored_dtype) in floats {
+            let bytes = vec![0; 6 * stored_dtype.bits() / 8];
+            let view = TensorView::new(stored, vec![2, 3], &bytes).unwrap();
+            for (_, declared) in floats {
+                let mut parameter = param(false);
+                parameter.dtype = declared;
+                let result = parameter.decode(&view);
+                if declared == stored_dtype {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "checkpoint.w: checkpoint stores {stored_dtype:?}, but the model declares {declared:?}"
+                        )
+                    );
+                }
+            }
+        }
     }
 }
 

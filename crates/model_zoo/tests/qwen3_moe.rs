@@ -1,7 +1,7 @@
 use luminal::prelude::*;
 use model_zoo::namespace::{Namespace, named_kv_cache_pool};
 
-use model_zoo::qwen3_moe::{Qwen3Moe, Qwen3MoeDims};
+use model_zoo::qwen3_moe::{Qwen3Moe, Qwen3MoeConfig, Qwen3MoeDims};
 
 fn static_dims(tensor: GraphTensor) -> Vec<usize> {
     tensor
@@ -31,7 +31,14 @@ fn qwen3_30b_a3b_full_forward_contract_builds() {
     const SLOTS: usize = 2;
     let d = Qwen3MoeDims::qwen3_30b_a3b();
     let mut cx = Graph::new();
-    let model = Qwen3Moe::init(&mut cx, &d);
+    let model = Qwen3Moe::init(
+        &mut cx,
+        &d,
+        Qwen3MoeConfig {
+            weight_storage: DType::F32,
+            round_activations_to_bf16: false,
+        },
+    );
     let token = cx.tensor(vec![1], DType::Int);
     let q_pos = cx.tensor(vec![1], DType::Int);
     let rope_cos = cx.tensor(vec![1, d.head_dim], DType::F32);
