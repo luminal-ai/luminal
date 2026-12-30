@@ -9,7 +9,7 @@ use model_zoo::{
     llama3::{Llama3, Llama3Dims},
     namespace::{Namespace, named_heterogeneous_kv_cache_pool},
     qwen3::{Qwen, QwenDims},
-    qwen3_moe::{Qwen3Moe, Qwen3MoeDims},
+    qwen3_moe::{Qwen3Moe, Qwen3MoeConfig, Qwen3MoeDims},
 };
 use serde_json::Value;
 
@@ -448,7 +448,15 @@ impl LlmGraph {
                 gather,
                 scatter,
             ),
-            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(&mut cx, &d, weight_dtype).forward(
+            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(
+                &mut cx,
+                &d,
+                Qwen3MoeConfig {
+                    weight_storage: weight_dtype,
+                    round_activations_to_bf16: false,
+                },
+            )
+            .forward(
                 tokens, positions, r.cos, r.sin, r.rot, &pool, gather, scatter,
             ),
         };
@@ -663,22 +671,29 @@ mod tests {
                 assert!(!graph.parameters.is_empty());
                 for parameter in &graph.parameters {
                     assert_eq!(logical.value_dtype(parameter.input), dtype);
-                    let consumers: Vec<_> = logical
-                        .petgraph()
-                        .neighbors_directed(
-                            parameter.input,
-                            luminal::prelude::petgraph::Direction::Outgoing,
-                        )
-                        .collect();
-                    assert!(!consumers.is_empty(), "parameter has no model input cast");
-                    assert!(
-                        consumers.into_iter().all(|id| matches!(
-                            logical.value_op(id),
-                            luminal::logical_ir::LogicalOp::Cast(DType::F32)
-                        )),
-                        "{name} {dtype:?}: parameter {} bypassed explicit widening",
-                        parameter.namespace
-                    );
+                    // Selecting rows of a weight moves data in its storage
+                    // dtype; everything else must read it through a widening.
+                    let mut pending = vec![parameter.input];
+                    while let Some(narrow) = pending.pop() {
+                        let consumers: Vec<_> = logical
+                            .petgraph()
+                            .neighbors_directed(
+                                narrow,
+                                luminal::prelude::petgraph::Direction::Outgoing,
+                            )
+                            .collect();
+                        assert!(!consumers.is_empty(), "narrow value is never widened");
+                        for id in consumers {
+                            match logical.value_op(id) {
+                                luminal::logical_ir::LogicalOp::Cast(DType::F32) => {}
+                                luminal::logical_ir::LogicalOp::Gather => pending.push(id),
+                                op => panic!(
+                                    "{name} {dtype:?}: parameter {} bypassed explicit widening: {op:?}",
+                                    parameter.namespace
+                                ),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -700,7 +715,11 @@ mod tests {
                 for node in graph.graph.logical.petgraph().node_weights() {
                     if matches!(node.dtype, DType::F16 | DType::Bf16) {
                         assert!(
-                            matches!(node.op, luminal::graph::LogicalOp::Input { .. }),
+                            matches!(
+                                node.op,
+                                luminal::graph::LogicalOp::Input { .. }
+                                    | luminal::graph::LogicalOp::Gather
+                            ),
                             "narrow storage leaked into model arithmetic: {:?}",
                             node.op
                         );

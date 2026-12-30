@@ -23,12 +23,19 @@ fn run() -> anyhow::Result<()> {
     use luminal_nn::{rope_pairing_matrix, rope_tables_split_half};
     use model_zoo::namespace::{Namespace, named_kv_cache_pool};
 
-    use model_zoo::qwen3_moe::{Qwen3Moe, Qwen3MoeDims};
+    use model_zoo::qwen3_moe::{Qwen3Moe, Qwen3MoeConfig, Qwen3MoeDims};
 
     const SLOTS: usize = 4;
     let dims = Qwen3MoeDims::qwen3_30b_a3b();
     let mut cx = Graph::new();
-    let model = Qwen3Moe::init_with_dtype(&mut cx, &dims, DType::Bf16);
+    let model = Qwen3Moe::init(
+        &mut cx,
+        &dims,
+        Qwen3MoeConfig {
+            weight_storage: DType::Bf16,
+            round_activations_to_bf16: true,
+        },
+    );
     let token = cx.tensor(vec![1], DType::Int);
     let q_pos = cx.tensor(vec![1], DType::Int);
     let rope_cos = cx.tensor(vec![1, dims.head_dim], DType::F32);
