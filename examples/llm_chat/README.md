@@ -11,15 +11,12 @@ tokenization, sampling, CLI, and session logic in the `llm_chat` library:
 cargo run --release -p llm_chat_cuda -- \
   --model llama3 --checkpoint /path/to/Meta-Llama-3-8B-Instruct
 
-# Apple GPU on macOS:
-cargo run --release -p llm_chat_metal -- \
-
 # No local checkpoint: download the validated repo for --model.
 cargo run --release -p llm_chat_cuda -- --model qwen3
 
-# Apple GPU on macOS with a local checkpoint:
+# Apple GPU on macOS, with a checkpoint stored in F16 or F32:
 cargo run --release -p llm_chat_metal -- \
-  --model qwen3 --checkpoint /path/to/Qwen3-0.6B
+  --model qwen3 --checkpoint /path/to/Qwen3-0.6B-f16
 ```
 
 The applications have separate Cargo packages and platform-gated dependencies.
@@ -50,13 +47,14 @@ The checkpoint directory (local or downloaded) must contain:
 The downloader fetches only checkpoint metadata and safetensors weights; it does
 not execute remote model code or supply replacement weights. Prefer a local,
 immutable snapshot for validation. F32, F16, and BF16 checkpoints are supported.
-By default parameter storage follows `config.json`'s `torch_dtype`; use
-`--weight-dtype bf16` to store every supported model's weights in BF16 (or
-`f16`/`f32` to select those modes). Model arithmetic, activations, residuals,
-normalization, KV state, RoPE, and sampling remain F32. The zoo model is built
-with the selected storage dtype: it declares each weight in that dtype and widens
-it to F32 with an explicit cast in the model definition. `--weight-dtype` does not
-change compute precision. Quantized/FP8 checkpoints are unsupported.
+The Metal backend has no BF16 type, so BF16 checkpoints run only on CUDA. That
+includes every default `--repo` below.
+
+The zoo model declares each weight in `config.json`'s `torch_dtype` and widens it
+to F32 with an explicit cast in the model definition. Loading never converts
+weights: a tensor stored in any other dtype is an error. Model arithmetic,
+activations, residuals, normalization, KV state, RoPE, and sampling are F32.
+Quantized/FP8 checkpoints are unsupported.
 
 ## Model selection
 
@@ -175,7 +173,6 @@ Useful options:
 --checkpoint DIR        local checkpoint directory; omit to download
 --repo ID               Hugging Face repo to download (default per --model)
 --revision REV          branch, tag, or commit to download
---weight-dtype MODE     checkpoint (default), bf16, f16, or f32
 --max-context 2048       maximum total tokens in the cache
 --prefill-chunk 128      prompt tokens per execution
 --max-new-tokens 256     generation limit per turn

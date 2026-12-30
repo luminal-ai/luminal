@@ -21,28 +21,6 @@ pub enum ModelType {
     Qwen3Moe,
 }
 
-/// Storage precision for checkpoint-backed model parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub enum WeightDtype {
-    /// Use the checkpoint's `torch_dtype` declaration.
-    #[default]
-    Checkpoint,
-    F32,
-    F16,
-    Bf16,
-}
-
-impl WeightDtype {
-    pub fn resolve(self, checkpoint: DType) -> DType {
-        match self {
-            Self::Checkpoint => checkpoint,
-            Self::F32 => DType::F32,
-            Self::F16 => DType::F16,
-            Self::Bf16 => DType::Bf16,
-        }
-    }
-}
-
 impl ModelType {
     /// Hugging Face repository used when `--checkpoint` is omitted. These are
     /// the configurations validated for each adapter; a different size of the
@@ -64,6 +42,8 @@ pub enum ModelConfig {
     Qwen3Moe(Qwen3MoeDims),
 }
 
+/// The dtype `config.json` declares for the checkpoint's weights. The model
+/// declares its weights in this dtype, and loading rejects any other.
 pub fn checkpoint_dtype(root: &Value) -> Result<DType> {
     let config = root.get("text_config").unwrap_or(root);
     let name = config["torch_dtype"]
@@ -736,13 +716,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn weight_dtype_mode_resolves_checkpoint_and_explicit_precisions() {
-        assert_eq!(WeightDtype::Checkpoint.resolve(DType::F16), DType::F16);
-        assert_eq!(WeightDtype::Bf16.resolve(DType::F32), DType::Bf16);
-        assert_eq!(WeightDtype::F16.resolve(DType::F32), DType::F16);
-        assert_eq!(WeightDtype::F32.resolve(DType::Bf16), DType::F32);
-    }
     #[test]
     fn incompatible_checkpoint_architecture_is_rejected_before_loading() {
         let config = serde_json::json!({"model_type":"llama","hidden_size":16,"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":29,"num_hidden_layers":2,"hidden_act":"silu","intermediate_size":24,"rope_theta":10000.,"rms_norm_eps":1e-5,"rope_scaling":{"factor":8.}});

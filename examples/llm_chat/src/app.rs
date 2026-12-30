@@ -3,7 +3,7 @@ use crate::{
     Inputs,
     backend::Backend,
     checkpoint,
-    graph::{LlmGraph, ModelConfig, ModelType, WeightDtype, checkpoint_dtype},
+    graph::{LlmGraph, ModelConfig, ModelType, checkpoint_dtype},
     hf,
     sampling::Sampler,
     session::{GenerationTimings, Session},
@@ -23,9 +23,6 @@ use std::{
 struct Args {
     #[arg(long, value_enum)]
     model: ModelType,
-    /// Parameter storage dtype. `checkpoint` follows config.json's torch_dtype.
-    #[arg(long, value_enum, default_value_t = WeightDtype::Checkpoint)]
-    weight_dtype: WeightDtype,
     /// Local Hugging Face checkpoint directory (config, tokenizer, safetensors).
     /// When omitted, the checkpoint is downloaded from the Hugging Face Hub.
     #[arg(long)]
@@ -105,7 +102,7 @@ fn run<B: Backend>(
         );
     }
     let model = ModelConfig::from_checkpoint(args.model, &config)?;
-    let dtype = args.weight_dtype.resolve(checkpoint_dtype(&config)?);
+    let dtype = checkpoint_dtype(&config)?;
     let tokenizer = ChatTokenizer::load(&checkpoint_dir, &config)?;
     let mut graph =
         LlmGraph::build_with_parameter_dtype(model, dtype, args.max_context, args.prefill_chunk)?;
@@ -306,23 +303,6 @@ fn print_timings(timing: &GenerationTimings) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cli_accepts_bf16_for_every_model() {
-        for model in ["llama3", "qwen3", "gemma3", "qwen3-moe"] {
-            let args = Args::try_parse_from([
-                "llm_chat",
-                "--model",
-                model,
-                "--weight-dtype",
-                "bf16",
-                "--checkpoint",
-                "/tmp/checkpoint",
-            ])
-            .unwrap();
-            assert_eq!(args.weight_dtype, WeightDtype::Bf16);
-        }
-    }
 
     #[test]
     fn profiling_toggle_is_not_an_option() {
