@@ -14,7 +14,7 @@
    (element-stride-reading ?a_lt ?transpose_a (ElementStrideExact (IntLit 1)))
    (element-stride-reading ?b_lt ?transpose_b (ElementStrideExact (IntLit 1)))
    (= ?out_shape (ShapeLit ?dims))
-   (>= (upper-bound-of (expr-list-nth-from-end ?dims 1)) (bigint 2)))
+   (>= (upper-bound-constant-of (expr-list-nth-from-end ?dims 1)) (bigint 2)))
   ((let ?op (LayoutTensorOpLit
      (LayoutTensorCons ?a_lt (LayoutTensorCons ?b_lt (LayoutTensorNil)))
      (LayoutTensorCons ?out_lt (LayoutTensorNil))))
