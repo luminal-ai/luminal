@@ -41,4 +41,7 @@ addopts = "--import-mode=importlib"
 markers = ["slow: full-model or expensive operation coverage requiring explicit selection"]
 
 [dependency-groups]
-dev = ["pytest>=9", "maturin>=1,<2", "expecttest>=0.3", "hypothesis", "pytest-profiling", "pytest-subtests", "transformers>=4.40,<5.11", "diffusers>=0.35", "modal>=1.3.5", "safetensors"]
+# pytest 9.2.0's monkeypatch cannot undo a change to an object that keeps its
+# attributes outside __dict__, such as torch's configs (pytest-dev/pytest#15099).
+# Lift the limit once a release fixes it.
+dev = ["pytest>=9,<9.2", "maturin>=1,<2", "expecttest>=0.3", "hypothesis", "pytest-profiling", "pytest-subtests", "transformers>=4.40,<5.11", "diffusers>=0.35", "modal>=1.3.5", "safetensors"]

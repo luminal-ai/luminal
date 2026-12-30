@@ -23,7 +23,7 @@ if [ "${driver%%.*}" -lt 580 ]; then
 fi
 
 [ -x .venv/bin/python ] || uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python "vllm==0.34.0" "torch==2.14.0" pytest \
+uv pip install --python .venv/bin/python "vllm==0.34.0" "torch==2.14.0" "pytest>=9,<9.2" \
   --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 \
   --extra-index-url https://download.pytorch.org/whl/cu130 \
   --index-strategy unsafe-best-match

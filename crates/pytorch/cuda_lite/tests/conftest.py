@@ -1,19 +1,19 @@
 """CUDA backend tests compare against eager at full float32 with
 deterministic kernels (``backend_test_utils.eager_at_full_precision``), set
-for each test and restored after it, and every test must leave torch's
-settings as it found them (``torch_settings_restored``)."""
+for each test on top of the settings every test starts from
+(``initial_torch_settings``)."""
 
 import os
 
 import pytest
 import torch
-from backend_test_utils import eager_at_full_precision, torch_settings_restored
+from backend_test_utils import eager_at_full_precision, initial_torch_settings
 
-__all__ = ["torch_settings_restored"]
+__all__ = ["initial_torch_settings"]
 
 
 @pytest.fixture(autouse=True)
-def deterministic_full_precision_eager(torch_settings_restored):
+def deterministic_full_precision_eager(initial_torch_settings):
     with eager_at_full_precision(cuda=True, deterministic_algorithms=True):
         yield
 

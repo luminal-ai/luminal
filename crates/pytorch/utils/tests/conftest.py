@@ -3,13 +3,13 @@
 from backend_test_utils import (
     device,
     execution_device,
+    initial_torch_settings,
     reset_dynamo,
-    torch_settings_restored,
 )
 from cuda_xfails import apply_cuda_xfails
 from reference_xfails import apply_reference_xfails
 
-__all__ = ["device", "execution_device", "reset_dynamo", "torch_settings_restored"]
+__all__ = ["device", "execution_device", "initial_torch_settings", "reset_dynamo"]
 
 
 def pytest_configure(config):
