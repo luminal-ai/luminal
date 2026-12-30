@@ -141,8 +141,11 @@ impl ConvNdConfig {
         for _ in 1..batch_len {
             patches = patches.merge_dims(0, 1);
         }
+        // The output axes follow the single collapsed batch axis, or start at
+        // 0 when the input has no batch dimension.
+        let first_out = batch_len.min(1);
         for _ in 1..spatial {
-            patches = patches.merge_dims(1, 2);
+            patches = patches.merge_dims(first_out, first_out + 1);
         }
 
         let mut out = patches.finish().matmul(weight.permute(vec![1, 0]));
@@ -442,6 +445,224 @@ mod forward_tests {
                 }
             }
         }
+        for (i, (g, e)) in got.iter().zip(&want).enumerate() {
+            assert!((g - e).abs() < 1e-4, "element {i}: got {g}, want {e}");
+        }
+    }
+
+    /// Naive host-side N-d convolution of one `[ci, spatial...]` sample.
+    /// Weight layout is `(co, ci * kernel_elements)`, ci-major then row-major
+    /// over the kernel window. Returns `[co, out_spatial...]` flattened.
+    #[allow(clippy::too_many_arguments)]
+    fn naive_conv_unbatched(
+        x: &[f32],
+        ci: usize,
+        spatial: &[usize],
+        w: &[f32],
+        co: usize,
+        bias: Option<&[f32]>,
+        kernel: &[usize],
+        stride: &[usize],
+        dilation: &[usize],
+        padding: &[usize],
+    ) -> (Vec<usize>, Vec<f32>) {
+        let n = spatial.len();
+        let out: Vec<usize> = (0..n)
+            .map(|d| {
+                (spatial[d] + 2 * padding[d] - dilation[d] * (kernel[d] - 1) - 1) / stride[d] + 1
+            })
+            .collect();
+        let out_len: usize = out.iter().product();
+        let k_len: usize = kernel.iter().product();
+        let in_len: usize = spatial.iter().product();
+        let unravel = |mut i: usize, dims: &[usize]| {
+            let mut idx = vec![0; dims.len()];
+            for d in (0..dims.len()).rev() {
+                idx[d] = i % dims[d];
+                i /= dims[d];
+            }
+            idx
+        };
+        let mut want = vec![0.0f32; co * out_len];
+        for o in 0..co {
+            for op in 0..out_len {
+                let oi = unravel(op, &out);
+                let mut acc = bias.map_or(0.0, |b| b[o]);
+                for c in 0..ci {
+                    for kp in 0..k_len {
+                        let ki = unravel(kp, kernel);
+                        let mut flat = 0usize;
+                        let mut inside = true;
+                        for d in 0..n {
+                            let pos = (oi[d] * stride[d] + ki[d] * dilation[d]) as isize
+                                - padding[d] as isize;
+                            if pos < 0 || pos >= spatial[d] as isize {
+                                inside = false;
+                                break;
+                            }
+                            flat = flat * spatial[d] + pos as usize;
+                        }
+                        if inside {
+                            acc += x[c * in_len + flat] * w[(o * ci + c) * k_len + kp];
+                        }
+                    }
+                }
+                want[o * out_len + op] = acc;
+            }
+        }
+        (out, want)
+    }
+
+    /// Runs `conv_nd` on the reference runtime for an input of `in_shape`.
+    fn run_conv(
+        in_shape: &[usize],
+        co: usize,
+        with_bias: bool,
+        config: &ConvNdConfig,
+        x_data: &[f32],
+        w_data: &[f32],
+        b_data: &[f32],
+    ) -> (Vec<usize>, Vec<f32>) {
+        let ci = in_shape[in_shape.len() - config.kernel.len() - 1];
+        let k_len: usize = config.kernel.iter().product();
+        let mut cx = Graph::new();
+        let x = cx.tensor(in_shape.to_vec(), DType::F32);
+        let weight = cx.tensor(vec![co, ci * k_len], DType::F32);
+        let bias = with_bias.then(|| cx.tensor(vec![co], DType::F32));
+        let out = conv_nd(x, weight, bias, config);
+        let out_shape: Vec<usize> = out.dims().iter().map(|d| d.to_usize().unwrap()).collect();
+        let mut inputs = vec![
+            (x.id, x_data.to_vec().into()),
+            (weight.id, w_data.to_vec().into()),
+        ];
+        if let Some(bias) = bias {
+            inputs.push((bias.id, b_data.to_vec().into()));
+        }
+        let rt = luminal_reference::harness::run_reference(&cx, &inputs);
+        (out_shape, rt.get_f32(out.id).unwrap().clone())
+    }
+
+    fn check_unbatched(
+        ci: usize,
+        co: usize,
+        spatial: &[usize],
+        kernel: &[usize],
+        stride: &[usize],
+        dilation: &[usize],
+        padding: &[usize],
+    ) {
+        let k_len: usize = kernel.iter().product();
+        let in_len: usize = spatial.iter().product();
+        let x_data: Vec<f32> = (0..ci * in_len).map(|i| (i as f32 * 0.13).sin()).collect();
+        let w_data: Vec<f32> = (0..co * ci * k_len)
+            .map(|i| (i as f32 * 0.29).cos())
+            .collect();
+        let b_data: Vec<f32> = (0..co).map(|i| 0.5 - i as f32 * 0.25).collect();
+        let config = ConvNdConfig::new(kernel, stride, dilation, padding);
+
+        let mut in_shape = vec![ci];
+        in_shape.extend_from_slice(spatial);
+        let (shape, got) = run_conv(&in_shape, co, true, &config, &x_data, &w_data, &b_data);
+
+        let (out, want) = naive_conv_unbatched(
+            &x_data,
+            ci,
+            spatial,
+            &w_data,
+            co,
+            Some(&b_data),
+            kernel,
+            stride,
+            dilation,
+            padding,
+        );
+        let mut want_shape = vec![co];
+        want_shape.extend_from_slice(&out);
+        assert_eq!(shape, want_shape);
+        assert_eq!(shape, config.infer_output_shape(&in_shape, ci, co));
+        assert_eq!(got.len(), want.len());
+        for (i, (g, e)) in got.iter().zip(&want).enumerate() {
+            assert!((g - e).abs() < 1e-4, "element {i}: got {g}, want {e}");
+        }
+
+        // Same input with a leading batch dimension of 1 gives the same values.
+        let mut batched_shape = vec![1];
+        batched_shape.extend_from_slice(&in_shape);
+        let (b_shape, batched) =
+            run_conv(&batched_shape, co, true, &config, &x_data, &w_data, &b_data);
+        assert_eq!(b_shape[0], 1);
+        assert_eq!(&b_shape[1..], &shape[..]);
+        assert_eq!(got, batched);
+    }
+
+    /// Unbatched `[ci, h, w]` input with stride, dilation, padding and bias.
+    #[test]
+    fn convnd_2d_unbatched_matches_naive() {
+        check_unbatched(3, 4, &[7, 6], &[3, 2], &[2, 1], &[1, 2], &[1, 0]);
+    }
+
+    /// Unbatched `[ci, d, h, w]` input.
+    #[test]
+    fn convnd_3d_unbatched_matches_naive() {
+        check_unbatched(
+            2,
+            3,
+            &[4, 5, 6],
+            &[2, 3, 2],
+            &[1, 2, 2],
+            &[2, 1, 1],
+            &[0, 1, 1],
+        );
+    }
+
+    /// Unbatched 1-D input still works (it never hit the bad merge).
+    #[test]
+    fn convnd_1d_unbatched_matches_naive() {
+        check_unbatched(2, 3, &[9], &[3], &[2], &[2], &[1]);
+    }
+
+    /// Two batch dimensions: every sample matches the naive convolution.
+    #[test]
+    fn convnd_2d_two_batch_dims_matches_naive() {
+        let (b0, b1, ci, co) = (2usize, 3usize, 2usize, 3usize);
+        let (spatial, kernel, stride, dilation, padding) = (
+            [5usize, 4],
+            [2usize, 3],
+            [1usize, 2],
+            [2usize, 1],
+            [1usize, 1],
+        );
+        let in_len: usize = spatial.iter().product();
+        let k_len: usize = kernel.iter().product();
+        let x_data: Vec<f32> = (0..b0 * b1 * ci * in_len)
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let w_data: Vec<f32> = (0..co * ci * k_len)
+            .map(|i| (i as f32 * 0.31).cos())
+            .collect();
+        let b_data: Vec<f32> = (0..co).map(|i| i as f32 - 1.0).collect();
+        let config = ConvNdConfig::new(kernel, stride, dilation, padding);
+        let in_shape = [b0, b1, ci, spatial[0], spatial[1]];
+        let (shape, got) = run_conv(&in_shape, co, true, &config, &x_data, &w_data, &b_data);
+        assert_eq!(shape, config.infer_output_shape(&in_shape, ci, co));
+        let mut want = Vec::new();
+        for s in 0..b0 * b1 {
+            let sample = &x_data[s * ci * in_len..(s + 1) * ci * in_len];
+            let (_, w) = naive_conv_unbatched(
+                sample,
+                ci,
+                &spatial,
+                &w_data,
+                co,
+                Some(&b_data),
+                &kernel,
+                &stride,
+                &dilation,
+                &padding,
+            );
+            want.extend(w);
+        }
+        assert_eq!(got.len(), want.len());
         for (i, (g, e)) in got.iter().zip(&want).enumerate() {
             assert!((g - e).abs() < 1e-4, "element {i}: got {g}, want {e}");
         }
