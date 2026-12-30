@@ -261,12 +261,11 @@ fn bf16_rounding_boundaries_survive_cublas_selection_and_zero_bias() {
 }
 
 #[test]
-fn f16_weight_source_is_widened_before_f32_linear() {
+fn f16_weight_is_widened_before_f32_linear() {
     let mut graph = Graph::new();
     let input = graph.tensor(vec![8, 8], DType::F32);
-    let weight_port = graph.named_tensor("weight", vec![8, 8], DType::F32);
-    let output = luminal_nn::linear(input, weight_port, None);
-    let source = graph.input_source(weight_port.id, DType::F16);
+    let weight = graph.named_tensor("weight", vec![8, 8], DType::F16);
+    let output = luminal_nn::linear(input, weight.cast(DType::F32), None);
     let weights = HostBuffer::new(
         PlanDtype::F16,
         (0..64)
@@ -276,7 +275,7 @@ fn f16_weight_source_is_widened_before_f32_linear() {
     .unwrap();
     let inputs = FxHashMap::from_iter([
         (input.id, HostBuffer::from(vec![256.0; 64])),
-        (source.id, weights),
+        (weight.id, weights),
     ]);
     for library in [false, true] {
         let (actual, _) = run(&graph, output.id, inputs.clone(), library);

@@ -97,25 +97,37 @@ pub struct Qwen3MoeFfn {
 }
 
 impl Qwen3MoeFfn {
-    fn new(mlp: &Namespace, d: &Qwen3MoeDims, dtype: DType, cx: &mut Graph) -> Self {
+    fn new(
+        mlp: &Namespace,
+        d: &Qwen3MoeDims,
+        storage: DType,
+        dtype: DType,
+        cx: &mut Graph,
+    ) -> Self {
         let experts = mlp.child("experts");
         Self {
-            router_weight: cx.named_tensor(
-                mlp.child("gate").leaf("weight"),
-                vec![d.hidden, d.experts],
-                dtype,
-            ),
+            router_weight: cx
+                .named_tensor(
+                    mlp.child("gate").leaf("weight"),
+                    vec![d.hidden, d.experts],
+                    storage,
+                )
+                .cast(dtype),
             router_bias: None,
-            gate_up: cx.named_tensor(
-                experts.leaf("gate_up_proj"),
-                vec![d.experts, 2 * d.moe_intermediate, d.hidden],
-                dtype,
-            ),
-            down: cx.named_tensor(
-                experts.leaf("down_proj"),
-                vec![d.experts, d.hidden, d.moe_intermediate],
-                dtype,
-            ),
+            gate_up: cx
+                .named_tensor(
+                    experts.leaf("gate_up_proj"),
+                    vec![d.experts, 2 * d.moe_intermediate, d.hidden],
+                    storage,
+                )
+                .cast(dtype),
+            down: cx
+                .named_tensor(
+                    experts.leaf("down_proj"),
+                    vec![d.experts, d.hidden, d.moe_intermediate],
+                    storage,
+                )
+                .cast(dtype),
             top_k: d.top_k,
             intermediate: d.moe_intermediate,
         }
@@ -173,7 +185,7 @@ pub struct Qwen3MoeBlock {
 }
 
 impl Qwen3MoeBlock {
-    fn new(l: usize, d: &Qwen3MoeDims, dtype: DType, cx: &mut Graph) -> Self {
+    fn new(l: usize, d: &Qwen3MoeDims, storage: DType, dtype: DType, cx: &mut Graph) -> Self {
         let ns = Namespace::root().child("model").child("layers").index(l);
         let attn = ns.child("self_attn");
         let mlp = ns.child("mlp");
@@ -182,53 +194,73 @@ impl Qwen3MoeBlock {
                 cx.named_tensor(
                     ns.child("input_layernorm").leaf("weight"),
                     vec![d.hidden],
-                    dtype,
+                    storage,
                 )
+                .cast(dtype)
                 .cast(DType::F32),
             ),
             attn_norm_bias: None,
             attn_norm_epsilon: d.rms_eps,
-            wq_weight: cx.named_tensor(
-                attn.child("q_proj").leaf("weight"),
-                vec![d.hidden, d.q_dim()],
-                dtype,
-            ),
+            wq_weight: cx
+                .named_tensor(
+                    attn.child("q_proj").leaf("weight"),
+                    vec![d.hidden, d.q_dim()],
+                    storage,
+                )
+                .cast(dtype),
             wq_bias: None,
-            wk_weight: cx.named_tensor(
-                attn.child("k_proj").leaf("weight"),
-                vec![d.hidden, d.kv_dim()],
-                dtype,
-            ),
+            wk_weight: cx
+                .named_tensor(
+                    attn.child("k_proj").leaf("weight"),
+                    vec![d.hidden, d.kv_dim()],
+                    storage,
+                )
+                .cast(dtype),
             wk_bias: None,
-            wv_weight: cx.named_tensor(
-                attn.child("v_proj").leaf("weight"),
-                vec![d.hidden, d.kv_dim()],
-                dtype,
-            ),
+            wv_weight: cx
+                .named_tensor(
+                    attn.child("v_proj").leaf("weight"),
+                    vec![d.hidden, d.kv_dim()],
+                    storage,
+                )
+                .cast(dtype),
             wv_bias: None,
-            wo_weight: cx.named_tensor(
-                attn.child("o_proj").leaf("weight"),
-                vec![d.q_dim(), d.hidden],
-                dtype,
-            ),
+            wo_weight: cx
+                .named_tensor(
+                    attn.child("o_proj").leaf("weight"),
+                    vec![d.q_dim(), d.hidden],
+                    storage,
+                )
+                .cast(dtype),
             wo_bias: None,
             q_norm: cx
-                .named_tensor(attn.child("q_norm").leaf("weight"), vec![d.head_dim], dtype)
+                .named_tensor(
+                    attn.child("q_norm").leaf("weight"),
+                    vec![d.head_dim],
+                    storage,
+                )
+                .cast(dtype)
                 .cast(DType::F32),
             k_norm: cx
-                .named_tensor(attn.child("k_norm").leaf("weight"), vec![d.head_dim], dtype)
+                .named_tensor(
+                    attn.child("k_norm").leaf("weight"),
+                    vec![d.head_dim],
+                    storage,
+                )
+                .cast(dtype)
                 .cast(DType::F32),
             ffn_norm_weight: Some(
                 cx.named_tensor(
                     ns.child("post_attention_layernorm").leaf("weight"),
                     vec![d.hidden],
-                    dtype,
+                    storage,
                 )
+                .cast(dtype)
                 .cast(DType::F32),
             ),
             ffn_norm_bias: None,
             ffn_norm_epsilon: d.rms_eps,
-            moe: Qwen3MoeFfn::new(&mlp, d, dtype, cx),
+            moe: Qwen3MoeFfn::new(&mlp, d, storage, dtype, cx),
             n_heads: d.n_heads,
             n_kv_heads: d.n_kv_heads,
             head_dim: d.head_dim,
@@ -312,25 +344,36 @@ pub struct Qwen3Moe {
 }
 
 impl Qwen3Moe {
-    pub fn init(cx: &mut Graph, dims: &Qwen3MoeDims) -> Self {
-        Self::init_with_dtype(cx, dims, DType::F32)
+    /// F32 arithmetic. Each weight is declared in `weight_storage` and
+    /// widened to F32 by an explicit cast.
+    pub fn init(cx: &mut Graph, dims: &Qwen3MoeDims, weight_storage: DType) -> Self {
+        Self::build(cx, dims, weight_storage, DType::F32)
     }
 
+    /// Weights declared and resident in `dtype`. With BF16, projections
+    /// round their F32 input to BF16 and accumulate in F32 (see `linear`).
     pub fn init_with_dtype(cx: &mut Graph, dims: &Qwen3MoeDims, dtype: DType) -> Self {
+        Self::build(cx, dims, dtype, dtype)
+    }
+
+    /// Each weight is declared in `storage` and cast to `dtype`.
+    fn build(cx: &mut Graph, dims: &Qwen3MoeDims, storage: DType, dtype: DType) -> Self {
         assert!(matches!(dtype, DType::F32 | DType::Bf16));
         let blocks = (0..dims.layers)
-            .map(|l| Qwen3MoeBlock::new(l, dims, dtype, cx))
+            .map(|l| Qwen3MoeBlock::new(l, dims, storage, dtype, cx))
             .collect();
         Self {
             dims: dims.clone(),
-            embed: cx.named_tensor(
-                Namespace::root()
-                    .child("model")
-                    .child("embed_tokens")
-                    .leaf("weight"),
-                vec![dims.vocab, dims.hidden],
-                dtype,
-            ),
+            embed: cx
+                .named_tensor(
+                    Namespace::root()
+                        .child("model")
+                        .child("embed_tokens")
+                        .leaf("weight"),
+                    vec![dims.vocab, dims.hidden],
+                    storage,
+                )
+                .cast(dtype),
             blocks,
             final_norm_weight: Some(
                 cx.named_tensor(
@@ -339,17 +382,20 @@ impl Qwen3Moe {
                         .child("norm")
                         .leaf("weight"),
                     vec![dims.hidden],
-                    dtype,
+                    storage,
                 )
+                .cast(dtype)
                 .cast(DType::F32),
             ),
             final_norm_bias: None,
             final_norm_epsilon: dims.rms_eps,
-            lm_head_weight: cx.named_tensor(
-                Namespace::root().child("lm_head").leaf("weight"),
-                vec![dims.hidden, dims.vocab],
-                dtype,
-            ),
+            lm_head_weight: cx
+                .named_tensor(
+                    Namespace::root().child("lm_head").leaf("weight"),
+                    vec![dims.hidden, dims.vocab],
+                    storage,
+                )
+                .cast(dtype),
             lm_head_bias: None,
         }
     }

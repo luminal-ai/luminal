@@ -28,24 +28,23 @@ Models store parameter tensors and call `luminal_nn` functions directly.
 implementations or precision policy.
 `checkpoint_layout` provides the checkpoint weight-layout conversion helper.
 
-Model weight ports declare the dtype used in arithmetic. Applications attach
-checkpoint sources in a separate step, before compilation. For example, an
-F32 model can consume an F16 checkpoint source through an explicit cast:
+Model builders take the weight storage dtype. Each weight is declared in that
+dtype and cast explicitly to the dtype its arithmetic uses. For example, an
+F32 model consuming an F16 checkpoint:
 
 ```rust
 use luminal::prelude::*;
 let mut graph = Graph::new();
 let input = graph.tensor(vec![2, 3], DType::F32);
-let weight_port = graph.named_tensor("weight", vec![3, 4], DType::F32);
-let output = luminal_nn::linear(input, weight_port, None);
-let checkpoint_source = graph.input_source(weight_port.id, DType::F16);
-// Bind F16 bytes to checkpoint_source.id; weight_port and output remain F32.
+let weight = graph.named_tensor("weight", vec![3, 4], DType::F16);
+let output = luminal_nn::linear(input, weight.cast(DType::F32), None);
+// Bind F16 bytes to weight.id; the cast and output are F32.
 ```
 
-That explicit source conversion is part of the authored model semantics.
-Checkpoint storage dtype alone never authorizes the compiler to change the
-logical arithmetic dtype, and a backend cannot infer a precision policy from
-what a device library happens to support.
+That cast is part of the authored model semantics. Checkpoint storage dtype
+alone never authorizes the compiler to change the logical arithmetic dtype,
+and a backend cannot infer a precision policy from what a device library
+happens to support.
 
 Neither `linear` nor `matmul` casts operands implicitly. Inputs, weights, and
 biases must agree in dtype before invoking `linear`.

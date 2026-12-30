@@ -3,8 +3,8 @@
 //! luminal_nn constructs on the native recorder — no residency markers,
 //! no HLIR and no backend types. Weight-ness is not authored (a weight is
 //! an ordinary named input; storage residency is runtime-binding business).
-//! Weight ports declare FP32 arithmetic. Applications can attach narrower
-//! checkpoint sources with `Graph::input_source`, which records explicit casts.
+//! Weights are declared in the caller's storage dtype and cast explicitly
+//! to FP32, the dtype of all model arithmetic.
 //!
 //! RoPE is the concat-free pairing-matrix spelling ([`luminal_nn::rotary_apply`])
 //! with host-precomputed tables — the rejoin-divergence workaround — and
@@ -194,23 +194,24 @@ pub struct Qwen {
 }
 
 impl Qwen {
-    pub fn init(cx: &mut Graph, dims: &QwenDims) -> Self {
-        let dtype = DType::F32;
+    pub fn init(cx: &mut Graph, dims: &QwenDims, weight_storage: DType) -> Self {
         let blocks = (0..dims.layers)
-            .map(|l| Self::block(l, dims, dtype, cx))
+            .map(|l| Self::block(l, dims, weight_storage, cx))
             .collect();
         Self {
             dims: dims.clone(),
             // HF stores embed_tokens as (vocab, hidden) — the natural
             // Embedding orientation; embedding_projection is the tied lm head.
-            embed: cx.named_tensor(
-                Namespace::root()
-                    .child("model")
-                    .child("embed_tokens")
-                    .leaf("weight"),
-                vec![dims.vocab, dims.hidden],
-                dtype,
-            ),
+            embed: cx
+                .named_tensor(
+                    Namespace::root()
+                        .child("model")
+                        .child("embed_tokens")
+                        .leaf("weight"),
+                    vec![dims.vocab, dims.hidden],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             blocks,
             final_norm_weight: Some(
                 cx.named_tensor(
@@ -219,8 +220,9 @@ impl Qwen {
                         .child("norm")
                         .leaf("weight"),
                     vec![dims.hidden],
-                    dtype,
-                ),
+                    weight_storage,
+                )
+                .cast(DType::F32),
             ),
             final_norm_bias: None,
             final_norm_epsilon: dims.rms_eps,
@@ -230,72 +232,100 @@ impl Qwen {
     /// Qwen3 uses decoupled head dimensions and learned norm weights.
     /// Weight ports use Luminal's canonical (in, out) orientation;
     /// checkpoint staging transposes HF weights.
-    fn block(l: usize, d: &QwenDims, dtype: DType, cx: &mut Graph) -> QwenLayer {
+    fn block(l: usize, d: &QwenDims, weight_storage: DType, cx: &mut Graph) -> QwenLayer {
         let ns = Namespace::root().child("model").child("layers").index(l);
         let attn = ns.child("self_attn");
         let mlp = ns.child("mlp");
         QwenLayer {
-            attn_norm_weight: Some(cx.named_tensor(
-                ns.child("input_layernorm").leaf("weight"),
-                vec![d.hidden],
-                dtype,
-            )),
+            attn_norm_weight: Some(
+                cx.named_tensor(
+                    ns.child("input_layernorm").leaf("weight"),
+                    vec![d.hidden],
+                    weight_storage,
+                )
+                .cast(DType::F32),
+            ),
             attn_norm_bias: None,
             attn_norm_epsilon: d.rms_eps,
-            wq_weight: cx.named_tensor(
-                attn.child("q_proj").leaf("weight"),
-                vec![d.hidden, d.q_dim()],
-                dtype,
-            ),
+            wq_weight: cx
+                .named_tensor(
+                    attn.child("q_proj").leaf("weight"),
+                    vec![d.hidden, d.q_dim()],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             wq_bias: None,
-            wk_weight: cx.named_tensor(
-                attn.child("k_proj").leaf("weight"),
-                vec![d.hidden, d.kv_dim()],
-                dtype,
-            ),
+            wk_weight: cx
+                .named_tensor(
+                    attn.child("k_proj").leaf("weight"),
+                    vec![d.hidden, d.kv_dim()],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             wk_bias: None,
-            wv_weight: cx.named_tensor(
-                attn.child("v_proj").leaf("weight"),
-                vec![d.hidden, d.kv_dim()],
-                dtype,
-            ),
+            wv_weight: cx
+                .named_tensor(
+                    attn.child("v_proj").leaf("weight"),
+                    vec![d.hidden, d.kv_dim()],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             wv_bias: None,
-            wo_weight: cx.named_tensor(
-                attn.child("o_proj").leaf("weight"),
-                vec![d.q_dim(), d.hidden],
-                dtype,
-            ),
+            wo_weight: cx
+                .named_tensor(
+                    attn.child("o_proj").leaf("weight"),
+                    vec![d.q_dim(), d.hidden],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             wo_bias: None,
             q_norm: cx
-                .named_tensor(attn.child("q_norm").leaf("weight"), vec![d.head_dim], dtype)
+                .named_tensor(
+                    attn.child("q_norm").leaf("weight"),
+                    vec![d.head_dim],
+                    weight_storage,
+                )
                 .cast(DType::F32),
             k_norm: cx
-                .named_tensor(attn.child("k_norm").leaf("weight"), vec![d.head_dim], dtype)
+                .named_tensor(
+                    attn.child("k_norm").leaf("weight"),
+                    vec![d.head_dim],
+                    weight_storage,
+                )
                 .cast(DType::F32),
-            ffn_norm_weight: Some(cx.named_tensor(
-                ns.child("post_attention_layernorm").leaf("weight"),
-                vec![d.hidden],
-                dtype,
-            )),
+            ffn_norm_weight: Some(
+                cx.named_tensor(
+                    ns.child("post_attention_layernorm").leaf("weight"),
+                    vec![d.hidden],
+                    weight_storage,
+                )
+                .cast(DType::F32),
+            ),
             ffn_norm_bias: None,
             ffn_norm_epsilon: d.rms_eps,
-            gate_weight: cx.named_tensor(
-                mlp.child("gate_proj").leaf("weight"),
-                vec![d.hidden, d.intermediate],
-                dtype,
-            ),
+            gate_weight: cx
+                .named_tensor(
+                    mlp.child("gate_proj").leaf("weight"),
+                    vec![d.hidden, d.intermediate],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             gate_bias: None,
-            up_weight: cx.named_tensor(
-                mlp.child("up_proj").leaf("weight"),
-                vec![d.hidden, d.intermediate],
-                dtype,
-            ),
+            up_weight: cx
+                .named_tensor(
+                    mlp.child("up_proj").leaf("weight"),
+                    vec![d.hidden, d.intermediate],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             up_bias: None,
-            down_weight: cx.named_tensor(
-                mlp.child("down_proj").leaf("weight"),
-                vec![d.intermediate, d.hidden],
-                dtype,
-            ),
+            down_weight: cx
+                .named_tensor(
+                    mlp.child("down_proj").leaf("weight"),
+                    vec![d.intermediate, d.hidden],
+                    weight_storage,
+                )
+                .cast(DType::F32),
             down_bias: None,
             n_heads: d.n_heads,
             n_kv_heads: d.n_kv_heads,

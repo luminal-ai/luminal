@@ -28,7 +28,7 @@ fn qwen3_4b_full_forward_contract_builds() {
     const SLOTS: usize = 2;
     let d = QwenDims::qwen3_4b();
     let mut cx = Graph::new();
-    let model = Qwen::init(&mut cx, &d);
+    let model = Qwen::init(&mut cx, &d, DType::F32);
     let token = cx.tensor(vec![1], DType::Int);
     let q_pos = cx.tensor(vec![1], DType::Int);
     let rope_cos = cx.tensor(vec![1, d.head_dim], DType::F32);

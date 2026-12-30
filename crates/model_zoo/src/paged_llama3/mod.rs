@@ -31,7 +31,7 @@ pub struct BatchStep {
 impl BatchStep {
     pub fn build(dims: &Llama3Dims, slots: usize) -> Self {
         let mut cx = Graph::new();
-        let model = Llama3::init(&mut cx, dims);
+        let model = Llama3::init(&mut cx, dims, DType::F32);
         let tokens = cx.tensor(vec![ROWS], DType::Int);
         let rope_cos = cx.tensor(vec![ROWS, dims.head_dim], DType::F32);
         let rope_sin = cx.tensor(vec![ROWS, dims.head_dim], DType::F32);

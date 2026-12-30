@@ -363,7 +363,7 @@ impl LlmGraph {
     ) -> Result<Self> {
         ensure!(
             matches!(weight_dtype, DType::F32 | DType::F16 | DType::Bf16),
-            "chat supports F32, F16, and BF16 weight-source storage"
+            "chat supports F32, F16, and BF16 weight storage"
         );
         ensure!(
             capacity > 0
@@ -425,10 +425,10 @@ impl LlmGraph {
         );
         let r = &ropes[0];
         let (logits, caches) = match config {
-            ModelConfig::Llama3(d) => Llama3::init(&mut cx, &d).forward(
+            ModelConfig::Llama3(d) => Llama3::init(&mut cx, &d, weight_dtype).forward(
                 tokens, positions, r.cos, r.sin, r.rot, &pool, gather, scatter,
             ),
-            ModelConfig::Qwen3(d) => Qwen::init(&mut cx, &d).forward(
+            ModelConfig::Qwen3(d) => Qwen::init(&mut cx, &d, weight_dtype).forward(
                 tokens,
                 positions,
                 r.cos,
@@ -438,7 +438,7 @@ impl LlmGraph {
                 gather,
                 scatter,
             ),
-            ModelConfig::Gemma3(d) => Gemma3::init(&mut cx, &d).forward(
+            ModelConfig::Gemma3(d) => Gemma3::init(&mut cx, &d, weight_dtype).forward(
                 tokens,
                 positions,
                 (r.cos, r.sin),
@@ -448,7 +448,7 @@ impl LlmGraph {
                 gather,
                 scatter,
             ),
-            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(&mut cx, &d).forward(
+            ModelConfig::Qwen3Moe(d) => Qwen3Moe::init(&mut cx, &d, weight_dtype).forward(
                 tokens, positions, r.cos, r.sin, r.rot, &pool, gather, scatter,
             ),
         };
@@ -478,17 +478,6 @@ impl LlmGraph {
         let mut app_inputs = vec![tokens.id, positions.id, gather.id, scatter.id, last.id];
         app_inputs.extend(state.iter().map(|s| s.input));
         app_inputs.extend(ropes.iter().flat_map(|r| [r.cos.id, r.sin.id, r.rot.id]));
-        // Model arithmetic is authored independently of checkpoint storage.
-        // Adapt only weight ports, before compilation, using visible cast nodes.
-        let weight_ports: Vec<_> = cx
-            .logical
-            .input_specs()
-            .into_iter()
-            .filter(|port| !app_inputs.contains(&port.id))
-            .collect();
-        for port in weight_ports {
-            cx.input_source(port.id, weight_dtype);
-        }
         let parameters = cx
             .logical
             .input_specs()

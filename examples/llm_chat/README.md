@@ -53,10 +53,10 @@ immutable snapshot for validation. F32, F16, and BF16 checkpoints are supported.
 By default parameter storage follows `config.json`'s `torch_dtype`; use
 `--weight-dtype bf16` to store every supported model's weights in BF16 (or
 `f16`/`f32` to select those modes). Model arithmetic, activations, residuals,
-normalization, KV state, RoPE, and sampling remain F32. After building the model,
-the application attaches weight sources in the selected storage dtype through
-explicit casts to the model's F32 weight ports. `--weight-dtype` does not change
-compute precision. Quantized/FP8 checkpoints are unsupported.
+normalization, KV state, RoPE, and sampling remain F32. The zoo model is built
+with the selected storage dtype: it declares each weight in that dtype and widens
+it to F32 with an explicit cast in the model definition. `--weight-dtype` does not
+change compute precision. Quantized/FP8 checkpoints are unsupported.
 
 ## Model selection
 

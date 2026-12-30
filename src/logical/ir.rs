@@ -681,27 +681,6 @@ impl LogicalGraph {
             .collect()
     }
 
-    pub(crate) fn input_source(&mut self, port: ValueId, source_dtype: DType) -> ValueId {
-        let Some(node) = self.graph.node_weight(port) else {
-            self.refuse(format!("input_source: unknown port {port:?}"));
-        };
-        let LogicalOp::Input { label } = &node.op else {
-            self.refuse("input_source requires an unbound model input port");
-        };
-        if source_dtype == node.dtype {
-            return port;
-        }
-        let is_float = |dtype| matches!(dtype, DType::F32 | DType::F64 | DType::F16 | DType::Bf16);
-        if !is_float(source_dtype) || !is_float(node.dtype) {
-            self.refuse("input_source dtype adaptation requires floating-point tensors");
-        }
-        let (label, dims, target_dtype) = (label.clone(), node.dims.clone(), node.dtype);
-        self.graph[port].op = LogicalOp::Cast(target_dtype);
-        let source = self.push(LogicalOp::Input { label }, &[], dims, source_dtype);
-        self.graph.add_edge(source, port, InputPort(0));
-        source
-    }
-
     /// Record an op over operand values.
     pub fn op(
         &mut self,
@@ -1456,8 +1435,7 @@ impl LogicalGraph {
     pub fn render(&self, roots: &[ValueId]) -> Result<String, String> {
         let live = self.cone(roots);
         let mut text = String::new();
-        // Preserve the original SSA emission order wherever dependencies allow.
-        // Attaching a checkpoint source can introduce a later-recorded parent.
+        // Emit in dependency order, breaking ties by recording order.
         let mut pending: FxHashMap<_, _> = self
             .graph
             .node_indices()
