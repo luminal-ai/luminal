@@ -24,7 +24,12 @@ fn oversized_products_are_pruned_before_search_and_fused_dot_matches_reference()
     let a = graph.tensor(vec![IntExpr::from('q'), 256.into()], DType::F32);
     let b = graph.tensor(vec![256, 512], DType::F32);
     let output = a.matmul(b);
-    let mut runtime = MetalRuntime::load(&graph).unwrap();
+    // Keep the fused dot: the matmul row would also avoid the oversized product.
+    let mut runtime = MetalRuntime::load_with_registry(
+        &graph,
+        luminal_metal::metal_registry_filtered(|row| row.label() != "MatmulSimdgroup"),
+    )
+    .unwrap();
     let weights: Vec<_> = (0..256 * 512)
         .map(|i| ((i % 7) as f32 - 3.) / 16.)
         .collect();
