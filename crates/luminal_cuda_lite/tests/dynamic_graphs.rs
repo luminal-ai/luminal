@@ -154,6 +154,44 @@ fn dynamic_innermost_reduction_follows_live_geometry() {
     }
 }
 
+/// A symbolic extent over an axis that is not innermost, with 64 known
+/// outputs, splits across 32 slices whatever the live extent, including
+/// extents shorter than the slice count.
+#[test]
+fn dynamic_strided_reduction_splits_across_slices() {
+    const COLS: usize = 64;
+    let mut g = Graph::new();
+    let x = g.tensor(vec![IntExpr::from('b'), IntExpr::from(COLS)], DType::F32);
+    let out = x.sum(vec![0]);
+    let mut rt = CudaRuntime::load(&g).unwrap();
+    rt.search(
+        &luminal::shape::SymbolBounds::from_ranges([('b'.into(), (1, 2000))]).unwrap(),
+        &[('b'.into(), 33)].into_iter().collect(),
+        &Default::default(),
+        &harness_search_options(),
+    )
+    .unwrap();
+    let mut arena_rt = support::allocate_arena(&rt).expect("allocate execution arena");
+    let mut staging_arena_rt = rt.allocate_staging().expect("allocate execution arena");
+    for extent in [33, 2000, 1, 5, 33] {
+        // Multiples of 1/8 whose partial sums are exact in f32.
+        let data: Vec<f32> = (0..extent * COLS)
+            .map(|i| ((i * 37 % 101) as f32 - 50.) / 8.)
+            .collect();
+        let expected: Vec<f32> = (0..COLS)
+            .map(|c| (0..extent).map(|r| data[r * COLS + c]).sum())
+            .collect();
+        rt.set_dim('b', extent);
+        rt.upload(&mut arena_rt, x.id, data).unwrap();
+        rt.execute(arena_rt.arena(), &mut staging_arena_rt).unwrap();
+        assert_eq!(
+            rt.read_f32(&arena_rt, out.id).unwrap(),
+            expected,
+            "{extent}x{COLS}"
+        );
+    }
+}
+
 #[test]
 fn cublas_geometry_changes_rerecord_the_child_every_execution() {
     let mut g = Graph::new();
