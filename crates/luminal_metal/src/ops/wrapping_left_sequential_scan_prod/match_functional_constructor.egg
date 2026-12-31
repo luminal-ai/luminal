@@ -1,0 +1,1 @@
+(constructor LayoutTensorOpWrappingLeftSequentialScanProd (LayoutTensor i64 Layout) LayoutTensorOp)

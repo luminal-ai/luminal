@@ -412,6 +412,30 @@ pub(crate) fn metal_type(dtype: PlanDtype) -> Result<&'static str> {
     })
 }
 
+/// The unsigned type as wide as `dtype`'s storage.
+pub(crate) fn unsigned_type(dtype: PlanDtype) -> Result<&'static str> {
+    Ok(match crate::host_buffer::dtype_bytes(dtype)? {
+        1 => "uchar",
+        2 => "ushort",
+        4 => "uint",
+        8 => "ulong",
+        bytes => bail!("Metal has no {bytes}-byte integer for {dtype:?}"),
+    })
+}
+
+/// `lhs op rhs`, wrapping at the width of `dtype`. Signed overflow is undefined
+/// in MSL, so the arithmetic is unsigned.
+pub(crate) fn wrapping(dtype: PlanDtype, lhs: &str, op: &str, rhs: &str) -> Result<String> {
+    ensure!(
+        matches!(dtype, PlanDtype::Int | PlanDtype::Int64),
+        "Metal wrapping arithmetic requires Int or Int64, got {dtype:?}"
+    );
+    let (signed, unsigned) = (metal_type(dtype)?, unsigned_type(dtype)?);
+    Ok(format!(
+        "({signed})(({unsigned}){lhs} {op} ({unsigned}){rhs})"
+    ))
+}
+
 pub(crate) fn metal_f64_literal(v: f64) -> String {
     if v.is_nan() {
         return "as_type<float>(0x7fc00000u)".to_string();
@@ -491,7 +515,7 @@ pub(crate) fn unary(ctx: &CodegenCtx, expr: &str) -> Result<Vec<KernelSource>> {
     elementwise(ctx, expr, &["a"], &sig, to)
 }
 
-pub(crate) fn unary_trig(ctx: &CodegenCtx, function: &str) -> Result<Vec<KernelSource>> {
+pub(crate) fn unary_float(ctx: &CodegenCtx, function: &str) -> Result<Vec<KernelSource>> {
     let dtype = ctx.operand_dtypes[0];
     ensure!(
         matches!(dtype, PlanDtype::F16 | PlanDtype::F32) && ctx.dest_dtypes[0] == dtype,
@@ -807,4 +831,25 @@ pub(crate) fn validate_plan(plan: &crate::MetalPlan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The GPU wraps signed overflow too, so running a kernel cannot catch this.
+    #[test]
+    fn wrapping_arithmetic_is_unsigned() {
+        for op in ["+", "*"] {
+            assert_eq!(
+                wrapping(PlanDtype::Int, "a[i]", op, "b[i]").unwrap(),
+                format!("(int)((uint)a[i] {op} (uint)b[i])")
+            );
+            assert_eq!(
+                wrapping(PlanDtype::Int64, "a[i]", op, "b[i]").unwrap(),
+                format!("(long)((ulong)a[i] {op} (ulong)b[i])")
+            );
+        }
+        assert!(wrapping(PlanDtype::F32, "a[i]", "+", "b[i]").is_err());
+    }
 }

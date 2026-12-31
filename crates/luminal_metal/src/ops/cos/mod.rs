@@ -3,7 +3,7 @@ use luminal::layout_ir::{
     AliasInfo, Bufferizable, ExtractionSite, LayoutIrOp, OpMatcher, Sharing, ToDps,
 };
 
-use crate::kernels::{CodegenCtx, KernelOp, KernelSource, unary_trig};
+use crate::kernels::{CodegenCtx, KernelOp, KernelSource, unary_float};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ impl LayoutIrOp for CosFunctionalDps {}
 
 impl KernelOp for CosFunctionalDps {
     fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
-        unary_trig(ctx, "cos")
+        unary_float(ctx, "cos")
     }
 }
 
