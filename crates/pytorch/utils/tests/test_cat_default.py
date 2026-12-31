@@ -103,26 +103,7 @@ def test_cat_empty_operand_promotes_result(caplog, empty_shape, empty_first):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("symbolic_first", [True, False])
-@pytest.mark.parametrize(
-    "runtime_zero",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=[
-                pytest.mark.xfail(
-                    strict=True,
-                    raises=RuntimeError,
-                    reason="Existing GraphTensor::concat_along padding reads an empty symbolic operand",
-                ),
-                pytest.mark.skipif(
-                    selected_backend() != "reference",
-                    reason="Exercise the known out-of-bounds read in the checked reference runtime",
-                ),
-            ],
-        ),
-    ],
-)
+@pytest.mark.parametrize("runtime_zero", [False, True])
 def test_cat_symbolic_operand_survives_across_lengths(
     caplog, dtype, symbolic_first, runtime_zero
 ):
@@ -154,11 +135,5 @@ def test_cat_symbolic_operand_survives_across_lengths(
     )
     for n in [1, 5, 0, 3] if runtime_zero else [1, 5, 3, 2]:
         inputs = inputs_for(n)
-        try:
-            (actual,) = compiled(*inputs)
-        except RuntimeError as error:
-            # Only the established empty-read failure is expected here.
-            assert runtime_zero and n == 0
-            assert "materialize index" in str(error) and "(extent 0)" in str(error)
-            raise
+        (actual,) = compiled(*inputs)
         torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)

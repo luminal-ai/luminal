@@ -1083,10 +1083,19 @@ impl GraphTensor {
                 })
                 .collect();
             let operand = (self.id, dims.clone());
-            clamped_id =
+            // An unpadded axis has the same extent on both sides. If it
+            // is empty there are no output coordinates to visit either.
+            let needs_guard = (0..rank)
+                .any(|k| (befores[k] != 0 || afters[k] != 0) && dims[k].to_usize().is_none());
+            clamped_id = if needs_guard {
                 self.graph()
                     .logical
-                    .view_op(&operand, &entries, out_dims.clone(), self.dtype);
+                    .padded_view_op(&operand, entries, out_dims.clone(), self.dtype)
+            } else {
+                self.graph()
+                    .logical
+                    .view_op(&operand, &entries, out_dims.clone(), self.dtype)
+            };
         }
         GraphTensor::from_id(clamped_id, out_dims, self.graph_ref, self.dtype)
     }

@@ -296,6 +296,7 @@ pub fn built_in_logical_ops() -> &'static [Box<dyn LogicalOp + Send + Sync>] {
             Box::new(LogicalScatter),
             Box::new(LogicalSelect),
             Box::new(LogicalIndexMapApply),
+            Box::new(index_map_apply::LogicalPaddedView),
             Box::new(LogicalTruncDiv),
             Box::new(LogicalTruncRem),
         ]

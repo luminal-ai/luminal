@@ -4,3 +4,9 @@
 ; setter that used to live here was retired 2026-09-01: it keyed a route
 ; fact (parent rank) on a value (the apply's output class) and fired on
 ; sound unions of two apply spellings with different-rank parents.
+
+(rule ((= ?out (LogicalPaddedView ?parent (IndexMapLit ?entries ?tag) ?shape))
+       (= ?actual (shape-of ?parent))
+       (!= ?tag ?actual))
+      ((panic "IndexMapLit source tag disagrees with the padded view's parent shape"))
+      :ruleset fixpoint-invariants :name "padded_view: check source shape")

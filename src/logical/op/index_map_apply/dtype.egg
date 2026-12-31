@@ -10,3 +10,8 @@
   :ruleset prop
   :name "index_map_apply/dtype: LogicalIndexMapApply preserves the parent dtype"
 )
+
+(rule ((= ?out (LogicalPaddedView ?parent ?map ?shape))
+       (= ?dtype (dtype-of ?parent)))
+      ((set (dtype-of ?out) ?dtype))
+      :ruleset prop :name "padded_view/dtype")

@@ -545,7 +545,11 @@ impl OpWire {
             ("ops::IotaDps", serde_json::to_value(&v.expr)?)
         } else if let Some(v) = any.downcast_ref::<ops::IndexMapApplyMaterializeDps>() {
             (
-                "ops::IndexMapApplyMaterializeDps",
+                if v.guard_empty {
+                    "ops::PaddedViewDps"
+                } else {
+                    "ops::IndexMapApplyMaterializeDps"
+                },
                 serde_json::to_value(&v.entries)?,
             )
         } else {
@@ -655,9 +659,12 @@ impl OpWire {
             "ops::IotaDps" => Box::new(ops::IotaDps {
                 expr: serde_json::from_value::<Option<IotaExpr>>(payload)?,
             }),
-            "ops::IndexMapApplyMaterializeDps" => Box::new(ops::IndexMapApplyMaterializeDps {
-                entries: serde_json::from_value(payload)?,
-            }),
+            "ops::IndexMapApplyMaterializeDps" | "ops::PaddedViewDps" => {
+                Box::new(ops::IndexMapApplyMaterializeDps {
+                    guard_empty: kind == "ops::PaddedViewDps",
+                    entries: serde_json::from_value(payload)?,
+                })
+            }
             _ => bail!("unknown reference operation kind {kind}"),
         })
     }

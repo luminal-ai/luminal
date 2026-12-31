@@ -214,6 +214,12 @@ pub enum LogicalOp {
     IndexMapApply {
         entries: Vec<MapEntry>,
     },
+    /// A clamped read used by pad and concat. When the parent is empty,
+    /// return zero without evaluating the map. The surrounding select
+    /// then supplies the fill or the other operand.
+    PaddedView {
+        entries: Vec<MapEntry>,
+    },
 }
 
 impl LogicalOp {
@@ -268,6 +274,7 @@ impl LogicalOp {
             Self::Gather => "LogicalGather",
             Self::Scatter => "LogicalScatter",
             Self::IndexMapApply { .. } => "LogicalIndexMapApply",
+            Self::PaddedView { .. } => "LogicalPaddedView",
         }
     }
 
@@ -333,6 +340,7 @@ impl LogicalOp {
             | Self::Gather
             | Self::Scatter
             | Self::Select
+            | Self::PaddedView { .. }
             | Self::IndexMapApply { .. }
             | Self::AllGather { .. } => false,
         }
@@ -370,6 +378,7 @@ impl LogicalOp {
             | Self::UnspecifiedOrderScanMax { .. }
             | Self::WrappingScanSum { .. }
             | Self::WrappingScanProd { .. }
+            | Self::PaddedView { .. }
             | Self::IndexMapApply { .. } => 1,
             Self::And
             | Self::Or
@@ -745,6 +754,24 @@ impl LogicalGraph {
             }
         }
         self.push(op, &ids, out_dims, out_dtype)
+    }
+
+    /// A padded axis can be empty even when the output has elements.
+    /// Keep this read separate from ordinary views so layout composition
+    /// cannot move it ahead of its guard.
+    pub fn padded_view_op(
+        &mut self,
+        operand: &Operand,
+        entries: Vec<MapEntry>,
+        out_dims: Vec<IntExpr>,
+        dtype: DType,
+    ) -> ValueId {
+        self.op(
+            LogicalOp::PaddedView { entries },
+            std::slice::from_ref(operand),
+            out_dims,
+            dtype,
+        )
     }
 
     /// Record a seam-node view: an IndexMapApply of the operand through
@@ -1379,7 +1406,7 @@ impl LogicalGraph {
                     }
                     LogicalOp::RoundDecimals(decimals) => parts.push(decimals.to_string()),
                     LogicalOp::Polygamma(order) => parts.push(order.to_string()),
-                    LogicalOp::IndexMapApply { entries } => {
+                    LogicalOp::IndexMapApply { entries } | LogicalOp::PaddedView { entries } => {
                         let source_shape = Self::shape_term(&self.graph[operands[0]].dims)?;
                         let mut entries_term = "(IntExprNil)".to_string();
                         for entry in entries.iter().rev() {

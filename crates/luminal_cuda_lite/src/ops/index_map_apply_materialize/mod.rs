@@ -24,6 +24,7 @@ use anyhow::{Result, bail};
 /// does the op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMapApplyMaterialize {
+    pub guard_empty: bool,
     /// The index map, numerically — one full expression tree per PARENT
     /// axis (outermost inward), evaluated at the OUT coordinates.
     /// `None` = entries beyond the parsed expression subset: extraction
@@ -51,6 +52,7 @@ impl Bufferizable for IndexMapApplyMaterialize {}
 impl ToDps for IndexMapApplyMaterialize {
     fn to_dps(&self) -> Option<Box<dyn LayoutIrOp>> {
         Some(Box::new(IndexMapApplyMaterializeDps {
+            guard_empty: self.guard_empty,
             entries: self.entries.clone(),
         }))
     }
@@ -62,6 +64,8 @@ impl LayoutIrOp for IndexMapApplyMaterialize {}
 /// `IndexMapApplyMaterialize(input: read, dest0: write ↔ out0)`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexMapApplyMaterializeDps {
+    #[serde(default)]
+    pub guard_empty: bool,
     /// See [`IndexMapApplyMaterialize::entries`].
     pub entries: Option<Vec<IotaExpr>>,
 }
@@ -137,6 +141,15 @@ impl KernelOp for IndexMapApplyMaterializeDps {
         let to = cuda_type(ctx.dest_dtypes[0])?;
         let n = numel(out_dims);
         let prelude = coord_prelude(out_dims);
+        // Check the logical parent before evaluating the map or its layout.
+        let empty_guard = if self.guard_empty {
+            format!(
+                "    if ({} == 0) {{ out[i] = ({to})0; return; }}\n",
+                numel(parent_dims)
+            )
+        } else {
+            String::new()
+        };
         // ONE body: the op's map lands on the input VALUE's coordinates
         // (`parent_c*`), then the slot's carried layout carries them to the
         // residence. Those coordinates are MAP OUTPUTS, not `i` decomposed,
@@ -166,7 +179,7 @@ impl KernelOp for IndexMapApplyMaterializeDps {
     const unsigned long long n = {n};
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-{prelude}{body}    out[i] = parent[{pidx}];
+{empty_guard}{prelude}{body}    out[i] = parent[{pidx}];
 }}"#
         );
         Ok(vec![KernelSource::plain(source, n)])
@@ -198,11 +211,17 @@ impl OpMatcher for IndexMapApplyMaterializeMatcher {
     }
 
     fn metadata_slots(&self) -> &'static [(&'static str, usize)] {
-        &[("index_map", 1), ("shape", 2), ("out_layout", 3)]
+        &[
+            ("index_map", 1),
+            ("shape", 2),
+            ("out_layout", 3),
+            ("guard_empty", 4),
+        ]
     }
 
     fn extract(&self, site: &ExtractionSite<'_>) -> Box<dyn LayoutIrOp> {
         Box::new(IndexMapApplyMaterialize {
+            guard_empty: site.child_i64(4) == 1,
             entries: parse_map_entries(site),
         })
     }
@@ -267,4 +286,62 @@ fn parse_entry_list(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbolic::Expr;
+    use luminal::dtype::PlanDtype;
+    use luminal::layouts::{
+        BitWidthTerm, DecodedLayout, IntExprTerm, RightMajorContiguousElementLayout, ShapeTerm,
+    };
+
+    fn layout(dims: &[Expr]) -> DecodedLayout {
+        DecodedLayout::of(
+            RightMajorContiguousElementLayout {
+                shape: ShapeTerm(dims.iter().map(|d| d.0.clone()).collect()),
+                width: BitWidthTerm(32),
+            },
+            Some(PlanDtype::F32),
+        )
+    }
+
+    /// operand_info = [parent read, dest write]; one F32 result.
+    fn ctx(parent: Vec<Expr>, out: Vec<Expr>) -> CodegenCtx {
+        let parent_layout = layout(&parent);
+        let out_layout = layout(&out);
+        CodegenCtx {
+            operand_dims: vec![parent, out.clone()],
+            operand_dtypes: vec![PlanDtype::F32; 2],
+            dest_dims: vec![out.clone()],
+            dest_dtypes: vec![PlanDtype::F32],
+            operand_layouts: vec![parent_layout, out_layout.clone()],
+            dest_layouts: vec![out_layout],
+        }
+    }
+
+    fn source(parent: Vec<Expr>, out: Vec<Expr>, guard_empty: bool) -> String {
+        let op = IndexMapApplyMaterializeDps {
+            guard_empty,
+            entries: Some(vec![IotaExpr::Coord(0)]),
+        };
+        let launches = op
+            .codegen(&ctx(parent, out))
+            .expect("materialize codegen succeeds");
+        assert_eq!(launches.len(), 1, "materialize is a single-launch op");
+        launches.into_iter().next().unwrap().source
+    }
+
+    #[test]
+    fn only_padded_views_guard_the_parent_read() {
+        let dim = || Expr(IntExprTerm::Var("s".into()));
+        let ordinary = source(vec![dim()], vec![dim()], false);
+        assert!(!ordinary.contains("== 0) {"), "{ordinary}");
+
+        let padded = source(vec![dim()], vec![4usize.into()], true);
+        let guard = padded.find("== 0) { out[i] = (float)0; return; }").unwrap();
+        let read = padded.find("out[i] = parent[").unwrap();
+        assert!(guard < read, "{padded}");
+    }
 }
