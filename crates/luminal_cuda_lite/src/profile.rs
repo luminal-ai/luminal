@@ -1,6 +1,8 @@
 //! Search profiling uses the serving graph path. Preparation/instantiation is
 //! outside the timed trials. Trials measure device execution and synchronization.
-//! The profiling caller owns candidate storage and restores staged inputs per trial.
+//! The profiling caller owns candidate storage and restores staged inputs per trial,
+//! before each trial's clock starts: restoring is the same host-to-device copy
+//! for every candidate, so timing it would rank plans by transfer noise.
 use anyhow::Result;
 
 use std::time::{Duration, Instant};
@@ -113,9 +115,7 @@ pub(crate) fn profile_candidate_external_at(
     let mut sum = 0u128;
     for trial in 0..total {
         // Mutable/donated inputs are restored by the profiling harness, not the executable.
-        let start = Instant::now();
-        candidate.run().map_err(ProfileFailure::Execute)?;
-        sum += start.elapsed().as_nanos();
+        sum += candidate.run().map_err(ProfileFailure::Execute)?.as_nanos();
         let completed = trial + 1;
         if completed == total {
             break;
@@ -190,7 +190,9 @@ impl<'a> PreparedCandidate<'a> {
         })
     }
 
-    pub(crate) fn run(&mut self) -> anyhow::Result<()> {
+    /// Restore the staged inputs, then execute once. Returns the execution's
+    /// time, from launch through synchronization; the restore is not timed.
+    pub(crate) fn run(&mut self) -> anyhow::Result<Duration> {
         initialize_inputs(
             self.device,
             self.plan,
@@ -198,12 +200,14 @@ impl<'a> PreparedCandidate<'a> {
             &self.inputs,
             &self.shapes.values,
         )?;
+        let start = Instant::now();
         self.device.execute_external(
             self.arena.arena(),
             &mut self.staging,
             &self.shapes.values,
             self.external_ptrs,
-        )
+        )?;
+        Ok(start.elapsed())
     }
 }
 

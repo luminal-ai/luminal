@@ -275,9 +275,8 @@ impl Evaluator<'_> {
                 let mut prepared = prepared.expect("all ranks reported ready");
                 let mut sum = 0u128;
                 for run in crate::collective_search::fixed_profile_runs(options.trials) {
-                    let trial = Instant::now();
                     let ran = prepared.run();
-                    let elapsed = trial.elapsed().as_nanos();
+                    let elapsed = ran.as_ref().map_or(0, |time| time.as_nanos());
                     let all_ran = match coordinator.all_ready(&stream, ran.is_ok()) {
                         Ok(ready) => ready,
                         Err(error) => {
