@@ -1639,6 +1639,54 @@ def test_pooling_and_bilinear_resize_composites() -> None:
     _check(module, value)
 
 
+@pytest.mark.parametrize("spatial", [2, 3])
+@pytest.mark.parametrize(
+    "size,kernel,padding,ceil_mode,count_include_pad,divisor_override",
+    [
+        pytest.param(3, 2, 0, True, True, None, id="partial"),
+        pytest.param(4, 3, 1, True, True, None, id="explicit-padding"),
+        pytest.param(3, 2, 0, True, False, None, id="exclude-padding"),
+        pytest.param(4, 3, 1, True, False, None, id="exclude-explicit-padding"),
+        pytest.param(3, 2, 0, True, True, 4, id="divisor-override"),
+        pytest.param(3, 2, 0, False, True, None, id="floor"),
+        pytest.param(4, 2, 0, True, True, None, id="divisible"),
+    ],
+)
+def test_avg_pool_trailing_windows(
+    monkeypatch,
+    spatial,
+    size,
+    kernel,
+    padding,
+    ceil_mode,
+    count_include_pad,
+    divisor_override,
+) -> None:
+    pool = torch.nn.AvgPool2d if spatial == 2 else torch.nn.AvgPool3d
+    module = pool(
+        kernel,
+        stride=2,
+        padding=padding,
+        ceil_mode=ceil_mode,
+        count_include_pad=count_include_pad,
+        divisor_override=divisor_override,
+    )
+    value = torch.ones((1, 1) + (size,) * spatial)
+    compiled, attempts = _backend_path(module, monkeypatch, dynamic=False)
+    actual = compiled(value)
+    _assert_stage_one(attempts, f"aten.avg_pool{spatial}d.default")
+    torch.testing.assert_close(actual, module(value))
+
+
+def test_avg_pool_trailing_windows_symbolic(monkeypatch) -> None:
+    module = torch.nn.AvgPool2d(2, stride=2, ceil_mode=True)
+    compiled, attempts = _backend_path(module, monkeypatch, dynamic=True)
+    for width in (3, 4, 5, 6, 7):
+        value = torch.ones(1, 1, 4, width)
+        torch.testing.assert_close(compiled(value), module(value))
+    _assert_stage_one(attempts, "aten.avg_pool2d.default")
+
+
 class BilinearResize(torch.nn.Module):
     def forward(self, value):
         return torch.ops.aten.upsample_bilinear2d.vec(value, [7, 5], False, None)

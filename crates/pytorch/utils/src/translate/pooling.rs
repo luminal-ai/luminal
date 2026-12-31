@@ -316,6 +316,24 @@ impl Translator<'_> {
         let divisor = if let Some(divisor) = divisor_override {
             anyhow::ensure!(divisor != 0, "pool divisor_override cannot be zero");
             self.full_tensor(sum.dims(), compute_dtype, divisor as f64)
+        } else if count_include_pad && ceil_mode {
+            // ATen counts the explicitly padded region, not the extra zeros
+            // added by pool_windows to form a partial trailing window.
+            // In padded coordinates a window starts at out * stride, so its
+            // counted extent is min(kernel, input + 2 * padding - out * stride).
+            let input_shape = compute.dims();
+            let first_spatial = rank - spatial;
+            let count = self.cx.iota(sum.dims(), |coords| {
+                (0..spatial)
+                    .map(|i| {
+                        IntExpr::from(kernel[i]).min(
+                            input_shape[first_spatial + i] + IntExpr::from(2 * padding[i])
+                                - coords[first_spatial + i] * IntExpr::from(stride[i]),
+                        )
+                    })
+                    .product()
+            });
+            super::util::count_divisor(count, compute_dtype)
         } else if count_include_pad {
             let kernel_product: usize = kernel.iter().product();
             self.full_tensor(sum.dims(), compute_dtype, kernel_product as f64)
