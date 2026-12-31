@@ -99,7 +99,9 @@ impl Graph {
         step: impl Into<IntExpr>,
     ) -> GraphTensor {
         let (start, end, step) = (start.into(), end.into(), step.into());
-        self.iota(vec![(end - start) / step], move |c| c[0] * step + start)
+        let sign = step.max(-1).min(1);
+        let len = ((end - start + step - sign) / step).simplify();
+        self.iota(vec![len], move |c| c[0] * step + start)
     }
 
     /// Lower left-hand triangle of 1s. Currently required to be square
@@ -303,17 +305,70 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(10))]
         #[test]
-        fn test_arange_options(start in -16i32..16, step in 1i32..6, count in 1i32..20) {
-            let end = start + step * count;
+        fn test_arange_options(start in -16i32..16, step in 1i32..6, span in 1i32..60, sign in prop::sample::select(vec![-1i32, 1])) {
+            let (end, step) = (start + span * sign, step * sign);
             test_init(
                 |cx| cx.arange_options(start, end, step).cast(DType::F32) * 1.0,
                 |dev| {
-                    let values = (0..count)
-                        .map(|i| (start + step * i) as f32)
+                    let values = (0..span)
+                        .step_by(step.unsigned_abs() as usize)
+                        .map(|offset| (start + offset * sign) as f32)
                         .collect::<Vec<f32>>();
-                    Tensor::from_vec(values, count as usize, dev).unwrap()
+                    let len = values.len();
+                    Tensor::from_vec(values, len, dev).unwrap()
                 },
             );
+        }
+    }
+
+    #[test]
+    fn arange_options_keeps_a_partial_last_step() {
+        for (start, end, step, expected) in [
+            (0, 5, 2, vec![0, 2, 4]),
+            (0, 6, 2, vec![0, 2, 4]),
+            (0, 1, 2, vec![0]),
+            (5, 0, -2, vec![5, 3, 1]),
+            (6, 0, -2, vec![6, 4, 2]),
+            (3, 3, 2, vec![]),
+        ] {
+            let mut cx = Graph::new();
+            let a = cx.arange_options(start, end, step);
+            assert_eq!(a.dims()[0].to_usize(), Some(expected.len()));
+            let rt = luminal_reference::harness::run_reference(&cx, &[]);
+            assert_eq!(
+                rt.get_i32(a.id).unwrap(),
+                &expected,
+                "arange_options({start}, {end}, {step})"
+            );
+        }
+    }
+
+    #[test]
+    fn arange_options_keeps_a_partial_last_step_with_symbolic_bounds() {
+        for (n, expected) in [
+            (0, vec![]),
+            (1, vec![0]),
+            (4, vec![0, 2]),
+            (5, vec![0, 2, 4]),
+        ] {
+            let mut cx = Graph::new();
+            cx.set_dim('n', n);
+            let a = cx.arange_options(0, 'n', 2);
+            let rt = luminal_reference::harness::run_reference(&cx, &[]);
+            assert_eq!(rt.get_i32(a.id).unwrap(), &expected, "n = {n}");
+        }
+
+        let step = IntExpr::from('s');
+        for (start, end, step, expected) in [
+            (0, 5, step, vec![0, 2, 4]),
+            (5, 0, IntExpr::from(0) - step, vec![5, 3, 1]),
+            (6, 0, IntExpr::from(0) - step, vec![6, 4, 2]),
+        ] {
+            let mut cx = Graph::new();
+            cx.set_dim('s', 2);
+            let a = cx.arange_options(start, end, step);
+            let rt = luminal_reference::harness::run_reference(&cx, &[]);
+            assert_eq!(rt.get_i32(a.id).unwrap(), &expected, "step {step:?}");
         }
     }
 
