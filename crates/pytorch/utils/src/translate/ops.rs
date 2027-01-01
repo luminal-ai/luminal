@@ -5,6 +5,7 @@
 //! by the recorder's explicit views; `util` carries the shared helpers.
 
 use anyhow::{Context, Result, bail};
+use luminal::frontend::binary::MAX_STRUCTURAL_POW;
 use luminal::prelude::*;
 
 use super::Translator;
@@ -121,13 +122,33 @@ impl Translator<'_> {
             }
             return Ok(result);
         }
-        Ok(a.pow(exponent as f32))
+        if !super::is_float(a.dtype) {
+            return Ok(a.pow(exponent as f32));
+        }
+        // Torch's tensor-scalar pow lowers these two exponents to sqrt and
+        // reciprocal sqrt, which differ from C `pow` at -0.0 and -inf.
+        if exponent == 0.5 {
+            return Ok(a.sqrt());
+        }
+        if exponent == -0.5 {
+            return Ok(a.sqrt().reciprocal());
+        }
+        // Small integral exponents are exact repeated multiplication, which
+        // keeps the sign of a negative base.
+        if exponent.fract() == 0.0 && exponent.abs() <= MAX_STRUCTURAL_POW as f64 {
+            return Ok(a.pow(exponent as f32));
+        }
+        let b = self.constant_like(a, exponent);
+        Ok(self.real_pow(a, b))
     }
 
     pub(super) fn pow_tensor_tensor(&mut self, node: &Node) -> Result<GraphTensor> {
         let a = self.operand(&node.inputs[0])?;
         let b = self.operand(&node.inputs[1])?;
         let (a, b) = util::broadcast_binary(a, b);
+        if super::is_float(a.dtype) {
+            return Ok(self.real_pow(a, b));
+        }
         let result = (b * a.log2()).exp2();
         // The logarithmic form yields NaN for zero exponents at zero or nonfinite bases.
         let zero = self.constant_like(b, 0.0);
@@ -138,13 +159,47 @@ impl Translator<'_> {
     pub(super) fn pow_scalar_base(&mut self, node: &Node) -> Result<GraphTensor> {
         let base = self.get_float_arg(node, 0)?;
         let b = self.operand(&node.inputs[1])?;
-        let log_base = self
-            .floating_scalar(base.ln(), b.dtype)
-            .expand_rhs(b.dims());
-        let result = (b * log_base).exp();
-        let zero = self.constant_like(b, 0.0);
-        let one = self.constant_like(b, 1.0);
-        Ok(b.eq(zero).select(one, result))
+        let base = self.floating_scalar(base, b.dtype).expand_rhs(b.dims());
+        Ok(self.real_pow(base, b))
+    }
+
+    /// Torch's real-valued `pow(a, b)` over already-broadcast float operands
+    /// of one dtype: C `pow`, which torch follows everywhere except the
+    /// tensor-scalar `±0.5` exponents.
+    ///
+    /// The magnitude is `2^(b * log2|a|)`. On top of it:
+    /// - `b == 0` gives 1 for every `a`, and `a == 1` gives 1 for every `b`,
+    ///   NaN included;
+    /// - `|a| == 1` gives magnitude 1 for every `b`, where the logarithmic
+    ///   form computes `0 * inf`;
+    /// - a negative-signed base (`-0.0` and `-inf` included) to an odd
+    ///   integral power is negative;
+    /// - a finite negative base to a non-integral power is NaN.
+    fn real_pow(&mut self, a: GraphTensor, b: GraphTensor) -> GraphTensor {
+        let zero = self.constant_like(a, 0.0);
+        let one = self.constant_like(a, 1.0);
+        let half = self.constant_like(a, 0.5);
+        let neg_inf = self.constant_like(a, f64::NEG_INFINITY);
+        let nan = self.constant_like(a, f64::NAN);
+
+        let abs = a.abs();
+        let magnitude = abs.eq(one).select(one, (b * abs.log2()).exp2());
+        // NaN is not integral; ±inf is, and halves to itself, so it is even.
+        // Every F32 at or past 2^24 is an even integer, and halving is exact.
+        let integral = b.eq(b.trunc());
+        let halved = b * half;
+        let odd = integral.logical_and(halved.ne(halved.trunc()));
+        // The sign bit, read without a bit cast: 1 / -0.0 is -inf.
+        let negative = a
+            .lt(zero)
+            .logical_or(a.eq(zero).logical_and(a.reciprocal().lt(zero)));
+        let signed = odd.logical_and(negative).select(-magnitude, magnitude);
+        let not_real = a
+            .lt(zero)
+            .logical_and(a.gt(neg_inf))
+            .logical_and(integral.logical_not());
+        let result = not_real.select(nan, signed);
+        b.eq(zero).logical_or(a.eq(one)).select(one, result)
     }
 
     pub(super) fn fmod_remainder(&mut self, node: &Node, fmod: bool) -> Result<GraphTensor> {

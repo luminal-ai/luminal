@@ -721,7 +721,7 @@ impl GraphTensor {
 
 /// The largest `|exponent|` [`GraphTensor::pow`] lowers structurally. Past it
 /// the multiply chain costs more graph than the approximation is worth.
-const MAX_STRUCTURAL_POW: i64 = 64;
+pub const MAX_STRUCTURAL_POW: i64 = 64;
 
 /// The exponent side of [`GraphTensor::pow`]: how a given exponent type raises
 /// a base. Implemented for `f32` (structural when the scalar is integral) and
