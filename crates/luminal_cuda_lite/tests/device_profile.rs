@@ -341,3 +341,65 @@ fn the_finalist_filter_warms_up_on_device_and_the_budget_is_enforced() {
     rt.execute(arena_rt.arena(), &mut staging_arena_rt)
         .expect("the plan the lattice installed executes on the device");
 }
+
+/// Search ranks candidates by their execution, not by restoring their
+/// inputs. Every trial copies the staged inputs back to the device first;
+/// that copy is the same for every candidate, so it must not be timed. Here
+/// one 256 MiB input feeds a four-element computation: restoring it takes
+/// milliseconds, executing the plan microseconds. The bound is set by timing
+/// an upload of the same input on this machine. On an L40S the profiler's own
+/// restore is about 5x faster than that upload (24 ms vs 128 ms) and the plan
+/// runs in about 12 us, so the 100x bound separates a timed restore from an
+/// untimed one with a wide margin either way.
+#[test]
+fn profiled_time_excludes_restoring_staged_inputs() {
+    const LEN: usize = 64 << 20;
+    let mut cx = Graph::new();
+    let x = cx.tensor(vec![LEN], DType::F32);
+    let out = x.slice(vec![(0usize, 4usize)]) * 2.0;
+    let values: Vec<f32> = (0..LEN).map(|i| (i % 7) as f32).collect();
+    let data: FxHashMap<NodeIndex, HostBuffer> = [(x.id, HostBuffer::from(values.clone()))]
+        .into_iter()
+        .collect();
+    let options = CompileOptions {
+        generations: 1,
+        generation_size: 2,
+        trials: 3,
+        search_log: false,
+        ..CompileOptions::default()
+    };
+    let mut rt = CudaRuntime::load(&cx).expect("cuda load");
+    let outcome = rt
+        .search(&Default::default(), &Default::default(), &data, &options)
+        .expect("search finds a plan");
+
+    // The cost of one restore of this input: the fastest of three uploads.
+    let mut arena = support::allocate_arena(&rt).expect("allocate execution arena");
+    let restore_nanos = (0..3)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            rt.upload(&mut arena, x.id, values.clone()).unwrap();
+            start.elapsed().as_nanos()
+        })
+        .min()
+        .unwrap();
+    println!(
+        "best candidate {:.3} ms, one 256 MiB restore {:.3} ms",
+        outcome.best_nanos as f64 / 1e6,
+        restore_nanos as f64 / 1e6
+    );
+    assert!(
+        outcome.best_nanos * 100 < restore_nanos,
+        "a four-element plan measured {} ns, over 1/100 of the time to upload \
+         its 256 MiB input ({restore_nanos} ns): the restore is being timed",
+        outcome.best_nanos
+    );
+
+    // The plan still computes the right thing.
+    let mut staging = rt.allocate_staging().expect("allocate staging");
+    rt.execute(arena.arena(), &mut staging).expect("execute");
+    assert_eq!(
+        rt.read_f32(&arena, out.id).unwrap(),
+        vec![0.0, 2.0, 4.0, 6.0]
+    );
+}

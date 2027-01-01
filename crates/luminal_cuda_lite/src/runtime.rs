@@ -853,9 +853,8 @@ impl CudaRuntime {
                     }
                     let mut candidate = candidate.expect("all ranks reported ready");
                     for run in crate::collective_search::fixed_profile_runs(worker.begin.trials) {
-                        let started = std::time::Instant::now();
                         let ran = candidate.run();
-                        let elapsed = started.elapsed().as_nanos();
+                        let elapsed = ran.as_ref().map_or(0, |time| time.as_nanos());
                         if !worker.all_ready(&stream, ran.is_ok())? {
                             break;
                         }
