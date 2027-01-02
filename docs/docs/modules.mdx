@@ -4,31 +4,54 @@ description: 'Composable building blocks of complex neural networks.'
 icon: 'shapes'
 ---
 
-Like any good DL library, we organize our networks into `Module`s. Here is the module trait:
+If you're coming from PyTorch, you might be looking for a `Module` to inherit from. Luminal doesn't have one. Layers are plain functions that take `GraphTensor`s and return `GraphTensor`s, and you'll find the common ones in the `luminal_nn` crate.
+
+Let's take a look at how `linear` is defined (minus its shape and dtype checks):
 ```rust
-/// A module with a forward pass
-pub trait Module<I> {
-    type Output;
-    fn forward(&self, input: I) -> Self::Output;
-}
-```
-Super simple, we just define a forward function that takes an input and returns an output. A consequence of this is it allows us to define seperate forward passes for single and batched inputs!
-
-Now let's take a look at how `Linear` is defined:
-```rust
-/// A simple linear layer
-pub struct Linear<const A: usize, const B: usize> {
-    pub(crate) weight: GraphTensor<R2<A, B>>,
-}
-
-impl<const A: usize, const B: usize> Module<GraphTensor<R1<A>>> for Linear<A, B> {
-    type Output = GraphTensor<R1<B>>;
-
-    fn forward(&self, input: GraphTensor<R1<A>>) -> Self::Output {
-        input.matmul(self.weight)
+/// Apply a linear projection with an `(in_features, out_features)` weight
+pub fn linear(input: GraphTensor, weight: GraphTensor, bias: Option<GraphTensor>) -> GraphTensor {
+    let output = input.matmul(weight);
+    if let Some(bias) = bias {
+        output + bias.expand_lhs(&output.dims()[..output.dims().len() - 1])
+    } else {
+        output
     }
 }
 ```
-Here we see a single weight matrix as the internal state, of size AxB. We've written a single forward function for single input vectors of shape (A,) and matmul it by our weight matrix to get an output of shape (B,).
+Super simple, we just matmul the input by the weight and add the bias if there is one. The same function works for a single vector of shape (A,) and for a batch of shape (N, A).
 
-Now all of these ops are recorded on the graph, to be compiled and ran later on.
+Notice the weight is passed in. `luminal_nn` never creates parameters itself, so something else needs to hold on to them. That's your model, which is just a struct:
+```rust
+use luminal::prelude::*;
+use luminal_nn::linear;
+
+/// A small network with two linear layers
+pub struct Mlp {
+    up: GraphTensor,
+    down: GraphTensor,
+}
+
+impl Mlp {
+    pub fn init(cx: &mut Graph, dim: usize, hidden: usize) -> Self {
+        Self {
+            up: cx.named_tensor("up.weight", vec![dim, hidden], DType::F32),
+            down: cx.named_tensor("down.weight", vec![hidden, dim], DType::F32),
+        }
+    }
+
+    pub fn forward(&self, x: GraphTensor) -> GraphTensor {
+        linear(linear(x, self.up, None).relu(), self.down, None)
+    }
+}
+```
+Here we see two weight matrices as the internal state. The names we give them don't affect the math. They're there so you can match each weight to a tensor in your checkpoint later. There's nothing special about `init` and `forward` either, you can call them whatever you like. The full models in the `model_zoo` crate, like Llama 3, are written the same way.
+
+Let's pass a batch of 2 vectors through it:
+```rust
+let mut cx = Graph::new();
+let model = Mlp::init(&mut cx, 4, 8);
+let x = cx.tensor(vec![2, 4], DType::F32);
+let y = model.forward(x); // shape (2, 4)
+```
+
+Nothing gets computed here. All of these ops are recorded on the graph, to be [compiled](/docs/compilers) and ran later on.

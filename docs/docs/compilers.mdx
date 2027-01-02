@@ -6,25 +6,74 @@ icon: 'microchip'
 
 So now we have our graph all set up. We did our forward passes through the model, so now what? Do we run it?
 
-We could! But it wouldn't be very fast. Right now your graph is full of **primops**, which are the simplest set of primitive operations in luminal. One of the key tenants of luminal is a small primop set, which makes it easy to add new backends and write compilers for. But another consequence of a small primset is that even simple operations usually end up creating quite a few operations, and even small neural networks can end up with hundreds or thousands of primops, which are slow to run directly. So it's time to compile the graph!
+Not yet! Right now your graph is full of **logical ops**, which say what to compute but not how. They don't pick a kernel, a memory layout or a device. They're also pretty basic, so even simple operations usually end up creating quite a few of them. For instance, there's no Subtract op, so subtractions are recorded as `add(a, mul(b, -1))`, and a matmul is recorded as a big multiply followed by a sum. Running all of those one at a time would be slow. So it's time to compile the graph!
 
-We use a loose definition of a compiler. Compilers are structs that implement the `Compiler` trait, which simply specifies a single function:
+## Compiling a graph
+
+Graphs are compiled and ran by a runtime, and each backend has its own:
+- `ReferenceRuntime` - A simple CPU runtime, built for correctness and not for speed. Imported from luminal_reference.
+- `CudaRuntime` - Runs on NVIDIA GPUs. Imported from luminal_cuda_lite, with its `device` feature turned on.
+- `MetalRuntime` - Runs on Apple GPUs. Imported from luminal_metal.
+
+Here's the matmul from the [Quickstart](/docs/quickstart), compiled with the reference runtime. The [README](https://github.com/luminal-ai/luminal#usage) shows how to add the crates to your own project:
 ```rust
-pub trait Compiler {
-    type Output = ();
-    /// Run a compilation pass
-    fn compile<T: ToIdsMut>(&self, graph: &mut Graph, remap: T) -> Self::Output;
+use anyhow::Result;
+use luminal::prelude::*;
+use luminal_reference::{CompileOptions, ReferenceRuntime};
+
+fn main() -> Result<()> {
+    let mut cx = Graph::new();
+    let a = cx.tensor(vec![3, 1], DType::F32);
+    let b = cx.tensor(vec![1, 4], DType::F32);
+    let c = a.matmul(b);
+
+    // Sample inputs, used to time each candidate
+    let mut inputs = FxHashMap::default();
+    inputs.insert(a.id, vec![1.0f32, 2.0, 3.0].into());
+    inputs.insert(b.id, vec![1.0f32, 2.0, 3.0, 3.0].into());
+
+    // Compile the graph
+    let mut runtime = ReferenceRuntime::load(&cx)?;
+    runtime.search(
+        &SymbolBounds::default(), // ranges of any dynamic dimensions
+        &DynMap::default(),       // the sizes to time them at
+        &inputs,
+        &CompileOptions::default(),
+    )?;
+
+    // Run it on the real inputs
+    runtime.set_data(a.id, vec![1.0f32, 2.0, 3.0]);
+    runtime.set_data(b.id, vec![1.0f32, 2.0, 3.0, 3.0]);
+    runtime.execute()?;
+    println!("Result: {:?}", runtime.get_f32(c.id)?);
+    Ok(())
 }
 ```
-So all a compiler does is take a mutable reference to the graph, something called remap (beyond the scope of this introduction), and does something to the graph. That something is compilation, usually in the form of finding patterns of nodes and replacing them with other nodes. For instance, there's no Subtract operation in the primops, so subtractions are implemented as `add(a, mul(b, -1))`. We can have a compiler that looks for that pattern of nodes and directly replaces it with a `Subtract` operation. We'll look at how to do this in the [Writing Compilers](/developers/compilers) section.
 
-All you need to know for now is that we can use this compiler on the graph by doing:
+Loading and searching work much the same way on the GPU runtimes. The difference is that you allocate the GPU memory and copy data in and out yourself, so there's no `set_data` or `get_f32`. The `examples` folders in luminal_cuda_lite and luminal_metal show how.
+
+Most of the work happens inside `search`, in two steps:
+
+1) First it finds different ways to run your graph. The graph goes into an [e-graph](https://egraphs-good.github.io/), a data structure that can hold many equivalent versions of a program at once, and [egglog](https://github.com/egraphs-good/egglog) applies rewrite rules to it. Most rules add a new option next to the old one instead of replacing it. For instance, the Metal backend has a rule that looks for a multiply followed by a sum and adds a single kernel that does both. The separate multiply and sum kernels are still in there too.
+2) Then it picks one. It puts together a complete plan for the graph, runs it on your sample inputs and times it. It keeps making changes to the fastest plan so far and timing those, and whichever plan is fastest at the end is the one `execute` will run.
+
+So nobody has to guess which optimizations are worth it, we just measure them. If you don't need the fastest plan, the reference and Metal runtimes also have a `compile` method, which takes the first plan that works without timing anything. That's what the Quickstart example does.
+
+## Adding your own ops
+
+Backends are entirely separate from luminal, so they can be fully implemented by third party crates. For instance, everything specific to CUDA is contained in luminal_cuda_lite. What a backend gives to luminal is a list of ops it can run, and each one comes with an `OpMatcher`. Trimmed down to its main methods, the trait looks like this:
 ```rust
-cx.compile(SubtractionCompiler::default());
-```
-Now the graph will have the old mul + add pattern removed and Subtract ops placed in. There are plenty of different compilers for different purposes. Some of the popular ones:
-- GenericCompiler - A handful of hardware-agnostic optimizations like [CSE](https://en.wikipedia.org/wiki/Common_subexpression_elimination) to be ran before any hardware-specific compilers.
-- CudaCompiler\<T\> - The full stack of cuda compilers to convert a graph to a cuda-specialized graph with T as the datatype (either f32 or f16). Imported from luminal_cuda.
-- MetalCompiler\<T\> - Same as CudaCompiler. Imported from luminal_metal.
+pub trait OpMatcher: std::fmt::Debug {
+    /// The name of this op in egglog
+    fn egglog_constructor(&self) -> &'static str;
 
-Compilers are entirely seperate from luminal, so they can be fully implemented by third party crates. For instance, everything specific to Cuda is contained in luminal_cuda.
+    /// The egglog code that declares the op, and the rules that match it
+    fn snippets(&self) -> Vec<EgglogSnippet>;
+
+    /// Turn a match into an op the backend can run
+    fn extract(&self, site: &ExtractionSite<'_>) -> Box<dyn LayoutIrOp>;
+}
+```
+So all a matcher does is tell egglog when an op can be used, and build the op when it gets picked. The kernel itself belongs to the backend.
+
+You don't need to fork a backend to add an op to it. `CudaRuntime` and `MetalRuntime` both have a `load_with_registry` function, which takes the full list of ops to compile with. Start from `cuda_registry()` or `metal_registry()` and push your op onto it. If you'd rather write a whole new backend, luminal_reference is a good place to start reading. Each op has its own folder in `src/ops`, with its matcher, egglog rules and kernel side by side.

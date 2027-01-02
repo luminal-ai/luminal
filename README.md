@@ -75,7 +75,7 @@ The core of Luminal is and always will be minimal. It should be possible to unde
 
 ### PyTorch-native
 
-Luminal directly integrates with PyTorch as a compiler backend. Simply do `torch.compile(model, backend=luminal_cuda)` to compile your PyTorch models. We also have an excellent tensor API in Rust.
+Luminal directly integrates with PyTorch as a compiler backend. Simply do `torch.compile(model, backend=Compiler())` to compile your PyTorch models, with `Compiler` imported from `luminal_torch_cuda_lite_compiler` for CUDA or `luminal_torch_reference_compiler` for CPU ([setup and options](crates/pytorch/README.md)). We also have an excellent tensor API in Rust.
 
 ### Model semantics are immutable
 
