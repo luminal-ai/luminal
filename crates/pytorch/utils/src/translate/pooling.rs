@@ -10,7 +10,7 @@ use super::Translator;
 use super::util::broadcast_binary;
 use crate::pt2_schema::Node;
 
-fn expand_spatial(values: &[i64], spatial: usize, default: i64) -> Result<Vec<usize>> {
+pub(super) fn expand_spatial(values: &[i64], spatial: usize, default: i64) -> Result<Vec<usize>> {
     let values = if values.is_empty() {
         vec![default; spatial]
     } else if values.len() == 1 {

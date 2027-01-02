@@ -34,6 +34,8 @@ mod clamp_tests;
 mod collectives;
 mod complex;
 mod conv;
+#[cfg(test)]
+mod conv_tests;
 mod dim_arith;
 mod elementwise_more;
 mod expr;
