@@ -405,6 +405,7 @@ pub(crate) fn metal_type(dtype: PlanDtype) -> Result<&'static str> {
     Ok(match dtype {
         PlanDtype::F32 => "float",
         PlanDtype::F16 => "half",
+        PlanDtype::Bf16 => "bfloat",
         PlanDtype::Int => "int",
         PlanDtype::Int64 => "long",
         PlanDtype::Bool | PlanDtype::Bool8 => "unsigned char",
@@ -494,8 +495,9 @@ pub(crate) fn unary(ctx: &CodegenCtx, expr: &str) -> Result<Vec<KernelSource>> {
 pub(crate) fn unary_trig(ctx: &CodegenCtx, function: &str) -> Result<Vec<KernelSource>> {
     let dtype = ctx.operand_dtypes[0];
     ensure!(
-        matches!(dtype, PlanDtype::F16 | PlanDtype::F32) && ctx.dest_dtypes[0] == dtype,
-        "Metal {function} requires matching F16 or F32 input and output dtypes"
+        matches!(dtype, PlanDtype::Bf16 | PlanDtype::F16 | PlanDtype::F32)
+            && ctx.dest_dtypes[0] == dtype,
+        "Metal {function} requires matching BF16, F16 or F32 input and output dtypes"
     );
     // The half sine intrinsic loses the sign of negative zero. The input
     // converts exactly to float, and the typed store rounds the result.
@@ -533,6 +535,11 @@ fn elementwise(
             bail!("template expr `{expr}` has no `{flat}` token to rewrite for a composed operand");
         }
         rendered = rendered.replace(&flat, &format!("{name}[{idx}]"));
+    }
+    // Metal math can return float for bfloat operands, and float-to-bfloat
+    // conversion must be explicit at the destination store.
+    if ctx.dest_dtypes[0] == PlanDtype::Bf16 {
+        rendered = format!("(bfloat)({rendered})");
     }
     if chains.is_empty() {
         let source = format!(
@@ -608,12 +615,12 @@ pub(crate) fn scan(
     if (i >= n) return;
     ulong outer_index = i / {inner};
     ulong inner_index = i % {inner};
-{coords}    {ta} acc = {init};
+{coords}    {ta} acc = ({ta})({init});
     for (ulong r = 0; r < {extent}; ++r) {{
         long c{axis} = (long)r;
 {chain}        {ta} v = a[{idx}];
-        acc = {fold};
-        out[outer_index * {extent} * {inner} + r * {inner} + inner_index] = acc;
+        acc = ({ta})({fold});
+        out[outer_index * {extent} * {inner} + r * {inner} + inner_index] = ({to})acc;
     }}
 }}"#
     );
@@ -695,13 +702,13 @@ fn reduce_impl(
     if (i >= n) return;
     ulong outer = i / {inner};
     ulong inner = i % {inner};
-{coords}    {ta} acc = {init};
+{coords}    {ta} acc = ({ta})({init});
     for (ulong r = 0; r < {extent}; ++r) {{
         long c{axis} = (long)r;
-{chain}        {ta} v = {value};
-        acc = {fold};
+{chain}        {ta} v = ({ta})({value});
+        acc = ({ta})({fold});
     }}
-    out[i] = acc;
+    out[i] = ({to})acc;
 }}"#
     );
     Ok(vec![KernelSource::plain(source, n)])
