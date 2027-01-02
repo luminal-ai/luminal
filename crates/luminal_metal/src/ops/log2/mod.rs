@@ -3,7 +3,7 @@ use luminal::layout_ir::{
     AliasInfo, Bufferizable, ExtractionSite, LayoutIrOp, OpMatcher, Sharing, ToDps,
 };
 
-use crate::kernels::{CodegenCtx, KernelOp, KernelSource, unary};
+use crate::kernels::{CodegenCtx, KernelOp, KernelSource, require_float, unary};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,7 @@ impl LayoutIrOp for Log2FunctionalDps {}
 
 impl KernelOp for Log2FunctionalDps {
     fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
+        require_float(ctx)?;
         unary(ctx, "log2(a[i])")
     }
 }

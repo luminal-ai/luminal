@@ -3,7 +3,7 @@ use luminal::layout_ir::{
     AliasInfo, Bufferizable, ExtractionSite, LayoutIrOp, OpMatcher, Sharing, ToDps,
 };
 
-use crate::kernels::{CodegenCtx, KernelOp, KernelSource, binary};
+use crate::kernels::{CodegenCtx, KernelOp, KernelSource, binary, require_float};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,7 @@ impl LayoutIrOp for DivFunctionalDps {}
 
 impl KernelOp for DivFunctionalDps {
     fn codegen(&self, ctx: &CodegenCtx) -> Result<Vec<KernelSource>> {
+        require_float(ctx)?;
         binary(ctx, "a[i] / b[i]")
     }
 }

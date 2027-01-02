@@ -87,8 +87,12 @@ Applications explicitly upload inputs and download results when needed. Tests ow
 their allocation and transfer helpers in `tests/support`; applications keep their
 own helpers. The runtime provides no tensor allocation, upload or readback API. For views, use `layouts::dense_f32` to
 interpret the disclosed layout. Supplied storage must satisfy the declared layout. Supported
-storage types are F32, F16, Int, Int64, and byte booleans. Other dtypes fail
-explicitly. Arithmetic obeys the core's integer proof gates.
+storage types are F32, F16, Int, Int64, I8, U8, I16, U64, and byte booleans.
+Other dtypes fail explicitly. Int and Int64 arithmetic obeys the core's integer
+proof gates. I8, U8, I16, and U64 wrap in addition, multiplication, and
+`reduce_sum`; prefix sums and products of I8, U8, and I16 are refused. Float
+functions refuse integers and booleans. Casts from floats to I8, U8, I16, or U64
+are refused, and so are U64 to any float and I16 to F16.
 
 The primitive registry covers arithmetic, comparisons, casts, reductions,
 gather/scatter, iota, and materialized or folded index maps. A fused F32
