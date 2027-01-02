@@ -545,8 +545,28 @@ pub(crate) fn max_identity(dtype: PlanDtype) -> String {
     match dtype {
         PlanDtype::Int => "(-2147483647 - 1)".to_string(),
         PlanDtype::Int64 => "(-9223372036854775807LL - 1LL)".to_string(),
-        PlanDtype::Bool | PlanDtype::Bool8 => "0".to_string(),
-        _ => cuda_f64_literal(f64::NEG_INFINITY),
+        PlanDtype::I16 => "-32768".to_string(),
+        PlanDtype::I8 => "-128".to_string(),
+        PlanDtype::I4 => "-8".to_string(),
+        PlanDtype::UInt64
+        | PlanDtype::U16
+        | PlanDtype::U8
+        | PlanDtype::U4
+        | PlanDtype::Bool
+        | PlanDtype::Bool8 => "0".to_string(),
+        PlanDtype::F32
+        | PlanDtype::F64
+        | PlanDtype::F16
+        | PlanDtype::Bf16
+        | PlanDtype::TF32
+        | PlanDtype::F8UE8M0
+        | PlanDtype::F8E4M3FN
+        | PlanDtype::F8E4M3FNUZ
+        | PlanDtype::F8E5M2
+        | PlanDtype::F8E5M2FNUZ
+        | PlanDtype::F6E2M3
+        | PlanDtype::F6E3M2
+        | PlanDtype::F4E2M1 => cuda_f64_literal(f64::NEG_INFINITY),
     }
 }
 

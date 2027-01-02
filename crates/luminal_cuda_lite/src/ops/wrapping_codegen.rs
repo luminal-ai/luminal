@@ -13,6 +13,8 @@ use luminal::layouts::{
 fn layout(dims: &[i64], dtype: PlanDtype) -> DecodedLayout {
     let width = match dtype {
         PlanDtype::Int64 | PlanDtype::UInt64 | PlanDtype::F64 => 64,
+        PlanDtype::I16 | PlanDtype::U16 => 16,
+        PlanDtype::I8 | PlanDtype::U8 | PlanDtype::Bool | PlanDtype::Bool8 => 8,
         _ => 32,
     };
     DecodedLayout::of(
@@ -107,6 +109,35 @@ fn unsigned_wrapping_arithmetic_is_native_and_floats_are_refused() {
     assert!(src.contains("a[i] + b[i]"), "{src}");
     let err = source(&add, &ctx(2, &[4], &[4], PlanDtype::F32)).unwrap_err();
     assert!(err.to_string().contains("no F32 arm"), "{err}");
+}
+
+#[test]
+fn integer_maxima_start_at_the_dtype_minimum() {
+    let reduce = super::reduce_max::ReduceMaxDps { axis: 0 };
+    let scan = super::left_sequential_scan_max::LeftSequentialScanMaxDps { axis: 0 };
+    for (dtype, ty, minimum) in [
+        (PlanDtype::I8, "signed char", "-128"),
+        (PlanDtype::I16, "short", "-32768"),
+        (PlanDtype::Int, "int", "(-2147483647 - 1)"),
+        (
+            PlanDtype::Int64,
+            "long long",
+            "(-9223372036854775807LL - 1LL)",
+        ),
+        (PlanDtype::U8, "unsigned char", "0"),
+        (PlanDtype::U16, "unsigned short", "0"),
+        (PlanDtype::UInt64, "unsigned long long", "0"),
+        (PlanDtype::Bool, "unsigned char", "0"),
+        (PlanDtype::Bool8, "unsigned char", "0"),
+    ] {
+        let expected = format!("{ty} acc = {minimum};");
+        for src in [
+            source(&reduce, &ctx(1, &[2, 3], &[2], dtype)).unwrap(),
+            source(&scan, &ctx(1, &[2, 3], &[2, 3], dtype)).unwrap(),
+        ] {
+            assert!(src.contains(&expected), "missing `{expected}`:\n{src}");
+        }
+    }
 }
 
 #[test]
